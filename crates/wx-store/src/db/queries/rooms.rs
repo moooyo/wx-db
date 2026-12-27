@@ -902,7 +902,7 @@ impl ArchiveDb {
             let mut stmt = self.conn.prepare(
                 "WITH link_msgs(id, sender, outgoing) AS (
                      SELECT m.id, m.sender, m.outgoing
-                     FROM messages m
+                     FROM messages m INDEXED BY idx_messages_room_link
                      WHERE m.room_id = ?1
                        AND m.msg_type = 49
                        AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135)

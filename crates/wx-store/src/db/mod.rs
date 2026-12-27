@@ -476,9 +476,11 @@ impl ArchiveDb {
             })
         };
         let purged_shas: BTreeSet<String> = {
-            let mut st = self
-                .conn
-                .prepare("SELECT sha256 FROM blobs WHERE status = 'purged'")?;
+            // Repeat `status != 'present'` so SQLite matches partial index `idx_blobs_non_present`
+            // instead of scanning the entire `blobs` table on every sync ingest.
+            let mut st = self.conn.prepare(
+                "SELECT sha256 FROM blobs WHERE status = 'purged' AND status != 'present'",
+            )?;
             let rows = st
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<std::result::Result<BTreeSet<_>, _>>()?;
@@ -1375,9 +1377,11 @@ impl ArchiveDb {
         }
         let mut purged_shas = HashSet::new();
         {
-            let mut st = self
-                .conn
-                .prepare("SELECT sha256 FROM blobs WHERE status = 'purged'")?;
+            // Repeat `status != 'present'` so SQLite matches partial index `idx_blobs_non_present`
+            // instead of full-scanning `blobs` on every `/api/sync/*` preflight.
+            let mut st = self.conn.prepare(
+                "SELECT sha256 FROM blobs WHERE status = 'purged' AND status != 'present'",
+            )?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
                 purged_shas.insert(r.get::<_, String>(0)?);

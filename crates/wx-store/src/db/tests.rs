@@ -1371,6 +1371,31 @@ mod sysmsg_tests {
         assert_eq!(link_senders.total, 2);
         assert_eq!(link_senders.senders.len(), 2);
 
+        // Even before ANALYZE, purged-blob sync lookups and room-link sender counts must hit their
+        // partial indexes rather than full-scanning `blobs` or `messages`.
+        let purged_plan: String = db.conn().query_row(
+            "EXPLAIN QUERY PLAN SELECT sha256 FROM blobs WHERE status = 'purged' AND status != 'present'",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            purged_plan.contains("idx_blobs_non_present"),
+            "expected idx_blobs_non_present without ANALYZE, got: {purged_plan}"
+        );
+        let link_sender_plan: String = db.conn().query_row(
+            "EXPLAIN QUERY PLAN
+             SELECT m.id, m.sender, m.outgoing
+             FROM messages m INDEXED BY idx_messages_room_link
+             WHERE m.room_id = '200@chatroom'
+               AND m.msg_type = 49 AND m.sub_type IN (3, 4, 5, 24, 44, 53, 68, 92, 135)",
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            link_sender_plan.contains("idx_messages_room_link"),
+            "expected idx_messages_room_link without ANALYZE, got: {link_sender_plan}"
+        );
+
         // Populate sqlite_stat1 so SQLite's cost planner sees partial-index selectivity.
         db.conn().execute("ANALYZE", [])?;
         // Verify query plans use the new indexes (no full table scan on article_refs or messages)
