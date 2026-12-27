@@ -311,6 +311,7 @@ async fn run_enrich_job(st: &Arc<WebState>, endpoint: &str) -> Result<(serde_jso
         }
     }
     if any_enriched {
+        st.invalidate_enrich_coverage();
         st.after_write(true).await;
     }
     if let Some(err) = first_err {

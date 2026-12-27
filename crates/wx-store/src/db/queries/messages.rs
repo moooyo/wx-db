@@ -55,6 +55,39 @@ impl ArchiveDb {
         self.room_messages_filtered(room_id, None, before_ts_id, limit)
     }
 
+    /// Choose between `idx_messages_sender_ts (sender, sent_ts)` and `idx_messages_timeline` when
+    /// filtering a single room by `sender`, avoiding both a 500+ MB composite index and full-room
+    /// scans for rare members in million-message group chats.
+    fn should_use_sender_index(&self, room_id: &str, sender: &str) -> bool {
+        const SMALL_ROOM_THRESHOLD: i64 = 2_000;
+        const SENDER_PROBE_CAP: i64 = 50_000;
+        let room_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT msg_count FROM room_stats WHERE room_id = ?1",
+                [room_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if room_count <= SMALL_ROOM_THRESHOLD {
+            return false;
+        }
+        let probe_limit = room_count.min(SENDER_PROBE_CAP);
+        let sender_probe: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                     SELECT 1 FROM messages INDEXED BY idx_messages_sender_ts
+                     WHERE sender = ?1
+                     LIMIT ?2
+                 )",
+                params![sender, probe_limit],
+                |r| r.get(0),
+            )
+            .unwrap_or(probe_limit);
+        sender_probe < probe_limit
+    }
+
     pub fn room_messages_filtered(
         &self,
         room_id: &str,
@@ -64,21 +97,51 @@ impl ArchiveDb {
     ) -> Result<Vec<MessageRow>> {
         let sender = sender.map(str::trim).filter(|s| !s.is_empty());
         let mut rows = match (sender, before_ts_id) {
-            (Some(snd), Some((ts, seq, id))) => self.query_messages_sql(
-                "WHERE room_id = ?1
-                   AND sender = ?2
-                   AND (sent_ts < ?3 OR (sent_ts = ?3 AND (sort_seq < ?4 OR (sort_seq = ?4 AND id < ?5))))
-                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
-                 LIMIT ?6",
-                params![room_id, snd, ts, seq, id, limit as i64],
-            )?,
-            (Some(snd), None) => self.query_messages_sql(
-                "WHERE room_id = ?1
-                   AND sender = ?2
-                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
-                 LIMIT ?3",
-                params![room_id, snd, limit as i64],
-            )?,
+            (Some(snd), Some((ts, seq, id))) => {
+                if self.should_use_sender_index(room_id, snd) {
+                    self.query_messages_sql(
+                        "INDEXED BY idx_messages_sender_ts
+                         WHERE sender = ?2
+                           AND room_id = ?1
+                           AND sent_ts <= ?3
+                           AND (sent_ts, sort_seq, id) < (?3, ?4, ?5)
+                         ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                         LIMIT ?6",
+                        params![room_id, snd, ts, seq, id, limit as i64],
+                    )?
+                } else {
+                    self.query_messages_sql(
+                        "INDEXED BY idx_messages_timeline
+                         WHERE room_id = ?1
+                           AND sender = ?2
+                           AND (sent_ts, sort_seq, id) < (?3, ?4, ?5)
+                         ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                         LIMIT ?6",
+                        params![room_id, snd, ts, seq, id, limit as i64],
+                    )?
+                }
+            }
+            (Some(snd), None) => {
+                if self.should_use_sender_index(room_id, snd) {
+                    self.query_messages_sql(
+                        "INDEXED BY idx_messages_sender_ts
+                         WHERE sender = ?2
+                           AND room_id = ?1
+                         ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                         LIMIT ?3",
+                        params![room_id, snd, limit as i64],
+                    )?
+                } else {
+                    self.query_messages_sql(
+                        "INDEXED BY idx_messages_timeline
+                         WHERE room_id = ?1
+                           AND sender = ?2
+                         ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                         LIMIT ?3",
+                        params![room_id, snd, limit as i64],
+                    )?
+                }
+            }
             (None, Some((ts, seq, id))) => self.query_messages_sql(
                 "WHERE room_id = ?1
                    AND (sent_ts, sort_seq, id) < (?2, ?3, ?4)
@@ -108,17 +171,33 @@ impl ArchiveDb {
         let sender = sender.map(str::trim).filter(|s| !s.is_empty());
         let (ts, seq, id) = after_ts_id;
         match sender {
-            Some(snd) => self.query_messages_sql(
-                "WHERE room_id = ?1
-                   AND sender = ?2
-                   AND (sent_ts > ?3 OR (sent_ts = ?3 AND (sort_seq > ?4 OR (sort_seq = ?4 AND id > ?5))))
-                 ORDER BY sent_ts ASC, sort_seq ASC, id ASC
-                 LIMIT ?6",
-                params![room_id, snd, ts, seq, id, limit as i64],
-            ),
+            Some(snd) => {
+                if self.should_use_sender_index(room_id, snd) {
+                    self.query_messages_sql(
+                        "INDEXED BY idx_messages_sender_ts
+                         WHERE sender = ?2
+                           AND room_id = ?1
+                           AND sent_ts >= ?3
+                           AND (sent_ts, sort_seq, id) > (?3, ?4, ?5)
+                         ORDER BY sent_ts ASC, sort_seq ASC, id ASC
+                         LIMIT ?6",
+                        params![room_id, snd, ts, seq, id, limit as i64],
+                    )
+                } else {
+                    self.query_messages_sql(
+                        "INDEXED BY idx_messages_timeline
+                         WHERE room_id = ?1
+                           AND sender = ?2
+                           AND (sent_ts, sort_seq, id) > (?3, ?4, ?5)
+                         ORDER BY sent_ts ASC, sort_seq ASC, id ASC
+                         LIMIT ?6",
+                        params![room_id, snd, ts, seq, id, limit as i64],
+                    )
+                }
+            }
             None => self.query_messages_sql(
                 "WHERE room_id = ?1
-                   AND (sent_ts > ?2 OR (sent_ts = ?2 AND (sort_seq > ?3 OR (sort_seq = ?3 AND id > ?4))))
+                   AND (sent_ts, sort_seq, id) > (?2, ?3, ?4)
                  ORDER BY sent_ts ASC, sort_seq ASC, id ASC
                  LIMIT ?5",
                 params![room_id, ts, seq, id, limit as i64],

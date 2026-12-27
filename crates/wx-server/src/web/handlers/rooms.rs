@@ -26,7 +26,7 @@ pub(in crate::web) async fn api_status(State(st): State<Arc<WebState>>) -> Respo
                 let st_bg = Arc::clone(&st);
                 match tokio::task::spawn_blocking(move || {
                     st_bg.refresh_search();
-                    db.status_summary()
+                    st_bg.compute_status_summary(&db)
                 })
                 .await
                 {

@@ -115,6 +115,9 @@ struct WebState {
     /// `(refreshed_at, stale, summary)` supporting lock-free Stale-While-Revalidate.
     status_cache: RwLock<Option<(Instant, bool, crate::db::StatusSummary)>>,
     status_refreshing: AtomicBool,
+    /// `(refreshed_at, dirty, (ocr_done, ocr_total, voice_done, voice_total))` cached longer than
+    /// `status_cache` so pure-text sync writes never trigger 4.5s `blobs`/`enrich_attempts` scans.
+    enrich_coverage_cache: RwLock<Option<(Instant, bool, (i64, i64, i64, i64))>>,
     #[cfg(feature = "ledger")]
     ledger_cache: RwLock<Option<CachedLedger>>,
     #[cfg(feature = "ledger")]
@@ -207,6 +210,7 @@ impl WebState {
             self_wxid_cache: RwLock::new(Some((self_wxid, self_wxid_confirmed))),
             status_cache: RwLock::new(None),
             status_refreshing: AtomicBool::new(false),
+            enrich_coverage_cache: RwLock::new(None),
             #[cfg(feature = "ledger")]
             ledger_cache: RwLock::new(None),
             #[cfg(feature = "ledger")]

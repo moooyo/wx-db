@@ -1508,6 +1508,42 @@ mod sysmsg_tests {
             assert_eq!(format!("{y:04}-{m:02}-{d:02}"), expected, "mismatch for ts={ts}");
         }
 
+        // Verify adaptive sender index selection matches timeline results on both small and large rooms,
+        // and `status_summary_with_enrich` reuses cached coverage cleanly.
+        let bob_small = db.room_messages_filtered("200@chatroom", Some("wxid_bob"), None, 50)?;
+        assert!(!bob_small.is_empty());
+        db.conn().execute(
+            "UPDATE room_stats SET msg_count = 10000 WHERE room_id = '200@chatroom'",
+            [],
+        )?;
+        let bob_sender_idx = db.room_messages_filtered("200@chatroom", Some("wxid_bob"), None, 50)?;
+        assert_eq!(
+            bob_sender_idx.iter().map(|m| m.id).collect::<Vec<_>>(),
+            bob_small.iter().map(|m| m.id).collect::<Vec<_>>()
+        );
+        if let Some(first) = bob_sender_idx.first() {
+            let after_first = db.room_messages_after(
+                "200@chatroom",
+                Some("wxid_bob"),
+                (first.sent_ts, first.sort_seq, first.id),
+                50,
+            )?;
+            assert_eq!(
+                after_first.iter().map(|m| m.id).collect::<Vec<_>>(),
+                bob_sender_idx.iter().skip(1).map(|m| m.id).collect::<Vec<_>>()
+            );
+        }
+        let cached_status = db.status_summary_with_enrich(Some((11, 22, 33, 44)))?;
+        assert_eq!(
+            (
+                cached_status.ocr_done,
+                cached_status.ocr_total,
+                cached_status.voice_done,
+                cached_status.voice_total,
+            ),
+            (11, 22, 33, 44)
+        );
+
         // Populate sqlite_stat1 so SQLite's cost planner sees partial-index selectivity.
         db.conn().execute("ANALYZE", [])?;
         // Verify query plans use the new indexes (no full table scan on article_refs or messages)

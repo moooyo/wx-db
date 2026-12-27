@@ -125,6 +125,50 @@ impl WebState {
             .clone()
     }
 
+    pub(super) fn invalidate_enrich_coverage(&self) {
+        if let Some(entry) = self
+            .enrich_coverage_cache
+            .write()
+            .expect("enrich_coverage_cache write")
+            .as_mut()
+        {
+            entry.1 = true;
+        }
+    }
+
+    /// Compute `StatusSummary` using the separately cached 10-minute `enrich_coverage` tuple when
+    /// fresh so routine status refreshes after text syncs complete in ~2ms instead of ~4.5s.
+    pub(super) fn compute_status_summary(&self, db: &ArchiveDb) -> Result<crate::db::StatusSummary> {
+        const ENRICH_COVERAGE_TTL: Duration = Duration::from_secs(600);
+        let cached = {
+            let guard = self
+                .enrich_coverage_cache
+                .read()
+                .expect("enrich_coverage_cache read");
+            guard
+                .as_ref()
+                .and_then(|(ts, dirty, cov)| (!dirty && ts.elapsed() < ENRICH_COVERAGE_TTL).then_some(*cov))
+        };
+        if cached.is_some() {
+            return db.status_summary_with_enrich(cached);
+        }
+        let summary = db.status_summary_with_enrich(None)?;
+        *self
+            .enrich_coverage_cache
+            .write()
+            .expect("enrich_coverage_cache write") = Some((
+            Instant::now(),
+            false,
+            (
+                summary.ocr_done,
+                summary.ocr_total,
+                summary.voice_done,
+                summary.voice_total,
+            ),
+        ));
+        Ok(summary)
+    }
+
     pub(super) fn spawn_status_refresh(self: &Arc<Self>) {
         if self.status_refreshing.swap(true, Ordering::AcqRel) {
             return;
@@ -141,7 +185,7 @@ impl WebState {
                     let st_bg = Arc::clone(&st);
                     tokio::task::spawn_blocking(move || {
                         st_bg.refresh_search();
-                        db.status_summary()
+                        st_bg.compute_status_summary(&db)
                     })
                     .await
                 }
@@ -179,6 +223,7 @@ impl WebState {
                 {
                     entry.1 = true;
                 }
+                self.invalidate_enrich_coverage();
                 self.invalidate_ord_maps();
             }
         }
