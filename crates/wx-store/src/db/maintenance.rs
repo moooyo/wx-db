@@ -334,6 +334,16 @@ impl ArchiveDb {
     }
 
     pub fn status_summary(&self) -> Result<StatusSummary> {
+        self.status_summary_with_enrich(None)
+    }
+
+    /// Build `StatusSummary` while optionally reusing a separately cached `(ocr_done, ocr_total,
+    /// voice_done, voice_total)` tuple so frequent status refreshes avoid re-scanning large blob
+    /// coverage indexes on every pure-text sync write.
+    pub fn status_summary_with_enrich(
+        &self,
+        cached_enrich: Option<(i64, i64, i64, i64)>,
+    ) -> Result<StatusSummary> {
         let (messages, last_message_ts): (i64, Option<i64>) = self.conn.query_row(
             "SELECT COALESCE(SUM(msg_count), 0), MAX(last_ts) FROM room_stats WHERE msg_count > 0",
             [],
@@ -365,7 +375,10 @@ impl ArchiveDb {
             }
         }
         let blobs_present = (total_blobs - blobs_missing - blobs_purged).max(0);
-        let (ocr_done, ocr_total, voice_done, voice_total) = self.enrich_coverage()?;
+        let (ocr_done, ocr_total, voice_done, voice_total) = match cached_enrich {
+            Some(cov) => cov,
+            None => self.enrich_coverage()?,
+        };
         let articles_total: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;

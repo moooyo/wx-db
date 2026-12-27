@@ -84,6 +84,7 @@ pub(in crate::web) async fn api_purge_blob(
             )
         })
         .await;
+    st.invalidate_enrich_coverage();
     st.after_write(false).await;
     match res {
         Ok(v) => Json(v).into_response(),
@@ -117,6 +118,7 @@ pub(in crate::web) async fn api_purge_record(
             Ok(rep)
         })
         .await;
+    st.invalidate_enrich_coverage();
     st.after_write(true).await;
     match res {
         Ok(v) => Json(v).into_response(),
