@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'preact/hooks';
-import { queryClient } from './query';
 import type { RecentSearchEntry } from './ui-types';
 
 export function prefersReducedMotion(): boolean {
@@ -123,16 +122,6 @@ export function apiPost<T = unknown>(
   return apiJson<T>(url, { ...opts, method: 'POST', body });
 }
 
-export function cachedApiJson<T = unknown>(
-  url: string,
-  { ttlMs = 30_000, signal }: { ttlMs?: number; signal?: AbortSignal } = {}
-): Promise<T> {
-  return queryClient.fetch<T>(url, (sig) => apiJson<T>(url, { signal: sig }), {
-    staleTimeMs: ttlMs,
-    signal,
-  });
-}
-
 export function qs(
   obj: Record<string, string | number | boolean | null | undefined> | null | undefined
 ): string {
@@ -221,17 +210,6 @@ export function pushRecentSearch(entry: RecentSearchEntry): void {
   } catch {
     // ignore quota errors
   }
-}
-
-export function removeRecentSearch(idx: number): RecentSearchEntry[] {
-  const list = loadRecentSearches();
-  list.splice(idx, 1);
-  try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list));
-  } catch {
-    // ignore
-  }
-  return list;
 }
 
 // ---- Formatting & Helpers ----
@@ -337,24 +315,12 @@ export function dayToLocalUnixStart(ymd: string): number | null {
   return Math.floor(d.getTime() / 1000);
 }
 
-export function isGroupRoomId(roomId: string | null | undefined): boolean {
-  if (!roomId) return false;
-  return roomId.endsWith('@chatroom') || roomId.endsWith('@im.chatroom');
-}
-
 export function fmtDuration(ms: number | null | undefined): string {
   if (!ms || ms <= 0) return '0:00';
   const totalSec = Math.round(ms / 1000);
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
-}
-
-export function fmtOffset(ms: number | null | undefined): string {
-  const totalSec = Math.max(0, Math.floor((ms || 0) / 1000));
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export function fmtBytes(bytes: number | null | undefined): string {

@@ -130,6 +130,7 @@ pub struct WatchConfig {
     pub spool_dir: Option<PathBuf>,
     pub server_url: Option<String>,
     pub sync_token: String,
+    pub pure_memory_mode: bool,
     pub max_mem_mb: usize,
     pub spill_after_secs: u64,
     pub flush_secs: u64,
@@ -447,6 +448,7 @@ pub fn open_watch_session(cfg: WatchConfig) -> Result<WatchSession> {
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
     let mut spool_cfg = crate::wechat::spool::MemorySpoolConfig::new(spool_dir.clone());
+    spool_cfg.disk_first = !cfg.pure_memory_mode;
     spool_cfg.max_mem_bytes = cfg.max_mem_mb.max(4) * 1024 * 1024;
     spool_cfg.spill_after_ms = (cfg.spill_after_secs.max(5) as i64) * 1000;
     spool_cfg.flush_interval_ms = (cfg.flush_secs.max(1) as i64) * 1000;

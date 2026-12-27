@@ -660,7 +660,6 @@ export function ArchivePage({ tabParam, showToast }: ArchivePageProps) {
                         error={Boolean(stickersFeed.moreError)}
                         cursor={stickersFeed.nextCursor != null ? String(stickersFeed.nextCursor) : null}
                         onLoadMore={() => void stickersFeed.loadMore()}
-                        compact
                       />
                     </>
                   )}

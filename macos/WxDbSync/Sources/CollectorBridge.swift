@@ -13,6 +13,7 @@ struct CollectorRunConfig: Equatable, Sendable {
     let serverURL: String
     let syncToken: String
     let spoolDir: String
+    var pureMemoryMode: Bool
     let maxMemoryMiB: Int
     let spillAfterSeconds: Int
     let flushSeconds: Int
@@ -24,6 +25,7 @@ struct CollectorRunConfig: Equatable, Sendable {
         from config: AppConfig,
         syncToken: String,
         catchupIntervalSeconds: Int,
+        pureMemoryMode: Bool? = nil,
         keyHex: String? = nil,
         pollMs: Int = 250,
         idlePollMs: Int = 30_000
@@ -35,6 +37,7 @@ struct CollectorRunConfig: Equatable, Sendable {
         self.serverURL = config.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         self.syncToken = syncToken.trimmingCharacters(in: .whitespacesAndNewlines)
         self.spoolDir = config.spoolDir
+        self.pureMemoryMode = pureMemoryMode ?? config.pureMemoryMode
         self.maxMemoryMiB = max(4, config.maxMemorySpoolMiB)
         self.spillAfterSeconds = max(5, config.spillAfterSeconds)
         self.flushSeconds = max(1, config.flushIntervalSeconds)
@@ -191,6 +194,7 @@ private func toFFIConfig(_ cfg: CollectorRunConfig) -> CollectorConfig {
         serverUrl: cfg.serverURL,
         syncToken: cfg.syncToken,
         spoolDir: cfg.spoolDir,
+        pureMemoryMode: cfg.pureMemoryMode,
         spoolMaxRamMb: UInt32(max(4, cfg.maxMemoryMiB)),
         spillAfterSecs: UInt64(max(5, cfg.spillAfterSeconds)),
         flushSecs: UInt64(max(1, cfg.flushSeconds)),

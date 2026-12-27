@@ -413,7 +413,7 @@
   cursor: pointer;
   transition: border-color .2s ease, background .2s ease;
 }
-.ldz-zone:hover, .ldz-zone.phase-over {
+.ldz-zone:hover {
   border-color: var(--jade);
   background: var(--fill-2);
 }
@@ -427,7 +427,6 @@
   color: var(--ink);
 }
 .ldz-title { font-size: 15px; font-weight: 600; color: var(--ink); }
-.ldz-hint { font-size: 12.5px; color: var(--subtle); margin-top: 2px; }
 
 /* Centered Glass Toast */
 .tdeck {

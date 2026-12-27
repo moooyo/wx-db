@@ -37,15 +37,15 @@ final class SyncManager {
     var isRetryingSync: Bool = false
     var retryFailedBanner: Bool = false
 
+    static let pendingFDARelaunchKey = "WxDbSync.pendingFDARelaunchOnboarding"
+
     var hasFullDiskAccess: Bool = false
-    var lastPermissionCheckDate: Date?
     var loginItemEnabled: Bool = false
     var doctorReport: DoctorReport?
     var doctorError: String?
     var isRunningDoctor: Bool = false
     var doctorRunningStep: Int?
     var lastDoctorDate: Date?
-    var lastDoctorDuration: Double?
     var wechatVersion: String?
     var discoveredAccounts: [DiscoveredWeChatAccount] = []
 
@@ -57,8 +57,6 @@ final class SyncManager {
     var realtimeStartedAt: Date?
     var realtimeMessageShards: Int = 0
     var realtimeMediaShards: Int = 0
-    var realtimePendingMedia: Int = 0
-    var realtimePendingVoices: Int = 0
     var realtimeSpool: MemorySpoolStatus?
     var realtimeError: String?
     var realtimeWatchMode: String?
@@ -157,6 +155,36 @@ final class SyncManager {
             return nil
         }
         return key
+    }
+
+    func makeCollectorRunConfig(catchupIntervalSeconds: Int = 0) -> CollectorRunConfig {
+        CollectorRunConfig(
+            from: config,
+            syncToken: apiToken,
+            catchupIntervalSeconds: catchupIntervalSeconds,
+            pureMemoryMode: config.pureMemoryMode,
+            keyHex: resolveWeChatKeyHex(for: config.account)
+        )
+    }
+
+    var hasPendingFDARelaunchOnboarding: Bool {
+        UserDefaults.standard.bool(forKey: Self.pendingFDARelaunchKey)
+    }
+
+    func markPendingFDARelaunchOnboarding() {
+        UserDefaults.standard.set(true, forKey: Self.pendingFDARelaunchKey)
+    }
+
+    func consumePendingFDARelaunchOnboarding() {
+        UserDefaults.standard.removeObject(forKey: Self.pendingFDARelaunchKey)
+    }
+
+    func clearStaleRealtimeErrors() {
+        if realtimeError != nil { realtimeError = nil }
+        if realtimeCatchupError != nil { realtimeCatchupError = nil }
+        if realtimeSpool?.last_error != nil {
+            realtimeSpool?.last_error = nil
+        }
     }
 
     private func registerLifecycleObservers() {
@@ -260,15 +288,30 @@ final class SyncManager {
 
     static func detectAuthErrorCode(in text: String) -> Int? {
         let lower = text.lowercased()
+        let hasStandalone401 = lower.range(of: #"\b401\b"#, options: .regularExpression) != nil
         if lower.range(of: #"\b(?:http|status)\s*[:=]?\s*401\b"#, options: .regularExpression) != nil
             || lower.range(of: #"\b401\s+(?:unauthorized|·|，)"#, options: .regularExpression) != nil
             || lower.contains("unauthorized")
+            || (hasStandalone401 && (
+                lower.contains("token")
+                    || lower.contains("auth")
+                    || text.contains("鉴权")
+                    || text.contains("无效")
+                    || text.contains("拒绝")
+            ))
         {
             return 401
         }
+        let hasStandalone503 = lower.range(of: #"\b503\b"#, options: .regularExpression) != nil
         if lower.range(of: #"\b(?:http|status)\s*[:=]?\s*503\b"#, options: .regularExpression) != nil
             || lower.range(of: #"\b503\s+(?:service unavailable|·|，)"#, options: .regularExpression) != nil
             || lower.contains("service unavailable")
+            || (hasStandalone503 && (
+                lower.contains("sync disabled")
+                    || lower.contains("unavailable")
+                    || text.contains("接口")
+                    || text.contains("未开启")
+            ))
         {
             return 503
         }
@@ -312,7 +355,8 @@ final class SyncManager {
         if let code = remoteHTTPStatus, code == 401 || code == 503 {
             return code
         }
-        let candidates = [remoteError, realtimeError, realtimeSpool?.last_error, phaseErrorText].compactMap { $0 }
+        let spoolError = (realtimeRunning || config.realtimeEnabled) ? realtimeSpool?.last_error : nil
+        let candidates = [remoteError, realtimeError, spoolError, phaseErrorText].compactMap { $0 }
         for text in candidates {
             if let code = Self.detectAuthErrorCode(in: text) {
                 return code
@@ -322,7 +366,8 @@ final class SyncManager {
     }
 
     var detectedOfflineReason: String? {
-        for raw in [remoteError, realtimeSpool?.last_error] {
+        let spoolError = (realtimeRunning || config.realtimeEnabled) ? realtimeSpool?.last_error : nil
+        for raw in [remoteError, spoolError] {
             if let err = raw, !err.isEmpty, Self.detectAuthErrorCode(in: err) == nil {
                 return summarizeOfflineReason(err)
             }
@@ -363,6 +408,9 @@ final class SyncManager {
             count += max(1, doc.errors.count)
         }
         if !doc.v2_key_detected {
+            count += 1
+        }
+        if !doc.hasValidXorTailKey {
             count += 1
         }
         return count
@@ -424,7 +472,7 @@ final class SyncManager {
         guard config.autoSyncEnabled else { return nil }
         if let explicit = nextSyncDate { return explicit }
         if realtimeRunning {
-            let base = realtimeLastCatchupDate ?? lastSyncDate ?? realtimeStartedAt ?? Date()
+            let base = realtimeLastCatchupDate ?? realtimeStartedAt ?? lastSyncDate ?? Date()
             return base.addingTimeInterval(TimeInterval(max(30, config.syncIntervalSeconds)))
         }
         return nil
@@ -567,8 +615,7 @@ final class SyncManager {
         if let verifiedResult {
             applyRemoteStatusResult(verifiedResult)
             if verifiedResult.succeeded {
-                realtimeError = nil
-                realtimeCatchupError = nil
+                clearStaleRealtimeErrors()
                 lastConnectionCheckDate = verifiedResult.testedAt
                 appendLog("服务器设置已保存，连接与监听已刷新", level: .info, module: "app")
             } else if forced {
@@ -679,13 +726,35 @@ final class SyncManager {
         config.realtimeEnabled = enableRealtime
         apiToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         onboardingDismissed = true
+        consumePendingFDARelaunchOnboarding()
+        clearStaleRealtimeErrors()
+        remoteError = nil
+        remoteHTTPStatus = nil
         if enableLoginItem != loginItemEnabled {
             toggleLoginItem(enableLoginItem)
         }
         saveConfiguration()
-        await refreshRemoteStatus()
-        if startInitialSync && hasFullDiskAccess {
-            triggerSyncNow(trigger: .initial)
+        let canStartInitial = startInitialSync
+            && hasFullDiskAccess
+            && !config.apiBaseURL.isEmpty
+            && !config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !config.wxid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if canStartInitial {
+            let started = Date()
+            scheduledSyncTask?.cancel()
+            scheduledSyncTask = nil
+            if nextSyncDate != nil { nextSyncDate = nil }
+            isSyncing = true
+            syncDoneFlash = false
+            retryFailedBanner = false
+            watcherBackfillProgress = nil
+            activeSyncTrigger = .initial
+            activeSyncStartedAt = started
+            activeSyncProgress = SyncProgress(kind: .initial, startedAt: started)
+            phase = .syncing
+            Task { await performSync(trigger: .initial) }
+        } else {
+            Task { await refreshRemoteStatus() }
         }
     }
 
@@ -719,7 +788,6 @@ final class SyncManager {
     // MARK: - Permissions, Finder, Login Item & Remote Status
 
     func refreshPermissions() {
-        lastPermissionCheckDate = Date()
         if let permissionProbe {
             hasFullDiskAccess = permissionProbe(config.wechatDir)
             return
@@ -736,16 +804,69 @@ final class SyncManager {
             }
         }
         let dir = config.wechatDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !dir.isEmpty else {
-            hasFullDiskAccess = false
-            return
+        if !dir.isEmpty {
+            let probe = "\(dir)/db_storage"
+            do {
+                let entries = try FileManager.default.contentsOfDirectory(atPath: probe)
+                if !entries.isEmpty {
+                    hasFullDiskAccess = true
+                    return
+                }
+            } catch {
+                if Self.isPermissionDenied(error) {
+                    hasFullDiskAccess = false
+                    return
+                }
+            }
         }
-        let probe = "\(dir)/db_storage"
-        if let entries = try? FileManager.default.contentsOfDirectory(atPath: probe) {
-            hasFullDiskAccess = !entries.isEmpty
-        } else {
-            hasFullDiskAccess = false
+        hasFullDiskAccess = Self.probeFullDiskAccess(home: home)
+    }
+
+    private static func isPermissionDenied(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError {
+            return true
         }
+        if ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EPERM) || ns.code == Int(EACCES)) {
+            return true
+        }
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isPermissionDenied(underlying)
+        }
+        return false
+    }
+
+    /// Probes macOS Full Disk Access independently of whether WeChat has created a `wxid_*` folder.
+    private static func probeFullDiskAccess(home: String) -> Bool {
+        let fm = FileManager.default
+        let wechatContainerProbes = [
+            "\(home)/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files",
+            "\(home)/Library/Containers/com.tencent.xinWeChat/Data",
+        ]
+        for path in wechatContainerProbes {
+            do {
+                _ = try fm.contentsOfDirectory(atPath: path)
+                return true
+            } catch {
+                if isPermissionDenied(error) {
+                    return false
+                }
+            }
+        }
+
+        let tccPath = "\(home)/Library/Application Support/com.apple.TCC/TCC.db"
+        let fd = open(tccPath, O_RDONLY)
+        if fd >= 0 {
+            close(fd)
+            return true
+        }
+
+        for protectedDir in ["\(home)/Library/Safari", "\(home)/Library/Messages"] {
+            if (try? fm.contentsOfDirectory(atPath: protectedDir)) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     func openFullDiskAccessSettings() {
@@ -796,17 +917,26 @@ final class SyncManager {
         isCheckingConnection = true
         connectionRunningStep = 0
         Task {
-            let stepTask = Task {
-                for step in 0 ..< 3 {
-                    connectionRunningStep = step
-                    try? await Task.sleep(for: .milliseconds(250))
-                    if Task.isCancelled { return }
-                }
-            }
             let result = await testConnection(baseURL: config.apiBaseURL, token: apiToken)
-            stepTask.cancel()
             applyRemoteStatusResult(result)
             lastConnectionCheckDate = result.testedAt
+
+            // Advance progressively only after fresh results arrive, and never past a failed step.
+            if detectedOfflineReason == nil {
+                if result.succeeded {
+                    connectionRunningStep = 1
+                    try? await Task.sleep(for: .milliseconds(140))
+                    connectionRunningStep = 2
+                    try? await Task.sleep(for: .milliseconds(140))
+                } else if result.httpStatus == 401 {
+                    connectionRunningStep = 1
+                    try? await Task.sleep(for: .milliseconds(140))
+                } else if result.httpStatus == 503 {
+                    connectionRunningStep = 2
+                    try? await Task.sleep(for: .milliseconds(140))
+                }
+            }
+
             connectionRunningStep = nil
             isCheckingConnection = false
         }
@@ -820,6 +950,7 @@ final class SyncManager {
             remoteStatus = status
             remoteError = nil
             lastRemoteRefreshDate = result.testedAt
+            clearStaleRealtimeErrors()
             if case .failed(let msg) = phase, Self.isRemoteConnectivityOrAuthError(msg) {
                 phase = .succeeded
             }
@@ -889,5 +1020,12 @@ final class SyncManager {
         if logEntries.count > 500 {
             logEntries.removeLast(logEntries.count - 500)
         }
+    }
+}
+
+extension DoctorReport {
+    var hasValidXorTailKey: Bool {
+        guard let key = xor_tail_key else { return false }
+        return (0 ... 255).contains(key)
     }
 }

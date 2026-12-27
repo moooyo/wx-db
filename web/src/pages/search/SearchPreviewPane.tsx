@@ -498,7 +498,7 @@ export function SearchPreviewPane({
   };
 
   if (!target) {
-    return <aside class="sheet side wide keep none" aria-label="预览" />;
+    return <aside class="side wide keep none" aria-label="预览" />;
   }
 
   // Header metadata + primary open action
@@ -591,7 +591,7 @@ export function SearchPreviewPane({
     target.kind === 'art' ? extractArticleParagraphs(artDetail?.safe_html) : [];
 
   return (
-    <aside class="sheet side wide keep" aria-label="预览">
+    <aside class="side wide keep" aria-label="预览">
       <div class="row" style={{ padding: '14px 20px 10px', gap: '10px' }}>
         <span class="grow">
           <b

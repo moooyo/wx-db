@@ -59,6 +59,9 @@ pub struct MemorySpoolConfig {
     pub flush_max_bytes: usize,
     /// Flush immediately (and spill to disk if offline) when a recall event is captured.
     pub immediate_flush_on_recall: bool,
+    /// When `true` (pure memory mode disabled), immediately persist each incoming event to the
+    /// disk outbox instead of holding it only in RAM.
+    pub disk_first: bool,
 }
 
 impl MemorySpoolConfig {
@@ -71,6 +74,7 @@ impl MemorySpoolConfig {
             flush_max_records: 50,
             flush_max_bytes: 8 * 1024 * 1024,
             immediate_flush_on_recall: true,
+            disk_first: false,
         }
     }
 }
@@ -274,7 +278,7 @@ impl MemorySpool {
             }
         }
 
-        if self.mem_bytes >= self.cfg.max_mem_bytes {
+        if self.cfg.disk_first || self.mem_bytes >= self.cfg.max_mem_bytes {
             self.spill_to_disk(now_ms)?;
             return Ok(true);
         }
@@ -526,7 +530,7 @@ impl MemorySpool {
     }
 
     fn should_spill_on_error(&self, now_ms: i64) -> bool {
-        if self.mem_bytes >= self.cfg.max_mem_bytes {
+        if self.cfg.disk_first || self.mem_bytes >= self.cfg.max_mem_bytes {
             return true;
         }
         if self.has_urgent_recall && self.cfg.immediate_flush_on_recall {
@@ -1615,6 +1619,33 @@ mod tests {
                 .conn()
                 .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
         assert_eq!(count, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_first_mode_immediately_spills_events_and_delivers_from_outbox() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        let mut cfg = MemorySpoolConfig::new(&spool_dir);
+        cfg.disk_first = true;
+        let mut spool = MemorySpool::new(cfg);
+
+        let spilled = spool.push_event(sample_event(1, RealtimeEventKind::Message, None), 1_000)?;
+        assert!(spilled, "disk_first mode must persist incoming event immediately to disk");
+        assert!(spool.stats().has_disk_spillover);
+        assert_eq!(spool.stats().mem_bytes, 0);
+        assert!(spool_dir.join("outbox").is_dir());
+
+        let archive_dir = tmp.path().join("archive");
+        let mut transport = LocalDbTransport {
+            db: ArchiveDb::init(&archive_dir, "personal")?,
+            offline: false,
+            log: Vec::new(),
+        };
+        let f = spool.flush(&mut transport, 1_100, false)?;
+        assert_eq!(f.disk_batches_delivered, 1);
+        assert_eq!(f.mem_records_delivered, 0);
+        assert!(!spool.stats().has_disk_spillover);
         Ok(())
     }
 

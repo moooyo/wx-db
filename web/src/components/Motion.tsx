@@ -276,56 +276,6 @@ export function SegmentedControl<T extends string = string>({
 }
 
 /**
- * Flat interactive card wrapper (retained for rich message cards without heavy sheen/tilt).
- */
-export function SheenCard({
-  as = 'button',
-  className = '',
-  onClick,
-  children,
-  style,
-  title,
-  ariaLabel,
-  href,
-  target,
-  rel,
-}: {
-  as?: 'button' | 'div' | 'a';
-  className?: string;
-  onClick?: (e: JSX.TargetedMouseEvent<HTMLElement>) => void;
-  children?: ComponentChildren;
-  style?: JSX.CSSProperties;
-  title?: string;
-  ariaLabel?: string;
-  href?: string;
-  target?: string;
-  rel?: string;
-}) {
-  const common = {
-    class: className,
-    style,
-    title,
-    'aria-label': ariaLabel,
-    onClick,
-  };
-  if (as === 'a') {
-    return (
-      <a href={href} target={target} rel={rel} {...common}>
-        {children}
-      </a>
-    );
-  }
-  if (as === 'div') {
-    return <div {...common}>{children}</div>;
-  }
-  return (
-    <button type="button" {...common}>
-      {children}
-    </button>
-  );
-}
-
-/**
  * Renders UTF-8 byte-offset spans (from Tantivy) or literal substring query highlights.
  */
 export function HighlightText({
@@ -490,7 +440,6 @@ export interface InfiniteScrollFooterProps {
   loadingText?: string;
   endText?: string;
   margin?: number;
-  compact?: boolean;
 }
 
 export function InfiniteScrollFooter({
@@ -502,7 +451,6 @@ export function InfiniteScrollFooter({
   loadingText = '正在载入更多…',
   endText = '',
   margin = 320,
-  compact = false,
 }: InfiniteScrollFooterProps) {
   const sentinelRef = useRef<HTMLDivElement>(null);
   const cbRef = useRef(onLoadMore);
@@ -554,13 +502,13 @@ export function InfiniteScrollFooter({
     <>
       <div ref={sentinelRef} class="infinite-scroll-sentinel" aria-hidden="true" />
       {loading && (
-        <div class={`infinite-scroll-status ${compact ? 'is-compact' : ''}`}>
+        <div class="infinite-scroll-status">
           <Loader2 size={14} class="spin" aria-hidden="true" />
           <span>{loadingText}</span>
         </div>
       )}
       {error && hasMore && !loading && (
-        <div class={`infinite-scroll-status ${compact ? 'is-compact' : ''}`}>
+        <div class="infinite-scroll-status">
           <button
             type="button"
             class="btn btn-secondary btn-sm"
@@ -571,7 +519,7 @@ export function InfiniteScrollFooter({
         </div>
       )}
       {!hasMore && !loading && endText && (
-        <div class={`infinite-scroll-status is-end mono ${compact ? 'is-compact' : ''}`}>
+        <div class="infinite-scroll-status is-end mono">
           {endText}
         </div>
       )}

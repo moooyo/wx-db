@@ -597,7 +597,6 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                       error={Boolean(entriesFeed.moreError)}
                       cursor={entriesFeed.nextCursor}
                       onLoadMore={() => void entriesFeed.loadMore()}
-                      compact
                     />
                   </>
                 ) : null)}
@@ -702,7 +701,6 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                       error={Boolean(transfersFeed.moreError)}
                       cursor={transfersFeed.nextCursor}
                       onLoadMore={() => void transfersFeed.loadMore()}
-                      compact
                     />
                   </>
                 ) : null)}
@@ -785,7 +783,6 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
                       error={Boolean(transfersFeed.moreError)}
                       cursor={transfersFeed.nextCursor}
                       onLoadMore={() => void transfersFeed.loadMore()}
-                      compact
                     />
                   </>
                 ) : null)}

@@ -176,6 +176,7 @@ private struct HeaderFixButton: View {
 
 private struct HeaderFixButtonStyle: ButtonStyle {
     let reduceTransparency: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
 
     func makeBody(configuration: Configuration) -> some View {
         Group {
@@ -190,6 +191,11 @@ private struct HeaderFixButtonStyle: ButtonStyle {
             } else {
                 configuration.label
                     .glassEffect(.regular.tint(DS.action).interactive(), in: .capsule)
+            }
+        }
+        .overlay {
+            if contrast == .increased {
+                Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
             }
         }
         .shadow(color: DS.action.opacity(0.28), radius: 8, x: 0, y: 3)
@@ -264,7 +270,7 @@ struct SyncCircleButton: View {
                             .foregroundStyle(.white)
                     } else {
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 19, weight: .semibold))
+                            .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(isProminent ? Color.white : Color.primary)
                     }
                 }
@@ -352,12 +358,12 @@ struct SyncCircleButton: View {
                     } else {
                         configuration.label
                             .glassEffect(.regular.interactive(), in: .circle)
-                            .overlay {
-                                if increasedContrast {
-                                    Circle().strokeBorder(DS.fieldBorder, lineWidth: 1)
-                                }
-                            }
                     }
+                }
+            }
+            .overlay {
+                if increasedContrast && visualKind != .neutralSurface && !(visualKind == .neutralGlass && reduceTransparency) {
+                    Circle().strokeBorder(DS.fieldBorder, lineWidth: 1)
                 }
             }
             .shadow(

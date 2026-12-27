@@ -5,20 +5,14 @@
   color-scheme: light dark;
 
   --font-sans: -apple-system, "Inter", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
-  --font-serif: var(--font-sans);
-  --font-mono: var(--font-sans);
 
   /* Surfaces */
   --bg: #FFFFFF;
-  --paper: #FFFFFF;
   --side: #F5F5F7;
   --bub: #F0F0F3;
   --card: #FFFFFF;
-  --sunken: #F0F0F3;
   --hair: rgba(0, 0, 0, .09);
   --line: var(--hair);
-  --line-inner: var(--hair);
-  --line-soft: var(--hair);
   --fill: rgba(118, 118, 128, .12);
   --fill-2: rgba(118, 118, 128, .07);
 
@@ -49,13 +43,10 @@
   --jade: #007AFF;
   --jade-strong: #0066D6;
   --jade-ink: #0051A8;
-  --jade-soft: rgba(0, 122, 255, .11);
-  --jade-tint: rgba(0, 122, 255, .075);
   --sys-green: #248A3D;
   --warn-ink: #B25000;
   --danger: #FF3B30;
   --danger-ink: #C92A2A;
-  --danger-soft: rgba(255, 59, 48, .11);
 
   /* Chat Bubbles */
   --bubble-in-bg: var(--bub);
@@ -85,11 +76,9 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #151516;
-    --paper: #151516;
     --side: #1D1D1F;
     --bub: #2A2A2C;
     --card: #2A2A2C;
-    --sunken: #2A2A2C;
     --hair: rgba(255, 255, 255, .11);
     --fill: rgba(118, 118, 128, .28);
     --fill-2: rgba(118, 118, 128, .18);
@@ -117,13 +106,10 @@
     --jade: #0A84FF;
     --jade-strong: #409CFF;
     --jade-ink: #6DB8FF;
-    --jade-soft: rgba(10, 132, 255, .18);
-    --jade-tint: rgba(10, 132, 255, .13);
     --sys-green: #30D158;
     --warn-ink: #FFB340;
     --danger: #FF453A;
     --danger-ink: #FF6961;
-    --danger-soft: rgba(255, 69, 58, .18);
 
     --bubble-out-bg: #3EB575;
     --bubble-out-fg: #0B1910;

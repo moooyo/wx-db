@@ -363,7 +363,7 @@ struct MemorySpoolStatus: Decodable, Equatable, Sendable {
     let delivered_blobs_total: Int
     let spills_total: Int
     let recalls_captured_total: Int
-    let last_error: String?
+    var last_error: String?
 }
 
 struct WatchFlushOutcome: Decodable, Equatable, Sendable {
@@ -485,14 +485,6 @@ struct SpoolQueueSnapshot: Equatable, Sendable {
     var shardStampCount: Int = 0
     var cursorCount: Int = 0
     var pendingUpgrades: [PendingUpgradeItem] = []
-
-    var totalPendingWork: Int {
-        outboxBatches.count + stagedFileCount
-    }
-
-    var totalDiskBytes: Int64 {
-        outboxBatches.reduce(0) { $0 + $1.bytes } + stagedTotalBytes
-    }
 }
 
 enum SyncPhase: Equatable, Sendable {
@@ -518,8 +510,6 @@ enum SyncKind: String, Equatable, Sendable {
         }
     }
 }
-
-typealias SyncTrigger = SyncKind
 
 enum SyncStepStage: Equatable, Hashable, Sendable {
     case cursor
@@ -809,11 +799,6 @@ enum AppStatus: Equatable, Sendable {
         isAuthError || isServiceUnavailable
     }
 
-    var isPaused: Bool {
-        if case .paused = self { return true }
-        return false
-    }
-
     var title: String {
         switch self {
         case .setup:
@@ -864,7 +849,6 @@ struct ConnectionTestResult: Equatable, Sendable {
     let httpStatus: Int?
     let latencyMs: Int?
     let title: String
-    let subtitle: String
     let testedAt: Date
     let remoteStatus: RemoteStatus?
 }
@@ -912,10 +896,7 @@ enum ServerVerificationOutcome: Equatable, Sendable {
     }
 
     var highlightsToken: Bool {
-        switch self {
-        case .unauthorized401, .unavailable503: true
-        default: false
-        }
+        self == .unauthorized401
     }
 
     var title: String {

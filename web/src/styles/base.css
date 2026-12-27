@@ -20,7 +20,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .wx img { display: block; }
 .wx :focus-visible { outline: 2px solid var(--jade); outline-offset: 2px; }
 
-.mono, .odo { font-family: inherit; font-variant-numeric: tabular-nums; letter-spacing: 0; }
+.mono { font-family: inherit; font-variant-numeric: tabular-nums; letter-spacing: 0; }
 .muted { color: var(--muted); }
 .subtle { color: var(--subtle); }
 .meta { font-size: 13px; color: var(--subtle); }
@@ -60,20 +60,6 @@ button, input, textarea, select { font: inherit; color: inherit; }
   padding: 0;
 }
 
-/* Icons */
-.wx svg.i {
-  width: 18px;
-  height: 18px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.wx svg.i.s { width: 15px; height: 15px; }
-.wx svg.i.xs { width: 12px; height: 12px; stroke-width: 2; }
-
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -97,8 +83,6 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .btn-secondary:hover { filter: brightness(.96); }
 .btn-ghost { background: transparent; color: var(--ink); }
 .btn-ghost:hover { background: var(--fill-2); }
-.btn-danger { background: var(--danger-soft); color: var(--danger-ink); }
-.btn-danger:hover { filter: brightness(.95); }
 .btn-jade { background: var(--g-lens); color: var(--ink); }
 .btn-jade:hover { background: var(--fill); }
 .btn-sm { height: 30px; padding: 0 11px; font-size: 13px; border-radius: 15px; }
@@ -161,10 +145,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
   color: var(--ink);
 }
 .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.avatar.s28 { width: 28px; height: 28px; border-radius: 7px; font-size: 11px; }
-.avatar.s36 { width: 36px; height: 36px; border-radius: 8px; font-size: 13px; }
 .avatar.s40 { width: 44px; height: 44px; border-radius: 10px; font-size: 15px; }
-.avatar.s60 { width: 60px; height: 60px; border-radius: 13px; font-size: 20px; }
 .avatar-tone-0 { background: var(--tone-0-bg); color: var(--tone-0-fg); }
 .avatar-tone-1 { background: var(--tone-1-bg); color: var(--tone-1-fg); }
 .avatar-tone-2 { background: var(--tone-2-bg); color: var(--tone-2-fg); }
@@ -197,7 +178,7 @@ button.chip {
   cursor: pointer;
 }
 button.chip:hover { background: var(--fill); }
-button.chip.active, button.chip.jade { background: var(--jade); color: #FFFFFF; }
+button.chip.active { background: var(--jade); color: #FFFFFF; }
 button.chip.active:hover { background: var(--jade); }
 button.chip.yr1 { background: none; padding: 0 6px; gap: 0; }
 button.chip.yr1.active { background: var(--g-lens); color: var(--ink); font-weight: 600; }

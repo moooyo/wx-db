@@ -9,7 +9,7 @@ struct DiagnosticsPage: View {
     @State private var copiedFeedback = false
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private struct CheckRowModel: Identifiable {
+    struct CheckRowModel: Identifiable, Equatable {
         let id: String
         let name: String
         let value: String
@@ -87,6 +87,20 @@ struct DiagnosticsPage: View {
     }
 
     private var doctorRows: [CheckRowModel] {
+        Self.makeDoctorRows(for: manager)
+    }
+
+    @MainActor
+    static func makeDoctorRows(for manager: SyncManager) -> [CheckRowModel] {
+        if manager.doctorRunningStep != nil {
+            return [
+                CheckRowModel(id: "sql", name: "SQLCipher 数据库解密", value: "检查中", state: .running, note: nil, monospacedNote: true),
+                CheckRowModel(id: "v2", name: "图片 V2 AES 密钥", value: "等待", state: .skipped, note: nil, monospacedNote: false),
+                CheckRowModel(id: "xor", name: "XOR 尾字节", value: "等待", state: .skipped, note: nil, monospacedNote: false),
+                CheckRowModel(id: "fda", name: "完全磁盘访问", value: "等待", state: .skipped, note: nil, monospacedNote: false),
+            ]
+        }
+
         let doc = manager.doctorReport
         let sqlFailed = manager.doctorError != nil
             || (doc != nil && (doc!.shards_decrypted < doc!.shards_found || !doc!.errors.isEmpty))
@@ -97,46 +111,50 @@ struct DiagnosticsPage: View {
         }()
         let sqlNote: String? = {
             if let err = manager.doctorError, !err.isEmpty { return err }
-            if let firstErr = doc?.errors.first, !firstErr.isEmpty { return firstErr }
-            return nil
+            guard let doc else { return nil }
+            let nonEmpty = doc.errors
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if nonEmpty.isEmpty {
+                return doc.shards_decrypted < doc.shards_found
+                    ? "有 \(doc.shards_found - doc.shards_decrypted) 个分片未能解密，请检查钥匙串密钥"
+                    : nil
+            }
+            if nonEmpty.count == 1 {
+                return nonEmpty[0]
+            }
+            if nonEmpty.count == 2 {
+                return nonEmpty.joined(separator: "\n")
+            }
+            return "\(nonEmpty[0])\n\(nonEmpty[1])（另有 \(nonEmpty.count - 2) 项错误，详见日志）"
         }()
         let sqlState: CheckIconState = (doc == nil && manager.doctorError == nil) ? .skipped : (sqlFailed ? .bad : .ok)
 
         let v2Val: String = doc == nil ? "未检查" : (doc!.v2_key_detected ? "已发现" : "未找到")
         let v2State: CheckIconState = doc == nil ? .skipped : (doc!.v2_key_detected ? .ok : .bad)
+        let v2Note: String? = (doc != nil && !doc!.v2_key_detected)
+            ? "未能提取图片 V2 AES 密钥，部分新版图片可能无法解密"
+            : nil
 
-        let xorVal: String = doc == nil ? "未检查" : "正常"
-        let xorState: CheckIconState = doc == nil ? .skipped : .ok
+        let xorOK = doc?.hasValidXorTailKey ?? false
+        let xorVal: String = doc == nil ? "未检查" : (xorOK ? "正常" : "未找到")
+        let xorState: CheckIconState = doc == nil ? .skipped : (xorOK ? .ok : .bad)
+        let xorNote: String? = (doc != nil && !xorOK)
+            ? "未检测到图片 XOR 尾字节，部分非 JPEG 图片可能无法解码"
+            : nil
 
         let fdaVal = manager.hasFullDiskAccess ? "已授权" : "未授权"
         let fdaState: CheckIconState = manager.hasFullDiskAccess ? .ok : .bad
+        let fdaNote: String? = manager.hasFullDiskAccess
+            ? nil
+            : "前往「系统设置 › 隐私与安全性 › 完全磁盘访问权限」允许 WxDbSync"
 
         return [
-            resolveDoctorStep(0, id: "sql", name: "SQLCipher 数据库解密", value: sqlVal, state: sqlState, note: sqlFailed ? sqlNote : nil, monospacedNote: true),
-            resolveDoctorStep(1, id: "v2", name: "图片 V2 AES 密钥", value: v2Val, state: v2State, note: nil, monospacedNote: true),
-            resolveDoctorStep(2, id: "xor", name: "XOR 尾字节", value: xorVal, state: xorState, note: nil, monospacedNote: true),
-            resolveDoctorStep(3, id: "fda", name: "完全磁盘访问", value: fdaVal, state: fdaState, note: nil, monospacedNote: false),
+            CheckRowModel(id: "sql", name: "SQLCipher 数据库解密", value: sqlVal, state: sqlState, note: sqlFailed ? sqlNote : nil, monospacedNote: true),
+            CheckRowModel(id: "v2", name: "图片 V2 AES 密钥", value: v2Val, state: v2State, note: v2Note, monospacedNote: false),
+            CheckRowModel(id: "xor", name: "XOR 尾字节", value: xorVal, state: xorState, note: xorNote, monospacedNote: false),
+            CheckRowModel(id: "fda", name: "完全磁盘访问", value: fdaVal, state: fdaState, note: fdaNote, monospacedNote: false),
         ]
-    }
-
-    private func resolveDoctorStep(
-        _ index: Int,
-        id: String,
-        name: String,
-        value: String,
-        state: CheckIconState,
-        note: String?,
-        monospacedNote: Bool
-    ) -> CheckRowModel {
-        if let running = manager.doctorRunningStep {
-            if index > running {
-                return CheckRowModel(id: id, name: name, value: "等待", state: .skipped, note: nil, monospacedNote: monospacedNote)
-            }
-            if index == running {
-                return CheckRowModel(id: id, name: name, value: "检查中", state: .running, note: nil, monospacedNote: monospacedNote)
-            }
-        }
-        return CheckRowModel(id: id, name: name, value: value, state: state, note: note, monospacedNote: monospacedNote)
     }
 
     // MARK: - Right Checklist: Server Connection
@@ -181,29 +199,38 @@ struct DiagnosticsPage: View {
     }
 
     private var connectionRows: [CheckRowModel] {
-        let status = manager.appStatus
-        let isOffline = status.isOffline
-        let isAuth401 = status.isAuthError
-        let is503 = status.isServiceUnavailable
+        Self.makeConnectionRows(for: manager)
+    }
+
+    @MainActor
+    static func makeConnectionRows(for manager: SyncManager) -> [CheckRowModel] {
+        // Derive directly from underlying connectivity/auth signals so syncing/setup never masks errors.
+        let offlineReason = manager.detectedOfflineReason
+        let authCode = manager.detectedAuthErrorCode
+        let isOffline = offlineReason != nil
+        let isAuth401 = !isOffline && authCode == 401
+        let is503 = !isOffline && authCode == 503
+        let isReachable = !isOffline && (manager.remoteLatencyMs != nil || manager.remoteStatus != nil || isAuth401 || is503)
 
         let hostVal: String = isOffline
-            ? "连接超时"
-            : (manager.remoteLatencyMs.map { "\($0) ms" } ?? "未检查")
+            ? (offlineReason ?? "连接超时")
+            : (manager.remoteLatencyMs.map { "\($0) ms" } ?? (isReachable ? "可达" : "未检查"))
         let hostState: CheckIconState = isOffline
             ? .bad
-            : (manager.remoteLatencyMs != nil ? .ok : .skipped)
+            : (isReachable ? .ok : .skipped)
         let hostNote: String? = isOffline ? "检查网络，或确认服务器正在运行" : nil
 
+        // When HTTP 503 (sync disabled) is returned, token auth is skipped on the server.
         let tokenVal: String = {
-            if isOffline { return "未检查" }
+            if isOffline || is503 { return "未检查" }
             if isAuth401 { return "401 无效" }
-            if manager.remoteStatus != nil || is503 { return "有效" }
+            if manager.remoteStatus != nil { return "有效" }
             return "未检查"
         }()
         let tokenState: CheckIconState = {
-            if isOffline { return .skipped }
+            if isOffline || is503 { return .skipped }
             if isAuth401 { return .bad }
-            if manager.remoteStatus != nil || is503 { return .ok }
+            if manager.remoteStatus != nil { return .ok }
             return .skipped
         }()
         let tokenNote: String? = isAuth401 ? "已在服务器吊销，或输入有误" : nil
@@ -222,35 +249,39 @@ struct DiagnosticsPage: View {
         }()
         let apiNote: String? = is503 ? "在服务器配置 WX_DB_SYNC_TOKEN 后重启" : nil
 
-        let lastPushDate = manager.lastSuccessfulPushDate ?? manager.lastSyncDate
+        let baseRows = [
+            CheckRowModel(id: "host", name: manager.config.serverHostDisplay, value: hostVal, state: hostState, note: hostNote, monospacedNote: false),
+            CheckRowModel(id: "token", name: "Sync Token", value: tokenVal, state: tokenState, note: tokenNote, monospacedNote: false),
+            CheckRowModel(id: "api", name: "同步接口", value: apiVal, state: apiState, note: apiNote, monospacedNote: false),
+        ]
+
+        let resolvedCheckRows: [CheckRowModel]
+        if let running = manager.connectionRunningStep {
+            let clampedRunning = max(0, min(running, baseRows.count - 1))
+            let earlierFailed = baseRows.prefix(clampedRunning).contains { $0.state == .bad }
+            if earlierFailed {
+                resolvedCheckRows = baseRows
+            } else {
+                resolvedCheckRows = baseRows.enumerated().map { idx, row in
+                    if idx > clampedRunning {
+                        return CheckRowModel(id: row.id, name: row.name, value: "等待", state: .skipped, note: nil, monospacedNote: false)
+                    }
+                    if idx == clampedRunning {
+                        return CheckRowModel(id: row.id, name: row.name, value: "检查中", state: .running, note: nil, monospacedNote: false)
+                    }
+                    return row
+                }
+            }
+        } else {
+            resolvedCheckRows = baseRows
+        }
+
+        let lastPushDate = manager.lastSuccessfulPushDate
         let pushVal = lastPushDate.map { Format.hms($0) } ?? "尚未推送"
         let pushState: CheckIconState = lastPushDate != nil ? .ok : .skipped
+        let lastPushRow = CheckRowModel(id: "last-push", name: "上次成功推送", value: pushVal, state: pushState, note: nil, monospacedNote: false)
 
-        return [
-            resolveConnectionStep(0, id: "host", name: manager.config.serverHostDisplay, value: hostVal, state: hostState, note: hostNote),
-            resolveConnectionStep(1, id: "token", name: "Sync Token", value: tokenVal, state: tokenState, note: tokenNote),
-            resolveConnectionStep(2, id: "api", name: "同步接口", value: apiVal, state: apiState, note: apiNote),
-            CheckRowModel(id: "last-push", name: "上次成功推送", value: pushVal, state: pushState, note: nil, monospacedNote: false),
-        ]
-    }
-
-    private func resolveConnectionStep(
-        _ index: Int,
-        id: String,
-        name: String,
-        value: String,
-        state: CheckIconState,
-        note: String?
-    ) -> CheckRowModel {
-        if let running = manager.connectionRunningStep {
-            if index > running {
-                return CheckRowModel(id: id, name: name, value: "等待", state: .skipped, note: nil, monospacedNote: false)
-            }
-            if index == running {
-                return CheckRowModel(id: id, name: name, value: "检查中", state: .running, note: nil, monospacedNote: false)
-            }
-        }
-        return CheckRowModel(id: id, name: name, value: value, state: state, note: note, monospacedNote: false)
+        return resolvedCheckRows + [lastPushRow]
     }
 
     private func checkRowView(_ row: CheckRowModel) -> some View {
@@ -276,7 +307,7 @@ struct DiagnosticsPage: View {
                     Text(note)
                         .font(row.monospacedNote ? .system(size: 12, design: .monospaced) : .system(size: 12))
                         .foregroundStyle(DS.secondaryLabel)
-                        .lineLimit(2)
+                        .lineLimit(3)
                         .textSelection(.enabled)
                 }
             }
@@ -327,6 +358,7 @@ struct DiagnosticsPage: View {
                         }
                     }
                     .buttonStyle(WxCapsuleButtonStyle(prominent: false, small: true))
+                    .disabled(displayedLogs.isEmpty)
 
                     Button {
                         manager.clearLogs()

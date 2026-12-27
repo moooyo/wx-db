@@ -89,7 +89,6 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
         />
 
         <h1
-          class="serif"
           style={{
             margin: 0,
             fontSize: 'clamp(22px, 6.2vw, 32px)',
@@ -108,7 +107,7 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
           style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}
         >
           <div
-            class={`login-capsule island-morph ${phase === 'error' ? 'error' : ''} ${shaking ? 'shake' : ''}`}
+            class={`login-capsule ${phase === 'error' ? 'error' : ''} ${shaking ? 'shake' : ''}`}
             style={capsuleStyle}
           >
             {phase === 'verifying' ? (
@@ -116,7 +115,7 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
             ) : phase === 'done' ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '0 20px' }}>
                 <span style={{ color: '#8AE3B8', fontWeight: 500 }}>欢迎回来</span>
-                <button type="button" class="btn btn-jade btn-sm press" onClick={onSuccess}>
+                <button type="button" class="btn btn-jade btn-sm" onClick={onSuccess}>
                   进入档案
                 </button>
               </div>
@@ -140,7 +139,6 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
                 />
                 <button
                   type="button"
-                  class="press"
                   aria-label={showToken ? '隐藏访问令牌' : '显示访问令牌'}
                   title={showToken ? '隐藏令牌' : '显示令牌'}
                   onClick={() => setShowToken((v) => !v)}
@@ -167,7 +165,6 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
                 </button>
                 <button
                   type="submit"
-                  class="press"
                   aria-label="登录"
                   style={{
                     width: '40px',
@@ -192,7 +189,7 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
           <div
             role="alert"
             aria-live="polite"
-            style={{ minHeight: '20px', fontSize: 'var(--fs-meta)', color: '#F59E94' }}
+            style={{ minHeight: '20px', fontSize: '12px', color: '#F59E94' }}
           >
             {errMsg}
           </div>

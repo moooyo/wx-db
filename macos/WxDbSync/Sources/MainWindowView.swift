@@ -10,6 +10,8 @@ struct MainWindowView: View {
     let openOnboarding: () -> Void
 
     @Environment(\.controlActiveState) private var controlActiveState
+    @FocusState private var sidebarFocused: Bool
+    @State private var detailViewportHeight: CGFloat = 760
 
     var body: some View {
         NavigationSplitView {
@@ -50,7 +52,7 @@ struct MainWindowView: View {
                 Group {
                     switch manager.selectedSection {
                     case .overview:
-                        OverviewPage(manager: manager)
+                        OverviewPage(manager: manager, viewportHeight: detailViewportHeight)
                     case .history:
                         HistoryPage(manager: manager)
                     case .queue:
@@ -62,12 +64,19 @@ struct MainWindowView: View {
                 .padding(.horizontal, DS.pagePaddingX)
                 .padding(.bottom, DS.pagePaddingBottom)
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if newHeight > 0 && abs(newHeight - detailViewportHeight) >= 1 {
+                    detailViewportHeight = newHeight
+                }
+            }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .safeAreaBar(edge: .top, spacing: 0) {
                 StatusHeaderView(
                     manager: manager,
-                    opaqueBackground: manager.selectedSection != .overview,
+                    opaqueBackground: false,
                     openSettingsServer: openSettingsServer,
                     openOnboarding: openOnboarding
                 )
@@ -92,6 +101,7 @@ struct MainWindowView: View {
                         : "\(manager.diagnosticsBadgeCount) 个问题"
                 ) {
                     manager.selectedSection = section
+                    sidebarFocused = true
                 }
                 .listRowInsets(EdgeInsets(top: 1, leading: 2, bottom: 1, trailing: 2))
                 .listRowBackground(Color.clear)
@@ -99,6 +109,15 @@ struct MainWindowView: View {
             }
         }
         .listStyle(.sidebar)
+        .focusable()
+        .focused($sidebarFocused)
+        .focusEffectDisabled()
+        .onKeyPress(.upArrow) {
+            moveSidebarSelection(delta: -1)
+        }
+        .onKeyPress(.downArrow) {
+            moveSidebarSelection(delta: 1)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             SidebarAccountFooter(
                 account: manager.config.wxid.isEmpty ? "未识别微信账号" : manager.config.wxid,
@@ -108,6 +127,14 @@ struct MainWindowView: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
         }
+    }
+
+    private func moveSidebarSelection(delta: Int) -> KeyPress.Result {
+        let all = SidebarSection.allCases
+        guard let idx = all.firstIndex(of: manager.selectedSection) else { return .ignored }
+        let nextIdx = min(all.count - 1, max(0, idx + delta))
+        manager.selectedSection = all[nextIdx]
+        return .handled
     }
 
     private func badgeCount(for section: SidebarSection) -> Int {
@@ -127,13 +154,12 @@ private struct SidebarNavRow: View {
     let badgeFill: Color
     let badgeAccessibility: String
     let action: () -> Void
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: section.icon)
-                    .font(.system(size: 15.5, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(isInactive ? DS.secondaryLabel : DS.accent)
                     .frame(width: 18, alignment: .center)
 
@@ -153,18 +179,29 @@ private struct SidebarNavRow: View {
             .padding(.trailing, 8)
             .frame(height: 32)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                rowBackground,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(SidebarNavRowButtonStyle(isSelected: isSelected, isInactive: isInactive))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
+}
 
-    private var rowBackground: Color {
+private struct SidebarNavRowButtonStyle: ButtonStyle {
+    let isSelected: Bool
+    let isInactive: Bool
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        configuration.label
+            .background(backgroundColor(isPressed: configuration.isPressed), in: shape)
+            .contentShape(shape)
+            .onHover { isHovered = $0 }
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if isPressed {
+            return DS.pressedOverlay
+        }
         if isSelected {
             return isInactive ? DS.sunken : DS.accentTint
         }

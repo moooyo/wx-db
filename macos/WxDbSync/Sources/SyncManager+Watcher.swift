@@ -66,12 +66,7 @@ extension SyncManager {
             return
         }
         let catchupIntervalSecs = config.autoSyncEnabled ? max(30, config.syncIntervalSeconds) : 0
-        let runConfig = CollectorRunConfig(
-            from: config,
-            syncToken: apiToken,
-            catchupIntervalSeconds: catchupIntervalSecs,
-            keyHex: resolveWeChatKeyHex(for: config.account)
-        )
+        let runConfig = makeCollectorRunConfig(catchupIntervalSeconds: catchupIntervalSecs)
         guard !runConfig.serverURL.isEmpty, !runConfig.wechatDir.isEmpty, !runConfig.wxid.isEmpty else {
             scheduleNextSync()
             return
@@ -136,8 +131,7 @@ extension SyncManager {
                 self.consecutiveWatcherExits = 0
                 if !self.realtimeRunning { self.realtimeRunning = true }
                 self.realtimeStartedAt = Date()
-                if self.realtimeError != nil { self.realtimeError = nil }
-                if self.realtimeCatchupError != nil { self.realtimeCatchupError = nil }
+                self.clearStaleRealtimeErrors()
                 self.lastCatchupSyncMs = 0
                 self.scheduleNextSync()
                 let catchupNote = catchupIntervalSecs > 0 ? "，内置补同步 \(catchupIntervalSecs)s" : "，已关闭定期补同步"
@@ -172,6 +166,7 @@ extension SyncManager {
         pendingManualSyncEchoes = 0
         manualSyncEchoDeadline = .distantPast
         watcherBackfillProgress = nil
+        clearStaleRealtimeErrors()
 
         if let handle {
             handle.stop(waitForExit: waitForExit)
@@ -219,8 +214,6 @@ extension SyncManager {
         }
         if realtimeMessageShards != st.message_shards { realtimeMessageShards = st.message_shards }
         if realtimeMediaShards != st.media_shards { realtimeMediaShards = st.media_shards }
-        if realtimePendingMedia != st.pending_media { realtimePendingMedia = st.pending_media }
-        if realtimePendingVoices != st.pending_voices { realtimePendingVoices = st.pending_voices }
 
         let prevRecalls = realtimeSpool?.recalls_captured_total ?? 0
         if realtimeSpool != st.spool {

@@ -3,7 +3,6 @@ import type { ToastItem } from '../lib/ui-types';
 
 export interface ToastDeckProps {
   toasts: ToastItem[];
-  onDismiss?: (id: number) => void;
   onHoverChange?: (hovered: boolean) => void;
 }
 

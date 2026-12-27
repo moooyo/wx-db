@@ -440,7 +440,7 @@ export function ArticlesPage({
       }}
     >
       <div class="stage">
-        <aside class="sheet list w" aria-label="文章列表">
+        <aside class="list w" aria-label="文章列表">
           <div
             ref={listRef}
             class="scr lscr"
@@ -502,7 +502,6 @@ export function ArticlesPage({
               error={Boolean(articlesFeed.moreError)}
               cursor={articlesFeed.nextCursor}
               onLoadMore={() => void articlesFeed.loadMore()}
-              compact
             />
           </div>
 
@@ -530,7 +529,7 @@ export function ArticlesPage({
             </div>
             <button
               type="button"
-              class="round gl press"
+              class="round gl"
               aria-label="导入 .mhtml"
               title="导入 .mhtml"
               onClick={() => setImpOpen(true)}
@@ -601,7 +600,7 @@ export function ArticlesPage({
                       {notice.canRetry && (
                         <button
                           type="button"
-                          class="btn btn-secondary press"
+                          class="btn btn-secondary"
                           style={{ minWidth: '106px' }}
                           onClick={() => void handleRetry()}
                         >
@@ -611,7 +610,7 @@ export function ArticlesPage({
                       {notice.canImport && (
                         <button
                           type="button"
-                          class="btn btn-primary press"
+                          class="btn btn-primary"
                           onClick={() => setImpOpen(true)}
                         >
                           导入 .mhtml
@@ -785,7 +784,7 @@ export function ArticlesPage({
           />
           <button
             type="button"
-            class={`ldz-zone ${impBusy ? 'phase-busy' : ''}`}
+            class="ldz-zone"
             style={{
               width: '100%',
               minHeight: '180px',

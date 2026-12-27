@@ -36,9 +36,10 @@ struct SettingsWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // 28pt titlebar safe area + 14pt top + 56pt pill + 18pt bottom = 116pt floating header
             floatingTabBar
-                .padding(.top, 10)
-                .padding(.bottom, 14)
+                .padding(.top, 14)
+                .padding(.bottom, 18)
 
             // Active tab content pinned to top-leading without cross-tab height/transition fighting
             Group {
@@ -98,10 +99,28 @@ struct SettingsWindowView: View {
         .onAppear {
             syncServerDraftFromManager()
             draftKeychainAccount = manager.config.account
-            manager.refreshPermissions()
+            refreshSystemStatus()
         }
         .onDisappear {
             commitKeychainAccount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshSystemStatus()
+        }
+        .onChange(of: manager.selectedSettingsTab) { oldTab, newTab in
+            if oldTab == .source {
+                commitKeychainAccount()
+            }
+            if newTab == .server {
+                if !isServerDirty {
+                    draftURL = manager.config.apiBaseURL
+                    draftToken = manager.apiToken
+                }
+                syncServerOutcomeWithAuthError()
+            }
+        }
+        .onChange(of: manager.detectedAuthErrorCode) { _, _ in
+            syncServerOutcomeWithAuthError()
         }
         .onChange(of: manager.config.apiBaseURL) { _, newValue in
             if !isServerDirty {
@@ -295,10 +314,10 @@ struct SettingsWindowView: View {
                             .disabled(isRunning)
                         } else {
                             Button("还原") {
-                                syncServerDraftFromManager()
                                 serverOutcome = nil
                                 lastVerifiedResult = nil
                                 lastTestWasSave = false
+                                syncServerDraftFromManager()
                             }
                             .buttonStyle(WxCapsuleButtonStyle(prominent: false))
                             .disabled(isRunning)
@@ -338,15 +357,27 @@ struct SettingsWindowView: View {
         }
     }
 
+    private func refreshSystemStatus() {
+        manager.loginItemEnabled = LoginItemService.isInstalled()
+        manager.refreshPermissions()
+    }
+
     private func syncServerDraftFromManager() {
         draftURL = manager.config.apiBaseURL
         draftToken = manager.apiToken
-        if serverOutcome == nil {
-            if manager.appStatus.isAuthError || manager.detectedAuthErrorCode == 401 {
+        syncServerOutcomeWithAuthError()
+    }
+
+    private func syncServerOutcomeWithAuthError() {
+        guard !isServerDirty, serverOutcome?.isRunning != true else { return }
+        if let code = manager.detectedAuthErrorCode {
+            if code == 401 {
                 serverOutcome = .unauthorized401
-            } else if manager.appStatus.isServiceUnavailable || manager.detectedAuthErrorCode == 503 {
+            } else if code == 503 {
                 serverOutcome = .unavailable503
             }
+        } else if serverOutcome == .unauthorized401 || serverOutcome == .unavailable503 {
+            serverOutcome = nil
         }
     }
 
@@ -419,7 +450,7 @@ struct SettingsWindowView: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
                 }
-                .frame(minHeight: 52)
+                .frame(minHeight: 50)
             }
 
             // Group 2: Scheduled Catch-up Sync
@@ -449,15 +480,16 @@ struct SettingsWindowView: View {
                             ],
                             selection: Binding(
                                 get: { manager.config.syncIntervalSeconds },
-                                set: {
-                                    manager.updateSyncInterval($0)
+                                set: { newValue in
+                                    guard newValue != manager.config.syncIntervalSeconds else { return }
+                                    manager.updateSyncInterval(newValue)
                                     flashSaved(.sched)
                                 }
                             ),
                             accessibilityLabelText: "同步间隔"
                         )
                     }
-                    .frame(minHeight: 52)
+                    .frame(minHeight: 50)
                     .disabled(!schedEnabled)
                     .opacity(schedEnabled ? 1.0 : 0.4)
                 }
@@ -474,7 +506,7 @@ struct SettingsWindowView: View {
                                 Text("纯内存模式")
                                     .font(.system(size: 13))
                                     .foregroundStyle(.primary)
-                                Text("数据在内存里攒批直推，日常不写硬盘")
+                                Text(memEnabled ? "数据在内存里攒批直推，日常不写硬盘" : "已关闭，新消息会直接写入硬盘队列后再推送")
                                     .font(.system(size: 12))
                                     .foregroundStyle(DS.secondaryLabel)
                             }
@@ -482,15 +514,16 @@ struct SettingsWindowView: View {
 
                             Toggle("纯内存模式", isOn: Binding(
                                 get: { manager.config.pureMemoryMode },
-                                set: {
-                                    manager.togglePureMemoryMode($0)
+                                set: { newValue in
+                                    guard newValue != manager.config.pureMemoryMode else { return }
+                                    manager.togglePureMemoryMode(newValue)
                                     flashSaved(.mem)
                                 }
                             ))
                             .toggleStyle(.switch)
                             .labelsHidden()
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
 
                         WxDivider()
 
@@ -509,15 +542,16 @@ struct SettingsWindowView: View {
                                 ],
                                 selection: Binding(
                                     get: { manager.config.maxMemorySpoolMiB },
-                                    set: {
-                                        manager.updateMemorySpoolMiB($0)
+                                    set: { newValue in
+                                        guard newValue != manager.config.maxMemorySpoolMiB else { return }
+                                        manager.updateMemorySpoolMiB(newValue)
                                         flashSaved(.mem)
                                     }
                                 ),
                                 accessibilityLabelText: "内存上限"
                             )
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
                         .disabled(!memEnabled)
                         .opacity(memEnabled ? 1.0 : 0.4)
 
@@ -537,15 +571,16 @@ struct SettingsWindowView: View {
                                 ],
                                 selection: Binding(
                                     get: { manager.config.spillAfterSeconds },
-                                    set: {
-                                        manager.updateSpillAfterSeconds($0)
+                                    set: { newValue in
+                                        guard newValue != manager.config.spillAfterSeconds else { return }
+                                        manager.updateSpillAfterSeconds(newValue)
                                         flashSaved(.mem)
                                     }
                                 ),
                                 accessibilityLabelText: "断网多久后写入硬盘"
                             )
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
                         .disabled(!memEnabled)
                         .opacity(memEnabled ? 1.0 : 0.4)
 
@@ -565,21 +600,26 @@ struct SettingsWindowView: View {
                                 ],
                                 selection: Binding(
                                     get: { manager.config.flushIntervalSeconds },
-                                    set: {
-                                        manager.updateFlushIntervalSeconds($0)
+                                    set: { newValue in
+                                        guard newValue != manager.config.flushIntervalSeconds else { return }
+                                        manager.updateFlushIntervalSeconds(newValue)
                                         flashSaved(.mem)
                                     }
                                 ),
                                 accessibilityLabelText: "推送间隔"
                             )
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
                         .disabled(!memEnabled)
                         .opacity(memEnabled ? 1.0 : 0.4)
                     }
                 }
 
-                Text("内存到达上限、离线时遇到撤回，或退出 App 时，也会立即写入硬盘。")
+                Text(
+                    memEnabled
+                        ? "内存到达上限、离线时遇到撤回，或退出 App 时，也会立即写入硬盘。"
+                        : "关闭纯内存模式后，新采集的消息会立即写入硬盘队列，内存上限等参数不生效。"
+                )
                     .font(.system(size: 12))
                     .foregroundStyle(DS.secondaryLabel)
                     .padding(.top, 8)
@@ -618,7 +658,7 @@ struct SettingsWindowView: View {
 
                             accountPopupMenu
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
 
                         WxDivider()
 
@@ -640,7 +680,7 @@ struct SettingsWindowView: View {
                                 }
                             )
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
 
                         WxDivider()
 
@@ -664,7 +704,7 @@ struct SettingsWindowView: View {
                             }
                             .buttonStyle(WxCapsuleButtonStyle(prominent: false, small: true))
                         }
-                        .frame(minHeight: 52)
+                        .frame(minHeight: 50)
                     }
                 }
             }
@@ -688,7 +728,7 @@ struct SettingsWindowView: View {
 
                         spoolPopupMenu
                     }
-                    .frame(minHeight: 52)
+                    .frame(minHeight: 50)
                 }
             }
         }
@@ -710,6 +750,7 @@ struct SettingsWindowView: View {
         return Menu {
             ForEach(accounts) { acct in
                 Button {
+                    guard acct.dir != manager.config.wechatDir || acct.wxid != manager.config.wxid else { return }
                     manager.selectWeChatAccount(dir: acct.dir, wxid: acct.wxid)
                     flashSaved(.src)
                 } label: {
@@ -730,7 +771,7 @@ struct SettingsWindowView: View {
             PopupCapsuleLabel(title: currentWxid, monospaced: !manager.config.wxid.isEmpty)
         }
         .menuStyle(.button)
-        .buttonStyle(.plain)
+        .buttonStyle(PopupCapsuleButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("微信账号：\(currentWxid)")
@@ -743,6 +784,7 @@ struct SettingsWindowView: View {
 
         return Menu {
             Button {
+                guard defaultPath != manager.config.spoolDir else { return }
                 manager.updateSpoolDir(defaultPath)
                 flashSaved(.spool)
             } label: {
@@ -754,6 +796,7 @@ struct SettingsWindowView: View {
             }
 
             Button {
+                guard docsPath != manager.config.spoolDir else { return }
                 manager.updateSpoolDir(docsPath)
                 flashSaved(.spool)
             } label: {
@@ -773,7 +816,7 @@ struct SettingsWindowView: View {
             PopupCapsuleLabel(title: currentLabel, monospaced: false)
         }
         .menuStyle(.button)
-        .buttonStyle(.plain)
+        .buttonStyle(PopupCapsuleButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("暂存目录：\(currentLabel)")
@@ -816,8 +859,16 @@ struct SettingsWindowView: View {
 
     private func commitKeychainAccount() {
         let trimmed = draftKeychainAccount.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != manager.config.account else { return }
+        guard !trimmed.isEmpty else {
+            draftKeychainAccount = manager.config.account
+            return
+        }
+        guard trimmed != manager.config.account else {
+            draftKeychainAccount = trimmed
+            return
+        }
         manager.updateKeychainAccount(trimmed)
+        draftKeychainAccount = trimmed
         flashSaved(.src)
     }
 
@@ -832,6 +883,7 @@ struct SettingsWindowView: View {
         }
         if panel.runModal() == .OK, let url = panel.url {
             let inferred = AppConfig.inferWxid(from: url.path) ?? url.lastPathComponent
+            guard url.path != manager.config.wechatDir || inferred != manager.config.wxid else { return }
             manager.selectWeChatAccount(dir: url.path, wxid: inferred)
             flashSaved(.src)
         }
@@ -848,6 +900,7 @@ struct SettingsWindowView: View {
             panel.directoryURL = URL(fileURLWithPath: manager.config.spoolDir, isDirectory: true)
         }
         if panel.runModal() == .OK, let url = panel.url {
+            guard url.path != manager.config.spoolDir else { return }
             manager.updateSpoolDir(url.path)
             flashSaved(.spool)
         }
@@ -857,8 +910,6 @@ struct SettingsWindowView: View {
 private struct PopupCapsuleLabel: View {
     let title: String
     let monospaced: Bool
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -869,24 +920,37 @@ private struct PopupCapsuleLabel: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(DS.secondaryLabel)
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 8)
-        .frame(height: 26)
-        .background(
-            Capsule()
-                .fill(DS.buttonFill)
-                .overlay {
-                    if isHovered {
-                        Capsule().fill(DS.hoverOverlay)
+    }
+}
+
+private struct PopupCapsuleButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .frame(height: 26)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .background(
+                Capsule()
+                    .fill(DS.buttonFill)
+                    .overlay {
+                        if configuration.isPressed {
+                            Capsule().fill(DS.pressedOverlay)
+                        } else if isHovered && isEnabled {
+                            Capsule().fill(DS.hoverOverlay)
+                        }
                     }
+            )
+            .overlay {
+                if contrast == .increased {
+                    Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
                 }
-        )
-        .overlay {
-            if contrast == .increased {
-                Capsule().strokeBorder(DS.fieldBorder, lineWidth: 1)
             }
-        }
-        .contentShape(Capsule())
-        .onHover { isHovered = $0 }
+            .contentShape(Capsule())
+            .onHover { isHovered = $0 }
     }
 }

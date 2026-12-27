@@ -56,7 +56,6 @@
 .cap .datebtn { width: auto; font-size: 14px; font-weight: 500; }
 .cap .btn { height: 36px; border-radius: 18px; color: var(--ink); }
 .cap .micro { white-space: nowrap; }
-.cap-t { padding: 0 20px; font-size: 17px; font-weight: 600; color: var(--ink); }
 
 /* Segmented Control (content track vs floating glass capsule) */
 .segw { flex: 1; min-width: 0; }
