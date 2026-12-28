@@ -607,11 +607,13 @@ async fn historical_media_auto_upgrade_is_event_driven_and_idempotent() -> Resul
     let queries: Vec<wx_db::db::ThumbUpgradeQuery> = ready
         .iter()
         .flat_map(|r| {
+            let candidate_bytes = r.upgrade_candidate_bytes();
             r.thumb_sha256s
                 .iter()
-                .map(|sha| wx_db::db::ThumbUpgradeQuery {
+                .map(move |sha| wx_db::db::ThumbUpgradeQuery {
                     thumb_sha256: sha.clone(),
                     role: r.role.clone(),
+                    candidate_bytes,
                 })
         })
         .collect();
@@ -1012,6 +1014,249 @@ async fn zstd_ingest_stream_and_admin_maintenance_endpoints() -> Result<()> {
         .json()
         .await?;
     assert_eq!(post_rebuild["total"], 1);
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn hd_secondary_upgrade_disk_scan_and_admin_repair_image_originals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let wechat_dir = dir.path().join("wechat");
+    let img_dir = wechat_dir.join("msg/attach/roommd5/2026-12/Img");
+    std::fs::create_dir_all(&img_dir)?;
+
+    let make_jpeg = |tag: u8, len: usize| -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, tag];
+        out.resize(len.saturating_sub(2), tag);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    };
+
+    // Realistic >= 1 KiB thumbnails so cross-message reuse and HD secondary upgrade apply.
+    let thumb1 = make_jpeg(0x11, 1600);
+    let mid1 = make_jpeg(0x12, 3200);
+    let hd1 = make_jpeg(0x13, 9600);
+    let thumb2 = make_jpeg(0x21, 1600);
+    let orig2 = make_jpeg(0x22, 4800);
+    let thumb3 = make_jpeg(0x31, 1600);
+    let orig3 = make_jpeg(0x32, 6400);
+
+    let thumb1_sha = objects::sha256_bytes(&thumb1);
+    let mid1_sha = objects::sha256_bytes(&mid1);
+    let hd1_sha = objects::sha256_bytes(&hd1);
+    let thumb2_sha = objects::sha256_bytes(&thumb2);
+    let orig2_sha = objects::sha256_bytes(&orig2);
+    let thumb3_sha = objects::sha256_bytes(&thumb3);
+    let orig3_sha = objects::sha256_bytes(&orig3);
+
+    let mut db = ArchiveDb::init(&archive_root, "wxid_me")?;
+    for data in [&thumb1, &mid1, &thumb2, &thumb3, &orig3] {
+        objects::put_bytes(db.paths(), data)?;
+    }
+    let blob_rec = |sha: &str, bytes: usize| {
+        IngestRecord::Blob(wx_db::db::BlobInput {
+            sha256: sha.into(),
+            bytes: Some(bytes as u64),
+            mime: Some("image/jpeg".into()),
+            media_kind: Some("image".into()),
+            ocr_text: None,
+            transcript_text: None,
+            transcript_segments_json: None,
+            enrich_model: None,
+        })
+    };
+    db.ingest_batch(&[
+        blob_rec(&thumb1_sha, thumb1.len()),
+        blob_rec(&mid1_sha, mid1.len()),
+        blob_rec(&thumb2_sha, thumb2.len()),
+        blob_rec(&thumb3_sha, thumb3.len()),
+        blob_rec(&orig3_sha, orig3.len()),
+        // Msg 201 already has mid1 `.dat` archived as `original`.
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_a:201".into(),
+            source_key: None,
+            room_id: "room_a".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(201),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_798_000_001,
+            sort_seq: 201,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(mid1_sha.clone()),
+                thumb_sha256: Some(thumb1_sha.clone()),
+                bytes: Some(mid1.len() as u64),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+        // Msg 202 has only thumb2 archived.
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_a:202".into(),
+            source_key: None,
+            room_id: "room_a".into(),
+            sender: "wxid_alice".into(),
+            server_id: Some(202),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_798_000_002,
+            sort_seq: 202,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "thumb".into(),
+                blob_sha256: Some(thumb2_sha.clone()),
+                thumb_sha256: Some(thumb2_sha.clone()),
+                bytes: Some(thumb2.len() as u64),
+                mime: Some("image/jpeg".into()),
+                filename: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+    ])?;
+
+    // Seed pre-existing un-reused thumb3 + orig3 rows directly in SQLite to exercise the live
+    // `/api/admin/maintenance/repair-image-originals` endpoint.
+    db.conn().execute(
+        "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, text, raw_json, updated_ms)
+         VALUES ('srv:room_b:301', 'room_b', 'wxid_alice', 3, 0, 1798000010, 301, '', '', 1),
+                ('srv:room_c:302', 'room_c', 'wxid_alice', 3, 0, 1798000011, 302, '', '', 1)",
+        [],
+    )?;
+    let id301: i64 = db
+        .conn()
+        .query_row("SELECT id FROM messages WHERE msg_key = 'srv:room_b:301'", [], |r| r.get(0))?;
+    let id302: i64 = db
+        .conn()
+        .query_row("SELECT id FROM messages WHERE msg_key = 'srv:room_c:302'", [], |r| r.get(0))?;
+    db.conn().execute(
+        "INSERT INTO message_attachments (message_id, slot, role, quality, blob_sha256, thumb_sha256)
+         VALUES (?1, 'main', 'image', 'original', ?2, ?3),
+                (?4, 'main', 'image', 'thumb', ?3, ?3)",
+        rusqlite::params![id301, orig3_sha, thumb3_sha, id302],
+    )?;
+    drop(db);
+
+    // Local disk has both `.dat` and `_h.dat` for msg 201 (scanner must prefer `_h.dat`), plus `.dat` for msg 202.
+    std::fs::write(img_dir.join("11111111111111111111111111111111_t.dat"), &thumb1)?;
+    std::fs::write(img_dir.join("11111111111111111111111111111111.dat"), &mid1)?;
+    std::fs::write(img_dir.join("11111111111111111111111111111111_h.dat"), &hd1)?;
+    std::fs::write(img_dir.join("22222222222222222222222222222222_t.dat"), &thumb2)?;
+    std::fs::write(img_dir.join("22222222222222222222222222222222.dat"), &orig2)?;
+
+    let (addr, server_handle) = spawn_server(
+        archive_root.clone(),
+        Some("api-tok".into()),
+        Some("sync-tok".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let transport = HttpSyncTransport::new(&base_url, "sync-tok")?;
+
+    // 1. Dry-run disk scan finds both upgrades without mutating archive.db.
+    let dry = wx_db::wechat::media_scan::scan_media_upgrades_async(
+        &wx_db::wechat::media_scan::MediaUpgradeScanOptions {
+            wechat_dir: wechat_dir.clone(),
+            wxid: "wxid_me".into(),
+            since_month: Some("2026-12".into()),
+            dry_run: true,
+        },
+        &transport,
+    )
+    .await?;
+    assert_eq!(dry.files_scanned, 2);
+    assert_eq!(dry.upgraded_records, 2);
+    assert_eq!(dry.blobs_staged, 2);
+
+    // 2. Live disk scan upgrades msg 201 (mid1 -> hd1) and msg 202 (thumb2 -> orig2).
+    let live = wx_db::wechat::media_scan::scan_media_upgrades_async(
+        &wx_db::wechat::media_scan::MediaUpgradeScanOptions {
+            wechat_dir: wechat_dir.clone(),
+            wxid: "wxid_me".into(),
+            since_month: Some("2026-12".into()),
+            dry_run: false,
+        },
+        &transport,
+    )
+    .await?;
+    assert_eq!(live.upgraded_records, 2);
+    assert_eq!(live.blobs_staged, 2);
+
+    // 3. Re-running disk scan is a zero-upload no-op.
+    let rerun = wx_db::wechat::media_scan::scan_media_upgrades_async(
+        &wx_db::wechat::media_scan::MediaUpgradeScanOptions {
+            wechat_dir: wechat_dir.clone(),
+            wxid: "wxid_me".into(),
+            since_month: Some("2026-12".into()),
+            dry_run: false,
+        },
+        &transport,
+    )
+    .await?;
+    assert_eq!(rerun.server_targets_matched, 0);
+    assert_eq!(rerun.upgraded_records, 0);
+
+    // 4. Admin repair-image-originals endpoint requires API token (rejects sync token) and backfills msg 302.
+    let client = reqwest::Client::new();
+    let denied = client
+        .post(format!("{base_url}/api/admin/maintenance/repair-image-originals"))
+        .bearer_auth("sync-tok")
+        .send()
+        .await?;
+    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let repair_resp: serde_json::Value = client
+        .post(format!("{base_url}/api/admin/maintenance/repair-image-originals"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(repair_resp["thumbs_upgraded"], 1);
+    assert_eq!(repair_resp["hd_upgraded"], 0);
+
+    // Verify all three upgraded rows in archive.db.
+    let ro = ArchiveDb::open_readonly(&archive_root)?;
+    for (mk, expected_sha) in [
+        ("srv:room_a:201", hd1_sha.as_str()),
+        ("srv:room_a:202", orig2_sha.as_str()),
+        ("srv:room_c:302", orig3_sha.as_str()),
+    ] {
+        let (q, sha): (String, String) = ro.conn().query_row(
+            "SELECT ma.quality, ma.blob_sha256
+             FROM message_attachments ma JOIN messages m ON m.id = ma.message_id
+             WHERE m.msg_key = ?1",
+            [mk],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(q, "original", "msg {mk}");
+        assert_eq!(sha, expected_sha, "msg {mk}");
+    }
 
     server_handle.abort();
     Ok(())

@@ -534,3 +534,63 @@ fn realtime_collector_preserves_cursors_and_recovers_after_transient_page_read_e
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn hardlinked_historical_media_with_old_mtime_and_fresh_ctime_is_observed() -> Result<()> {
+    use std::time::{Duration, SystemTime};
+
+    let tmp = tempfile::tempdir()?;
+    let wechat_dir = tmp.path().join("wx");
+    let room_a = wechat_dir.join("msg/attach/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/2026-12/Img");
+    let room_b = wechat_dir.join("msg/attach/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/2026-12/Img");
+    fs::create_dir_all(wechat_dir.join("db_storage"))?;
+    fs::create_dir_all(&room_a)?;
+    fs::create_dir_all(&room_b)?;
+
+    let src = room_a.join("11111111111111111111111111111111.dat");
+    let dst = room_b.join("22222222222222222222222222222222.dat");
+    fs::write(&src, b"\xFF\xD8\xFF\xE0demo-jpeg-payload\xFF\xD9")?;
+
+    // Backdate mtime by 2 hours before creating the cross-room hardlink so `dst` has an old mtime
+    // (outside the 5-minute window) alongside a fresh ctime.
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&src)?
+        .set_modified(two_hours_ago)?;
+    fs::hard_link(&src, &dst)?;
+
+    let mut collector = RealtimeCollector::open(
+        RealtimeOptions {
+            wechat_dir: wechat_dir.clone(),
+            wxid: "wxid_me".into(),
+            source_batch: Some("hl_ctime".into()),
+            replay_since_ts: None,
+        },
+        [0u8; 32],
+    )?;
+
+    let now = wx_protocol::now_ms();
+    collector.observe_historical_media_path(dst.clone(), now, true);
+    assert_eq!(
+        collector.historical_candidate_count(),
+        1,
+        "fresh ctime on cross-room hardlink must pass require_recent_mtime"
+    );
+
+    // A genuinely stale file whose both mtime and ctime are older than 5 minutes is still skipped.
+    let future_now = now + 60 * 60 * 1000;
+    let mut collector2 = RealtimeCollector::open(
+        RealtimeOptions {
+            wechat_dir,
+            wxid: "wxid_me".into(),
+            source_batch: Some("hl_stale".into()),
+            replay_since_ts: None,
+        },
+        [0u8; 32],
+    )?;
+    collector2.observe_historical_media_path(dst, future_now, true);
+    assert_eq!(collector2.historical_candidate_count(), 0);
+    Ok(())
+}

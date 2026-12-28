@@ -333,6 +333,168 @@ impl ArchiveDb {
         Ok(repaired)
     }
 
+    /// Upgrade existing `thumb` (and smaller mid-res `original`) image attachments in place by
+    /// reusing the largest `present` `original` image blob already archived under the exact same
+    /// `thumb_sha256` in another message or chat room.
+    ///
+    /// Skips tiny `< MIN_REUSE_THUMB_BYTES` thumbnails, user-purged attachments, and blocklisted
+    /// blobs, and enqueues `index_dirty` for any message whose effective OCR text changed.
+    pub fn repair_reusable_image_originals(&mut self) -> Result<ImageReuseReport> {
+        let blocked_blob_hashes: HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT key_hash FROM purge_blocklist WHERE entity_kind = 'blob'")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<HashSet<_>, _>>()?;
+            rows
+        };
+
+        struct UpgradeRow {
+            message_id: i64,
+            slot: String,
+            was_original: bool,
+            thumb_sha: String,
+            best_blob_sha: String,
+            best_w: Option<i64>,
+            best_h: Option<i64>,
+            dirty_ocr: bool,
+        }
+
+        let candidates: Vec<UpgradeRow> = {
+            let mut stmt = self.conn.prepare(
+                "WITH best_orig AS (
+                     SELECT thumb_sha256, blob_sha256, width, height, bytes, has_ocr
+                     FROM (
+                         SELECT ma.thumb_sha256,
+                                ma.blob_sha256,
+                                ma.width,
+                                ma.height,
+                                COALESCE(ob.bytes, 0) AS bytes,
+                                CASE WHEN ob.ocr_text IS NOT NULL AND length(trim(ob.ocr_text)) > 0
+                                     THEN 1 ELSE 0 END AS has_ocr,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY ma.thumb_sha256
+                                    ORDER BY COALESCE(ob.bytes, 0) DESC, ma.blob_sha256 ASC
+                                ) AS rn
+                         FROM message_attachments ma
+                         JOIN blobs ob ON ob.sha256 = ma.blob_sha256
+                         JOIN blobs tb ON tb.sha256 = ma.thumb_sha256
+                         WHERE ma.role = 'image'
+                           AND ma.quality = 'original'
+                           AND ma.thumb_sha256 IS NOT NULL
+                           AND ma.blob_sha256 IS NOT NULL
+                           AND ma.blob_sha256 != ma.thumb_sha256
+                           AND ob.status = 'present'
+                           AND COALESCE(tb.bytes, 0) >= ?1
+                     )
+                     WHERE rn = 1
+                 ),
+                 targets(message_id, slot, thumb_sha256) AS (
+                     SELECT ma.message_id, ma.slot, bo.thumb_sha256
+                     FROM message_attachments ma
+                     JOIN best_orig bo ON ma.thumb_sha256 = bo.thumb_sha256
+                     WHERE ma.role = 'image'
+                     UNION ALL
+                     SELECT ma.message_id, ma.slot, bo.thumb_sha256
+                     FROM message_attachments ma
+                     JOIN best_orig bo ON ma.blob_sha256 = bo.thumb_sha256
+                     WHERE ma.role = 'image'
+                       AND ma.quality != 'original'
+                       AND ma.thumb_sha256 IS NULL
+                 )
+                 SELECT t.message_id,
+                        t.slot,
+                        ma.quality,
+                        bo.thumb_sha256,
+                        bo.blob_sha256,
+                        bo.width,
+                        bo.height,
+                        bo.has_ocr,
+                        CASE WHEN cur.ocr_text IS NOT NULL AND length(trim(cur.ocr_text)) > 0
+                             THEN 1 ELSE 0 END AS old_has_ocr
+                 FROM targets t
+                 JOIN message_attachments ma
+                   ON ma.message_id = t.message_id AND ma.slot = t.slot
+                 JOIN best_orig bo ON bo.thumb_sha256 = t.thumb_sha256
+                 LEFT JOIN blobs cur ON cur.sha256 = ma.blob_sha256
+                 WHERE COALESCE(cur.status, '') != 'purged'
+                   AND (
+                        ma.quality != 'original'
+                     OR COALESCE(cur.status, '') != 'present'
+                     OR (ma.blob_sha256 IS NOT bo.blob_sha256 AND COALESCE(cur.bytes, 0) < bo.bytes)
+                   )",
+            )?;
+            let mut rows = stmt.query([MIN_REUSE_THUMB_BYTES])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let best_blob_sha: String = r.get(4)?;
+                if !blocked_blob_hashes.is_empty()
+                    && blocked_blob_hashes
+                        .contains(&objects::sha256_bytes(best_blob_sha.as_bytes()))
+                {
+                    continue;
+                }
+                let quality: String = r.get(2)?;
+                let new_has_ocr = r.get::<_, i64>(7)? != 0;
+                let old_has_ocr = r.get::<_, i64>(8)? != 0;
+                out.push(UpgradeRow {
+                    message_id: r.get(0)?,
+                    slot: r.get(1)?,
+                    was_original: quality == "original",
+                    thumb_sha: r.get(3)?,
+                    best_blob_sha,
+                    best_w: r.get(5)?,
+                    best_h: r.get(6)?,
+                    dirty_ocr: new_has_ocr || old_has_ocr,
+                });
+            }
+            out
+        };
+
+        if candidates.is_empty() {
+            return Ok(ImageReuseReport::default());
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut rep = ImageReuseReport::default();
+        let mut dirtied_msgs: HashSet<i64> = HashSet::new();
+        {
+            let mut upd = tx.prepare(
+                "UPDATE message_attachments
+                 SET quality = 'original',
+                     blob_sha256 = ?1,
+                     thumb_sha256 = ?2,
+                     width = COALESCE(?3, width),
+                     height = COALESCE(?4, height)
+                 WHERE message_id = ?5 AND slot = ?6",
+            )?;
+            for row in candidates {
+                let changed = upd.execute(params![
+                    row.best_blob_sha,
+                    row.thumb_sha,
+                    row.best_w,
+                    row.best_h,
+                    row.message_id,
+                    row.slot,
+                ])?;
+                if changed > 0 {
+                    if row.was_original {
+                        rep.hd_upgraded += 1;
+                    } else {
+                        rep.thumbs_upgraded += 1;
+                    }
+                    if row.dirty_ocr && dirtied_msgs.insert(row.message_id) {
+                        enqueue_dirty_tx(&tx, "message", row.message_id, "upsert")?;
+                        rep.messages_dirtied += 1;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(rep)
+    }
+
     pub fn status_summary(&self) -> Result<StatusSummary> {
         self.status_summary_with_enrich(None)
     }

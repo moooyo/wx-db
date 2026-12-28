@@ -1227,6 +1227,157 @@ fn update_changed_columns(
     Ok(())
 }
 
+struct BlobReuseMeta {
+    status: String,
+    bytes: i64,
+    has_ocr: bool,
+}
+
+fn load_blob_reuse_meta_tx(tx: &Transaction<'_>, sha: &str) -> Result<Option<BlobReuseMeta>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT status, COALESCE(bytes, 0),
+                CASE WHEN ocr_text IS NOT NULL AND length(trim(ocr_text)) > 0 THEN 1 ELSE 0 END
+         FROM blobs WHERE sha256 = ?1",
+    )?;
+    stmt.query_row([sha], |r| {
+        Ok(BlobReuseMeta {
+            status: r.get(0)?,
+            bytes: r.get(1)?,
+            has_ocr: r.get::<_, i64>(2)? != 0,
+        })
+    })
+    .optional()
+    .map_err(Into::into)
+}
+
+struct ReusableImageOriginal {
+    sha256: String,
+    width: Option<i64>,
+    height: Option<i64>,
+}
+
+/// Find the largest `present` `original` image blob already archived for the given `thumb_sha256`
+/// (excluding tiny `< MIN_REUSE_THUMB_BYTES` placeholder thumbnails and blocklisted blobs).
+fn find_reusable_original_for_thumb_tx(
+    tx: &Transaction<'_>,
+    thumb_sha: &str,
+    blocked_blobs: &BTreeSet<String>,
+) -> Result<Option<ReusableImageOriginal>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT ma.blob_sha256, ma.width, ma.height
+         FROM message_attachments ma
+         JOIN blobs ob ON ob.sha256 = ma.blob_sha256
+         JOIN blobs tb ON tb.sha256 = ma.thumb_sha256
+         WHERE ma.thumb_sha256 = ?1
+           AND ma.role = 'image'
+           AND ma.quality = 'original'
+           AND ma.blob_sha256 IS NOT NULL
+           AND ma.blob_sha256 != ?1
+           AND ob.status = 'present'
+           AND COALESCE(tb.bytes, 0) >= ?2
+         ORDER BY COALESCE(ob.bytes, 0) DESC, ma.blob_sha256 ASC
+         LIMIT 8",
+    )?;
+    let mut rows = stmt.query(params![thumb_sha, MIN_REUSE_THUMB_BYTES])?;
+    while let Some(r) = rows.next()? {
+        let sha: String = r.get(0)?;
+        if !blocked_blobs.contains(&sha) {
+            return Ok(Some(ReusableImageOriginal {
+                sha256: sha,
+                width: r.get(1)?,
+                height: r.get(2)?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Propagate a newly archived `present` `original` image blob to sibling messages that share the
+/// exact same `thumb_sha256` and currently hold only a thumbnail, a non-present blob, or a smaller
+/// mid-res original (never touching user-purged blobs or tiny `< MIN_REUSE_THUMB_BYTES` thumbs).
+fn propagate_image_original_to_siblings_tx(
+    tx: &Transaction<'_>,
+    origin_msg_id: i64,
+    origin_slot: &str,
+    thumb_sha: &str,
+    orig_sha: &str,
+    width: Option<i64>,
+    height: Option<i64>,
+) -> Result<()> {
+    let Some(orig_meta) = load_blob_reuse_meta_tx(tx, orig_sha)? else {
+        return Ok(());
+    };
+    if orig_meta.status != "present" {
+        return Ok(());
+    }
+    let Some(thumb_meta) = load_blob_reuse_meta_tx(tx, thumb_sha)? else {
+        return Ok(());
+    };
+    if thumb_meta.bytes < MIN_REUSE_THUMB_BYTES {
+        return Ok(());
+    }
+
+    let siblings: Vec<(i64, String, bool)> = {
+        let mut stmt = tx.prepare_cached(
+            "WITH cand(message_id, slot) AS (
+                 SELECT message_id, slot FROM message_attachments
+                 WHERE thumb_sha256 = ?1 AND role = 'image'
+                 UNION
+                 SELECT message_id, slot FROM message_attachments
+                 WHERE blob_sha256 = ?1 AND role = 'image' AND quality != 'original'
+             )
+             SELECT ma.message_id, ma.slot,
+                    CASE WHEN ob.ocr_text IS NOT NULL AND length(trim(ob.ocr_text)) > 0 THEN 1 ELSE 0 END
+             FROM cand
+             JOIN message_attachments ma
+               ON ma.message_id = cand.message_id AND ma.slot = cand.slot
+             LEFT JOIN blobs ob ON ob.sha256 = ma.blob_sha256
+             WHERE NOT (ma.message_id = ?2 AND ma.slot = ?3)
+               AND COALESCE(ob.status, '') != 'purged'
+               AND (
+                    ma.quality != 'original'
+                 OR COALESCE(ob.status, '') != 'present'
+                 OR (ma.blob_sha256 IS NOT ?4 AND COALESCE(ob.bytes, 0) < ?5)
+               )",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                thumb_sha,
+                origin_msg_id,
+                origin_slot,
+                orig_sha,
+                orig_meta.bytes
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    if siblings.is_empty() {
+        return Ok(());
+    }
+
+    let mut upd = tx.prepare_cached(
+        "UPDATE message_attachments
+         SET quality = 'original',
+             blob_sha256 = ?1,
+             thumb_sha256 = ?2,
+             width = COALESCE(?3, width),
+             height = COALESCE(?4, height)
+         WHERE message_id = ?5 AND slot = ?6",
+    )?;
+    let mut dirtied_msgs: HashSet<i64> = HashSet::new();
+    for (sib_msg_id, sib_slot, sib_old_has_ocr) in siblings {
+        upd.execute(params![
+            orig_sha, thumb_sha, width, height, sib_msg_id, sib_slot
+        ])?;
+        if (orig_meta.has_ocr || sib_old_has_ocr) && dirtied_msgs.insert(sib_msg_id) {
+            enqueue_dirty_tx(tx, "message", sib_msg_id, "upsert")?;
+        }
+    }
+    Ok(())
+}
+
 /// Returns whether the attachment changed the message's search inputs.
 fn upsert_attachment_tx(
     tx: &Transaction<'_>,
@@ -1234,18 +1385,40 @@ fn upsert_attachment_tx(
     att: &AttachmentInput,
     blocked_blobs: &BTreeSet<String>,
 ) -> Result<bool> {
-    let blob_sha = att
+    let raw_blob_sha = att
         .blob_sha256
         .as_deref()
         .filter(|s| !blocked_blobs.contains(*s));
-    let thumb_sha = att
+    let raw_thumb_sha = att
         .thumb_sha256
         .as_deref()
         .filter(|s| !blocked_blobs.contains(*s));
-    let new_q = match att.quality.as_str() {
+    let raw_q = match att.quality.as_str() {
         "original" | "thumb" | "none" => att.quality.as_str(),
         _ => "none",
     };
+
+    // Direction 1: if an incoming image only has a thumbnail, reuse the largest `present`
+    // original already archived under the same `thumb_sha256` in another message/room.
+    let mut reused_orig: Option<String> = None;
+    let mut effective_q = raw_q;
+    let mut effective_thumb = raw_thumb_sha;
+    let mut effective_w = att.width;
+    let mut effective_h = att.height;
+    if att.role == "image" && raw_q == "thumb" {
+        if let Some(tsha) = raw_thumb_sha.or(raw_blob_sha) {
+            if let Some(reused) =
+                find_reusable_original_for_thumb_tx(tx, tsha, blocked_blobs)?
+            {
+                reused_orig = Some(reused.sha256);
+                effective_q = "original";
+                effective_thumb = Some(tsha);
+                effective_w = effective_w.or(reused.width);
+                effective_h = effective_h.or(reused.height);
+            }
+        }
+    }
+    let effective_blob: Option<&str> = reused_orig.as_deref().or(raw_blob_sha);
 
     type ExistingAtt = (
         String,
@@ -1275,65 +1448,150 @@ fn upsert_attachment_tx(
         .optional()?
     };
 
-    if let Some((old_q, old_blob, old_thumb, old_fname, old_dur, old_w, old_h)) = existing {
-        let upgrade = quality_rank(new_q) >= quality_rank(&old_q);
-        let final_q = if upgrade { new_q } else { old_q.as_str() };
-        let final_blob = if upgrade && blob_sha.is_some() {
-            blob_sha
-        } else {
-            old_blob.as_deref()
-        };
-        let final_thumb = thumb_sha.or(old_thumb.as_deref());
-        let final_fname = old_fname.as_deref().or(att.filename.as_deref());
-        let final_dur = old_dur.or(att.duration_ms);
-        let final_w = old_w.or(att.width);
-        let final_h = old_h.or(att.height);
+    let (final_q, final_blob, final_thumb, final_w, final_h, should_propagate, search_changed) =
+        if let Some((old_q, old_blob, old_thumb, old_fname, old_dur, old_w, old_h)) = existing {
+            let old_meta = match old_blob.as_deref() {
+                Some(sha) => load_blob_reuse_meta_tx(tx, sha)?,
+                None => None,
+            };
+            let old_is_purged = old_meta.as_ref().is_some_and(|m| m.status == "purged");
+            let new_rank = quality_rank(effective_q);
+            let old_rank = quality_rank(&old_q);
 
-        let blob_changed = final_blob != old_blob.as_deref();
-        let filename_changed = final_fname != old_fname.as_deref();
-        let fields: [ColumnChange<'_>; 7] = [
-            ("quality", final_q != old_q, &final_q),
-            ("blob_sha256", blob_changed, &final_blob),
+            let replace_blob = if old_is_purged || effective_blob.is_none() {
+                false
+            } else if new_rank > old_rank {
+                true
+            } else if new_rank == old_rank {
+                match (old_blob.as_deref(), effective_blob) {
+                    (None, Some(_)) => true,
+                    (Some(ob), Some(nb)) if ob == nb => false,
+                    (Some(_), Some(nb)) if effective_q == "original" => {
+                        // Guard against downgrading an HD original with a smaller mid-res `.dat`
+                        // or missing blob, while allowing a larger `_h.dat` HD original to upgrade.
+                        let new_meta = load_blob_reuse_meta_tx(tx, nb)?;
+                        match (old_meta.as_ref(), new_meta.as_ref()) {
+                            (Some(om), Some(nm)) => {
+                                if om.status == "present" && nm.status != "present" {
+                                    false
+                                } else if om.status != "present" && nm.status == "present" {
+                                    true
+                                } else {
+                                    nm.bytes > om.bytes
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                    (Some(_), Some(_)) => true,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            let final_q = if !old_is_purged && new_rank > old_rank {
+                effective_q
+            } else {
+                old_q.as_str()
+            };
+            let final_blob = if replace_blob {
+                effective_blob
+            } else {
+                old_blob.as_deref()
+            };
+            let final_thumb = effective_thumb.or(old_thumb.as_deref());
+            let final_fname = old_fname.as_deref().or(att.filename.as_deref());
+            let final_dur = old_dur.or(att.duration_ms);
+            let blob_changed = final_blob != old_blob.as_deref();
+            let thumb_changed = final_thumb != old_thumb.as_deref();
+            let filename_changed = final_fname != old_fname.as_deref();
+            let final_w = if blob_changed {
+                effective_w.or(old_w)
+            } else {
+                old_w.or(effective_w)
+            };
+            let final_h = if blob_changed {
+                effective_h.or(old_h)
+            } else {
+                old_h.or(effective_h)
+            };
+
+            let fields: [ColumnChange<'_>; 7] = [
+                ("quality", final_q != old_q, &final_q),
+                ("blob_sha256", blob_changed, &final_blob),
+                ("thumb_sha256", thumb_changed, &final_thumb),
+                ("filename", filename_changed, &final_fname),
+                ("duration_ms", final_dur != old_dur, &final_dur),
+                ("width", final_w != old_w, &final_w),
+                ("height", final_h != old_h, &final_h),
+            ];
+            update_changed_columns(
+                tx,
+                "message_attachments",
+                &fields,
+                "message_id = ? AND slot = ?",
+                &[&message_id, &att.slot],
+                None,
+            )?;
             (
-                "thumb_sha256",
-                final_thumb != old_thumb.as_deref(),
-                &final_thumb,
-            ),
-            ("filename", filename_changed, &final_fname),
-            ("duration_ms", final_dur != old_dur, &final_dur),
-            ("width", final_w != old_w, &final_w),
-            ("height", final_h != old_h, &final_h),
-        ];
-        update_changed_columns(
-            tx,
-            "message_attachments",
-            &fields,
-            "message_id = ? AND slot = ?",
-            &[&message_id, &att.slot],
-            None,
-        )?;
-        Ok(blob_changed || filename_changed)
-    } else {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO message_attachments (
-               message_id, slot, role, quality, blob_sha256, thumb_sha256,
-               filename, duration_ms, width, height
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        stmt.execute(params![
-            message_id,
-            att.slot,
-            att.role,
-            new_q,
-            blob_sha,
-            thumb_sha,
-            att.filename,
-            att.duration_ms,
-            att.width,
-            att.height
-        ])?;
-        Ok(true)
+                final_q.to_string(),
+                final_blob.map(str::to_string),
+                final_thumb.map(str::to_string),
+                final_w,
+                final_h,
+                blob_changed || thumb_changed,
+                blob_changed || filename_changed,
+            )
+        } else {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO message_attachments (
+                   message_id, slot, role, quality, blob_sha256, thumb_sha256,
+                   filename, duration_ms, width, height
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            stmt.execute(params![
+                message_id,
+                att.slot,
+                att.role,
+                effective_q,
+                effective_blob,
+                effective_thumb,
+                att.filename,
+                att.duration_ms,
+                effective_w,
+                effective_h
+            ])?;
+            (
+                effective_q.to_string(),
+                effective_blob.map(str::to_string),
+                effective_thumb.map(str::to_string),
+                effective_w,
+                effective_h,
+                true,
+                true,
+            )
+        };
+
+    // Direction 2: whenever an `original` image blob lands (or upgrades to a larger HD original),
+    // automatically upgrade sibling messages sharing the same `thumb_sha256`.
+    if should_propagate && att.role == "image" && final_q == "original" {
+        if let (Some(orig_sha), Some(tsha)) = (final_blob.as_deref(), final_thumb.as_deref()) {
+            if orig_sha != tsha {
+                propagate_image_original_to_siblings_tx(
+                    tx,
+                    message_id,
+                    &att.slot,
+                    tsha,
+                    orig_sha,
+                    final_w,
+                    final_h,
+                )?;
+            }
+        }
     }
+
+    Ok(search_changed)
 }
 
 pub(super) fn article_state_rank(s: &str) -> u8 {

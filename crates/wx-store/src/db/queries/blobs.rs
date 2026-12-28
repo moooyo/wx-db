@@ -3,9 +3,12 @@ use super::super::*;
 use super::SQL_IN_CHUNK_SIZE;
 
 impl ArchiveDb {
-    /// Look up non-`original` message attachments matching `(thumb_sha256, role)` so the real-time
-    /// collector can upgrade historical videos or images on demand without uploading duplicates or
-    /// writing anything when the server already holds `quality = 'original'`.
+    /// Look up message attachments matching `(thumb_sha256, role)` that still need an upgrade:
+    /// - Any non-`original` (non-purged) attachment; OR
+    /// - When `candidate_bytes` is supplied for an `image` query (e.g. a newly downloaded `_h.dat`
+    ///   HD original), any `quality = 'original'` image attachment whose thumbnail meets
+    ///   [`MIN_REUSE_THUMB_BYTES`] and whose stored blob is non-present or smaller than
+    ///   `candidate_bytes`.
     pub fn find_thumb_upgrade_targets(
         &self,
         queries: &[ThumbUpgradeQuery],
@@ -13,7 +16,7 @@ impl ArchiveDb {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let mut non_orig_stmt = self.conn.prepare(
             "WITH matched(message_id, slot) AS (
                  SELECT message_id, slot FROM message_attachments
                  WHERE thumb_sha256 = ?1 AND role = ?2 AND quality != 'original'
@@ -22,11 +25,41 @@ impl ArchiveDb {
                  WHERE blob_sha256 = ?1 AND role = ?2 AND quality != 'original'
              )
              SELECT m.msg_key, m.source_key, m.room_id, m.msg_type, ma.slot, ma.role,
-                    COALESCE(ma.thumb_sha256, ma.blob_sha256)
+                    COALESCE(ma.thumb_sha256, ma.blob_sha256),
+                    ma.quality, ma.blob_sha256, ob.bytes
              FROM matched
              JOIN message_attachments ma
                ON ma.message_id = matched.message_id AND ma.slot = matched.slot
              JOIN messages m ON m.id = matched.message_id
+             LEFT JOIN blobs ob ON ob.sha256 = ma.blob_sha256
+             WHERE COALESCE(ob.status, '') != 'purged'
+             LIMIT 64",
+        )?;
+        let mut hd_stmt = self.conn.prepare(
+            "WITH matched(message_id, slot) AS (
+                 SELECT message_id, slot FROM message_attachments
+                 WHERE thumb_sha256 = ?1 AND role = 'image'
+                 UNION
+                 SELECT message_id, slot FROM message_attachments
+                 WHERE blob_sha256 = ?1 AND role = 'image' AND quality != 'original'
+             )
+             SELECT m.msg_key, m.source_key, m.room_id, m.msg_type, ma.slot, ma.role,
+                    COALESCE(ma.thumb_sha256, ma.blob_sha256),
+                    ma.quality, ma.blob_sha256, ob.bytes
+             FROM matched
+             JOIN message_attachments ma
+               ON ma.message_id = matched.message_id AND ma.slot = matched.slot
+             JOIN messages m ON m.id = matched.message_id
+             LEFT JOIN blobs ob ON ob.sha256 = ma.blob_sha256
+             LEFT JOIN blobs tb ON tb.sha256 = COALESCE(ma.thumb_sha256, ma.blob_sha256)
+             WHERE COALESCE(ob.status, '') != 'purged'
+               AND (
+                    ma.quality != 'original'
+                 OR (
+                      COALESCE(tb.bytes, 0) >= ?3
+                  AND (COALESCE(ob.status, '') != 'present' OR COALESCE(ob.bytes, 0) < ?2)
+                    )
+               )
              LIMIT 64",
         )?;
         let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -38,7 +71,16 @@ impl ArchiveDb {
             }
             let sha = q.thumb_sha256.trim().to_ascii_lowercase();
             objects::validate_sha256(&sha)?;
-            let mut rows = stmt.query(params![sha, role])?;
+            let mut rows = if role == "image" {
+                if let Some(cand_bytes) = q.candidate_bytes.filter(|&b| b > 0) {
+                    let cand_i64 = i64::try_from(cand_bytes).unwrap_or(i64::MAX);
+                    hd_stmt.query(params![sha, cand_i64, MIN_REUSE_THUMB_BYTES])?
+                } else {
+                    non_orig_stmt.query(params![sha, role])?
+                }
+            } else {
+                non_orig_stmt.query(params![sha, role])?
+            };
             while let Some(r) = rows.next()? {
                 let msg_key: String = r.get(0)?;
                 let slot: String = r.get(4)?;
@@ -46,6 +88,11 @@ impl ArchiveDb {
                     continue;
                 }
                 let matched_thumb: Option<String> = r.get(6)?;
+                let quality: String = r.get(7)?;
+                let blob_sha256: Option<String> = r.get(8)?;
+                let blob_bytes: Option<u64> = r
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| u64::try_from(v).ok());
                 out.push(ThumbUpgradeMatch {
                     thumb_sha256: matched_thumb.unwrap_or_else(|| sha.clone()),
                     role: r.get(5)?,
@@ -54,6 +101,9 @@ impl ArchiveDb {
                     source_key: r.get(1)?,
                     room_id: r.get(2)?,
                     msg_type: r.get(3)?,
+                    quality: Some(quality),
+                    blob_sha256,
+                    blob_bytes,
                 });
             }
         }

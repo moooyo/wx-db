@@ -421,6 +421,13 @@ pub struct ArticleBlobReplaceOutcome {
     pub blobs_removed: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageReuseReport {
+    pub thumbs_upgraded: usize,
+    pub hd_upgraded: usize,
+    pub messages_dirtied: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FriendRequestRow {
     pub id: i64,

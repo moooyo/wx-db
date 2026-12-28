@@ -299,6 +299,9 @@ pub enum ServerCmd {
         #[arg(long, conflicts_with_all = ["only_forwards", "only_system", "only_malformed"])]
         only_article_urls: bool,
     },
+    /// Upgrade existing `thumb` (and smaller mid-res `original`) image attachments by reusing the
+    /// largest already-archived `original` blob sharing the exact same `thumb_sha256`.
+    RepairImageOriginals,
     /// Print archive health and counts as JSON.
     Status,
     /// Optional multi-currency billing report (requires `--features ledger`).
@@ -829,6 +832,21 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 "messages_reparsed": updated,
                 "video_mimes_repaired": video_repaired,
                 "article_urls_repaired": urls_repaired,
+                "indexed_dirty": indexed,
+            }))
+        }
+        ServerCmd::RepairImageOriginals => {
+            let mut db = ArchiveDb::open(root)?;
+            let rep = db.repair_reusable_image_originals()?;
+            let indexed = if rep.messages_dirtied > 0 {
+                search::sync_dirty(&db)?
+            } else {
+                0
+            };
+            print_json(&serde_json::json!({
+                "thumbs_upgraded": rep.thumbs_upgraded,
+                "hd_upgraded": rep.hd_upgraded,
+                "messages_dirtied": rep.messages_dirtied,
                 "indexed_dirty": indexed,
             }))
         }

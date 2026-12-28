@@ -46,7 +46,10 @@ use crate::wechat::{
 };
 
 use contacts::{load_contacts_from_reader, load_md5_names_from_reader, ContactNameSnapshot};
-use media::classify_historical_media_path;
+pub(crate) use media::{
+    classify_historical_media_path, compute_sibling_thumb_shas_with_keys, is_hd_image_path,
+    is_upgrade_applicable,
+};
 use media::{
     load_dir2id_from_reader, FileSizeStamp, HistoricalMediaCandidate, PendingMedia,
 };

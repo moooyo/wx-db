@@ -45,6 +45,7 @@ pub(super) struct HistoricalMediaCandidate {
     path: PathBuf,
     role: &'static str,
     stem: String,
+    is_hd: bool,
     last_seen_stamp: Option<FileSizeStamp>,
     added_ms: i64,
     next_probe_ms: i64,
@@ -59,7 +60,21 @@ pub struct ReadyHistoricalUpgrade {
     pub path: PathBuf,
     pub stamp: (u64, u128),
     pub role: String,
+    pub is_hd: bool,
     pub thumb_sha256s: Vec<String>,
+}
+
+impl ReadyHistoricalUpgrade {
+    /// Conservative lower bound of decoded image bytes for newly downloaded HD `_h.dat` files
+    /// (subtracting the max 31-byte V1/V2 header + PKCS7 padding so an already-archived `_h.dat`
+    /// never false-positives on itself).
+    pub fn upgrade_candidate_bytes(&self) -> Option<u64> {
+        if !self.is_hd {
+            return None;
+        }
+        let lower = self.stamp.0.saturating_sub(32);
+        (lower > 0).then_some(lower)
+    }
 }
 
 pub(super) struct PendingMedia {
@@ -117,8 +132,10 @@ impl RealtimeCollector {
     /// from FSEvents or `hardlink.db-wal` as a candidate for on-demand historical upgrade.
     ///
     /// When `require_recent_mtime` is true (used for `hardlink.db-wal` B-tree leaf-page reads),
-    /// files whose mtime is older than [`HISTORICAL_MTIME_WINDOW_MS`] are skipped with a single
-    /// `stat()` call so co-located older leaf rows never trigger reads or network traffic.
+    /// files whose `max(mtime, ctime)` is older than [`HISTORICAL_MTIME_WINDOW_MS`] are skipped
+    /// with a single `stat()` call so co-located older leaf rows never trigger reads or network
+    /// traffic while newly hardlinked cross-room files (which preserve an older `mtime` but have a
+    /// fresh `ctime`) are still observed.
     pub fn observe_historical_media_path(
         &mut self,
         path: PathBuf,
@@ -131,17 +148,14 @@ impl RealtimeCollector {
         if self.is_active_pending_md5(&stem) {
             return;
         }
-        let Some(stamp) = file_size_stamp(&path) else {
+        let Some((stamp, activity_ms)) = file_stamp_and_activity_ms(&path) else {
             return;
         };
         if stamp.size == 0 {
             return;
         }
-        if require_recent_mtime {
-            let mtime_ms = (stamp.mtime_ns / 1_000_000) as i64;
-            if mtime_ms < now.saturating_sub(HISTORICAL_MTIME_WINDOW_MS) {
-                return;
-            }
+        if require_recent_mtime && activity_ms < now.saturating_sub(HISTORICAL_MTIME_WINDOW_MS) {
+            return;
         }
         if self.settled_historical_paths.get(&path) == Some(&stamp) {
             return;
@@ -154,10 +168,12 @@ impl RealtimeCollector {
         if self.historical_candidates.len() >= MAX_HISTORICAL_CANDIDATES {
             self.historical_candidates.remove(0);
         }
+        let is_hd = is_hd_image_path(&path);
         self.historical_candidates.push(HistoricalMediaCandidate {
             path,
             role,
             stem,
+            is_hd,
             last_seen_stamp: Some(stamp),
             added_ms: now,
             // Wait 1s before second stat() so in-progress downloads stabilize before hashing thumbs.
@@ -214,7 +230,13 @@ impl RealtimeCollector {
                 continue;
             }
 
-            let thumb_shas = self.compute_sibling_thumb_shas(&cand.path, cand.role, &cand.stem);
+            let thumb_shas = compute_sibling_thumb_shas_with_keys(
+                &cand.path,
+                cand.role,
+                &cand.stem,
+                self.v2_key,
+                self.xor_tail,
+            );
             if thumb_shas.is_empty() {
                 self.mark_historical_settled(&cand.path, (stamp.size, stamp.mtime_ns));
                 continue;
@@ -223,40 +245,13 @@ impl RealtimeCollector {
                 path: cand.path,
                 stamp: (stamp.size, stamp.mtime_ns),
                 role: cand.role.to_string(),
+                is_hd: cand.is_hd,
                 thumb_sha256s: thumb_shas,
             });
         }
 
         self.historical_candidates = keep;
         ready
-    }
-
-    fn compute_sibling_thumb_shas(&self, orig_path: &Path, role: &str, stem: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for tp in sibling_thumb_paths(orig_path, role, stem) {
-            if !tp.is_file() {
-                continue;
-            }
-            let Ok(raw) = fs::read(&tp) else {
-                continue;
-            };
-            if raw.len() < 16 || raw.len() as u64 > 8 * 1024 * 1024 {
-                continue;
-            }
-            let decoded = if role == "image" {
-                match decode_dat(&raw, self.v2_key, self.xor_tail) {
-                    Ok((bytes, _)) => bytes,
-                    Err(_) => continue,
-                }
-            } else {
-                raw
-            };
-            let sha = sha256_bytes(&decoded);
-            if !out.contains(&sha) {
-                out.push(sha);
-            }
-        }
-        out
     }
 
     /// Record `(path, stamp)` as settled in bounded RAM cache so repeat WAL/FSEvents notifications
@@ -296,6 +291,7 @@ impl RealtimeCollector {
             path: item.path,
             role,
             stem,
+            is_hd: item.is_hd,
             last_seen_stamp: Some(FileSizeStamp {
                 size: item.stamp.0,
                 mtime_ns: item.stamp.1,
@@ -340,6 +336,14 @@ impl RealtimeCollector {
 
         let sha = sha256_bytes(&bytes);
         let len = bytes.len() as u64;
+        let applicable: Vec<&ThumbUpgradeMatch> = matches
+            .iter()
+            .filter(|m| is_upgrade_applicable(m, &sha, len))
+            .collect();
+        if applicable.is_empty() {
+            return Vec::new();
+        }
+
         let mut blob_opt = Some(RealtimeBlob {
             sha256: sha.clone(),
             bytes: bytes.len(),
@@ -347,8 +351,8 @@ impl RealtimeCollector {
             data: bytes,
         });
 
-        let mut events = Vec::with_capacity(matches.len());
-        for m in matches {
+        let mut events = Vec::with_capacity(applicable.len());
+        for m in applicable {
             let att = AttachmentInput {
                 slot: m.slot.clone(),
                 role: m.role.clone(),
@@ -1032,7 +1036,67 @@ pub(super) fn load_dir2id_from_reader(reader: &mut WalDbReader, dirs: &mut HashM
     }
 }
 
+pub(crate) fn is_hd_image_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_h.dat"))
+}
+
+pub(crate) fn is_upgrade_applicable(
+    m: &ThumbUpgradeMatch,
+    decoded_sha: &str,
+    decoded_len: u64,
+) -> bool {
+    if m.blob_sha256.as_deref() == Some(decoded_sha) {
+        return false;
+    }
+    if m.quality.as_deref() == Some("original")
+        && m.blob_bytes.is_some_and(|existing| existing >= decoded_len)
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn compute_sibling_thumb_shas_with_keys(
+    orig_path: &Path,
+    role: &str,
+    stem: &str,
+    v2_key: Option<[u8; 16]>,
+    xor_tail: Option<u8>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for tp in sibling_thumb_paths(orig_path, role, stem) {
+        if !tp.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read(&tp) else {
+            continue;
+        };
+        if raw.len() < 16 || raw.len() as u64 > 8 * 1024 * 1024 {
+            continue;
+        }
+        let decoded = if role == "image" {
+            match decode_dat(&raw, v2_key, xor_tail) {
+                Ok((bytes, _)) => bytes,
+                Err(_) => continue,
+            }
+        } else {
+            raw
+        };
+        let sha = sha256_bytes(&decoded);
+        if !out.contains(&sha) {
+            out.push(sha);
+        }
+    }
+    out
+}
+
 fn file_size_stamp(p: &Path) -> Option<FileSizeStamp> {
+    file_stamp_and_activity_ms(p).map(|(stamp, _)| stamp)
+}
+
+fn file_stamp_and_activity_ms(p: &Path) -> Option<(FileSizeStamp, i64)> {
     let md = fs::metadata(p).ok()?;
     let mtime_ns = md
         .modified()
@@ -1040,15 +1104,34 @@ fn file_size_stamp(p: &Path) -> Option<FileSizeStamp> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Some(FileSizeStamp {
-        size: md.len(),
-        mtime_ns,
-    })
+    let mtime_ms = (mtime_ns / 1_000_000) as i64;
+    #[cfg(unix)]
+    let activity_ms = {
+        use std::os::unix::fs::MetadataExt as _;
+        let ctime_ms = md
+            .ctime()
+            .saturating_mul(1_000)
+            .saturating_add(md.ctime_nsec() / 1_000_000);
+        mtime_ms.max(ctime_ms)
+    };
+    #[cfg(not(unix))]
+    let activity_ms = mtime_ms;
+
+    Some((
+        FileSizeStamp {
+            size: md.len(),
+            mtime_ns,
+        },
+        activity_ms,
+    ))
 }
 
 /// Classify a path under `wechat_dir/msg/video/` or `wechat_dir/msg/attach/**/Img/` as an
 /// original (non-thumbnail) video or image file, returning `(role, lowercase_stem)`.
-pub(super) fn classify_historical_media_path(wechat_dir: &Path, path: &Path) -> Option<(&'static str, String)> {
+pub(crate) fn classify_historical_media_path(
+    wechat_dir: &Path,
+    path: &Path,
+) -> Option<(&'static str, String)> {
     let fname = path.file_name()?.to_str()?;
     let lower = fname.to_ascii_lowercase();
     if lower.starts_with('.') {

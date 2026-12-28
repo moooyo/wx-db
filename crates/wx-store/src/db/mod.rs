@@ -20,6 +20,10 @@ pub const SCHEMA_VERSION: i64 = 1;
 
 /// Default minimum blob size (10 KiB) eligible for automatic chat-image OCR and coverage metrics.
 pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
+/// Minimum thumbnail blob size (1 KiB) eligible for cross-message same-image original reuse and
+/// HD secondary upgrades. WeChat generates ~883-byte uniform blank JPEG thumbnails for some cropped
+/// or solid-color screenshots that collide across unrelated images.
+pub const MIN_REUSE_THUMB_BYTES: i64 = 1_024;
 const EXTENSIONS_VERSION: i64 = 15;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 

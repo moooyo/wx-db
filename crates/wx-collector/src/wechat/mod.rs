@@ -6,6 +6,7 @@ pub mod extract;
 pub mod ios;
 pub mod keychain;
 pub mod media;
+pub mod media_scan;
 pub mod normalize;
 pub mod progress;
 pub mod realtime;
