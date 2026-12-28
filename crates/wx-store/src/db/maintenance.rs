@@ -495,6 +495,201 @@ impl ArchiveDb {
         Ok(rep)
     }
 
+    /// Read-only scan returning unreferenced non-`purged` blobs across all 8 schema reference sites
+    /// that are older than `min_age_secs` (checking both `blobs.first_seen_ms` and on-disk file
+    /// `mtime`), along with the count of unreferenced blobs skipped due to the age grace window.
+    pub fn find_orphan_blob_candidates(
+        &self,
+        min_age_secs: u64,
+        limit: usize,
+    ) -> Result<(Vec<(String, u64)>, usize)> {
+        let now = now_ms();
+        let min_age_ms = i64::try_from(min_age_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let cutoff_ms = now.saturating_sub(min_age_ms);
+        let min_age_dur = Duration::from_secs(min_age_secs);
+
+        let rows: Vec<(String, i64, i64)> = {
+            let mut stmt = self.conn.prepare(
+                "WITH all_refs(sha) AS (
+                     SELECT blob_sha256 FROM message_attachments WHERE blob_sha256 IS NOT NULL
+                     UNION
+                     SELECT thumb_sha256 FROM message_attachments WHERE thumb_sha256 IS NOT NULL
+                     UNION
+                     SELECT avatar_sha256 FROM contacts WHERE avatar_sha256 IS NOT NULL
+                     UNION
+                     SELECT blob_sha256 FROM emoticons WHERE blob_sha256 IS NOT NULL
+                     UNION
+                     SELECT html_sha256 FROM articles WHERE html_sha256 IS NOT NULL
+                     UNION
+                     SELECT blob_sha256 FROM article_assets WHERE blob_sha256 IS NOT NULL
+                     UNION
+                     SELECT blob_sha256 FROM moment_media WHERE blob_sha256 IS NOT NULL
+                     UNION
+                     SELECT blob_sha256 FROM statements WHERE blob_sha256 IS NOT NULL
+                 )
+                 SELECT b.sha256, COALESCE(b.bytes, 0), b.first_seen_ms
+                 FROM blobs b
+                 LEFT JOIN all_refs r ON r.sha = b.sha256
+                 WHERE b.status != 'purged'
+                   AND r.sha IS NULL
+                 ORDER BY b.first_seen_ms ASC, b.sha256 ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut eligible = Vec::new();
+        let mut skipped_recent = 0usize;
+        let sys_now = std::time::SystemTime::now();
+
+        for (sha, db_bytes, first_seen_ms) in rows {
+            if objects::validate_sha256(&sha).is_err() {
+                continue;
+            }
+            if min_age_secs > 0 && first_seen_ms > cutoff_ms {
+                skipped_recent += 1;
+                continue;
+            }
+            let mut disk_bytes = u64::try_from(db_bytes.max(0)).unwrap_or(0);
+            if let Ok(path) = objects::object_path(&self.paths, &sha) {
+                if let Ok(md) = fs::metadata(&path) {
+                    if min_age_secs > 0 {
+                        let is_recent_file = md
+                            .modified()
+                            .ok()
+                            .and_then(|mt| sys_now.duration_since(mt).ok())
+                            .is_some_and(|age| age < min_age_dur);
+                        if is_recent_file {
+                            skipped_recent += 1;
+                            continue;
+                        }
+                    }
+                    disk_bytes = md.len();
+                }
+            }
+            if limit == 0 || eligible.len() < limit {
+                eligible.push((sha, disk_bytes));
+            }
+        }
+
+        Ok((eligible, skipped_recent))
+    }
+
+    /// Re-verify under the exclusive SQLite write transaction that each candidate is still
+    /// non-`purged`, older than `min_age_secs`, and unreferenced across all 8 schema reference
+    /// sites, then delete its `blobs`/`enrich_attempts` rows and remove its physical file and
+    /// cached derivatives from disk.
+    pub fn delete_orphan_blob_candidates(
+        &mut self,
+        candidates: &[(String, u64)],
+        min_age_secs: u64,
+    ) -> Result<(usize, usize, u64)> {
+        if candidates.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        let now = now_ms();
+        let min_age_ms = i64::try_from(min_age_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let cutoff_ms = now.saturating_sub(min_age_ms);
+
+        let tx = self.conn.transaction()?;
+        let mut deleted_shas = Vec::new();
+        {
+            let mut meta_stmt =
+                tx.prepare("SELECT status, first_seen_ms FROM blobs WHERE sha256 = ?1")?;
+            let mut del_enrich =
+                tx.prepare("DELETE FROM enrich_attempts WHERE blob_sha256 = ?1")?;
+            let mut del_blob = tx.prepare("DELETE FROM blobs WHERE sha256 = ?1")?;
+
+            for (sha, _) in candidates {
+                if objects::validate_sha256(sha).is_err() {
+                    continue;
+                }
+                let Some((status, first_seen_ms)): Option<(String, i64)> = meta_stmt
+                    .query_row([sha], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+                else {
+                    continue;
+                };
+                if status == "purged" {
+                    continue;
+                }
+                if min_age_secs > 0 && first_seen_ms > cutoff_ms {
+                    continue;
+                }
+                if blob_ref_count_tx(&tx, sha)? != 0 {
+                    continue;
+                }
+                del_enrich.execute([sha])?;
+                let changed = del_blob.execute([sha])?;
+                if changed > 0 {
+                    deleted_shas.push(sha.clone());
+                }
+            }
+        }
+        tx.commit()?;
+
+        if deleted_shas.is_empty() {
+            return Ok((0, 0, 0));
+        }
+
+        let mut removed_files = 0usize;
+        let mut bytes_reclaimed = 0u64;
+        let mut state = self.load_local_state()?;
+        let mut state_dirty = false;
+        for sha in &deleted_shas {
+            let file_size = objects::object_path(&self.paths, sha)
+                .ok()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len());
+            objects::remove_object_and_derivatives(&self.paths, sha)?;
+            if let Some(len) = file_size {
+                removed_files += 1;
+                bytes_reclaimed = bytes_reclaimed.saturating_add(len);
+            }
+            if state.corrupt_blobs.remove(sha) {
+                state_dirty = true;
+            }
+        }
+        if state_dirty {
+            self.save_local_state(&state)?;
+        }
+
+        Ok((deleted_shas.len(), removed_files, bytes_reclaimed))
+    }
+
+    /// Find and remove unreferenced non-`purged` blobs (e.g., superseded mid-res images, rotated
+    /// avatars, or obsolete article HTML) older than `opts.min_age_secs`.
+    pub fn prune_orphan_blobs(
+        &mut self,
+        opts: PruneOrphanBlobsOptions,
+    ) -> Result<PruneOrphanBlobsReport> {
+        let (candidates, skipped_recent) =
+            self.find_orphan_blob_candidates(opts.min_age_secs, opts.limit)?;
+        let candidate_bytes: u64 = candidates.iter().map(|(_, b)| *b).sum();
+        if opts.dry_run || candidates.is_empty() {
+            return Ok(PruneOrphanBlobsReport {
+                candidates: candidates.len(),
+                candidate_bytes,
+                removed_blobs: 0,
+                removed_files: 0,
+                bytes_reclaimed: 0,
+                skipped_recent,
+                dry_run: opts.dry_run,
+            });
+        }
+        let (removed_blobs, removed_files, bytes_reclaimed) =
+            self.delete_orphan_blob_candidates(&candidates, opts.min_age_secs)?;
+        Ok(PruneOrphanBlobsReport {
+            candidates: candidates.len(),
+            candidate_bytes,
+            removed_blobs,
+            removed_files,
+            bytes_reclaimed,
+            skipped_recent,
+            dry_run: false,
+        })
+    }
+
     pub fn status_summary(&self) -> Result<StatusSummary> {
         self.status_summary_with_enrich(None)
     }

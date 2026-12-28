@@ -1190,6 +1190,101 @@ pub(super) async fn api_admin_repair_image_originals(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct PruneOrphanBlobsQuery {
+    #[serde(flatten)]
+    job: AdminJobQuery,
+    min_age_secs: Option<u64>,
+    limit: Option<usize>,
+    dry_run: Option<String>,
+}
+
+async fn run_prune_orphan_blobs_job(
+    st: &Arc<WebState>,
+    opts: crate::db::PruneOrphanBlobsOptions,
+) -> Result<crate::db::PruneOrphanBlobsReport> {
+    // Phase 1: lock-free candidate discovery on a read-only pool connection.
+    let read_db = st.read_db().await?;
+    let (candidates, skipped_recent) = tokio::task::spawn_blocking(move || {
+        read_db.find_orphan_blob_candidates(opts.min_age_secs, opts.limit)
+    })
+    .await
+    .context("orphan blob discovery task panicked")??;
+
+    let candidate_bytes: u64 = candidates.iter().map(|(_, b)| *b).sum();
+    if opts.dry_run || candidates.is_empty() {
+        return Ok(crate::db::PruneOrphanBlobsReport {
+            candidates: candidates.len(),
+            candidate_bytes,
+            removed_blobs: 0,
+            removed_files: 0,
+            bytes_reclaimed: 0,
+            skipped_recent,
+            dry_run: opts.dry_run,
+        });
+    }
+
+    // Phase 2: re-verify zero references under WriteActor, commit DB deletes, and unlink files.
+    let candidate_count = candidates.len();
+    let min_age_secs = opts.min_age_secs;
+    let (removed_blobs, removed_files, bytes_reclaimed) = st
+        .write_actor
+        .run(move |db| db.delete_orphan_blob_candidates(&candidates, min_age_secs))
+        .await?;
+    if removed_blobs > 0 {
+        st.after_write(false).await;
+    }
+    Ok(crate::db::PruneOrphanBlobsReport {
+        candidates: candidate_count,
+        candidate_bytes,
+        removed_blobs,
+        removed_files,
+        bytes_reclaimed,
+        skipped_recent,
+        dry_run: false,
+    })
+}
+
+pub(super) async fn api_admin_prune_orphan_blobs(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<PruneOrphanBlobsQuery>,
+) -> Response {
+    let opts = crate::db::PruneOrphanBlobsOptions {
+        min_age_secs: q.min_age_secs.unwrap_or(86_400),
+        limit: q.limit.unwrap_or(0),
+        dry_run: parse_bool_param(q.dry_run.as_deref(), false),
+    };
+    let Some(job_guard) = st.maintenance.try_start("prune-orphan-blobs") else {
+        return (StatusCode::CONFLICT, "prune-orphan-blobs already running").into_response();
+    };
+    if q.job.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let (changed, err) = match run_prune_orphan_blobs_job(&st_bg, opts).await {
+                Ok(rep) => (!rep.dry_run && rep.removed_blobs > 0, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            MaintenanceRegistry::finish(&st_bg, job_guard, changed, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "prune-orphan-blobs" })),
+        )
+            .into_response();
+    }
+    match run_prune_orphan_blobs_job(&st, opts).await {
+        Ok(rep) => {
+            let changed = !rep.dry_run && rep.removed_blobs > 0;
+            MaintenanceRegistry::finish(&st, job_guard, changed, None).await;
+            Json(rep).into_response()
+        }
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, job_guard, false, Some(format!("{e:#}"))).await;
+            err_resp(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

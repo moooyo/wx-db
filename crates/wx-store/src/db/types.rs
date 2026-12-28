@@ -428,6 +428,38 @@ pub struct ImageReuseReport {
     pub messages_dirtied: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneOrphanBlobsOptions {
+    /// Minimum blob age in seconds (`first_seen_ms` and physical file `mtime`) before pruning
+    /// (default 86,400 = 24 hours) so in-flight uploads are never touched.
+    pub min_age_secs: u64,
+    /// Maximum orphan blobs to prune in one pass (`0` = unlimited).
+    pub limit: usize,
+    /// When `true`, report eligible orphan blobs and reclaimable bytes without deleting anything.
+    pub dry_run: bool,
+}
+
+impl Default for PruneOrphanBlobsOptions {
+    fn default() -> Self {
+        Self {
+            min_age_secs: 86_400,
+            limit: 0,
+            dry_run: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneOrphanBlobsReport {
+    pub candidates: usize,
+    pub candidate_bytes: u64,
+    pub removed_blobs: usize,
+    pub removed_files: usize,
+    pub bytes_reclaimed: u64,
+    pub skipped_recent: usize,
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FriendRequestRow {
     pub id: i64,

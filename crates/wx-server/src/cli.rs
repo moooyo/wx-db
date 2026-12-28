@@ -302,6 +302,19 @@ pub enum ServerCmd {
     /// Upgrade existing `thumb` (and smaller mid-res `original`) image attachments by reusing the
     /// largest already-archived `original` blob sharing the exact same `thumb_sha256`.
     RepairImageOriginals,
+    /// Remove unreferenced non-purged blobs (e.g., superseded mid-res images or rotated avatars)
+    /// and their cached derivatives after an age grace window.
+    PruneOrphanBlobs {
+        /// Minimum blob age in seconds before pruning (default 86400 = 24 hours).
+        #[arg(long, default_value_t = 86_400)]
+        min_age_secs: u64,
+        /// Maximum orphan blobs to prune in one pass (`0` = all).
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Report eligible orphan blobs and reclaimable bytes without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print archive health and counts as JSON.
     Status,
     /// Optional multi-currency billing report (requires `--features ledger`).
@@ -849,6 +862,19 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 "messages_dirtied": rep.messages_dirtied,
                 "indexed_dirty": indexed,
             }))
+        }
+        ServerCmd::PruneOrphanBlobs {
+            min_age_secs,
+            limit,
+            dry_run,
+        } => {
+            let mut db = ArchiveDb::open(root)?;
+            let rep = db.prune_orphan_blobs(crate::db::PruneOrphanBlobsOptions {
+                min_age_secs,
+                limit,
+                dry_run,
+            })?;
+            print_json(&rep)
         }
         ServerCmd::Status => {
             let db = ArchiveDb::open_readonly(root)?;

@@ -1258,6 +1258,46 @@ async fn hd_secondary_upgrade_disk_scan_and_admin_repair_image_originals() -> Re
         assert_eq!(sha, expected_sha, "msg {mk}");
     }
 
+    // 5. After msg 201 upgraded from mid1 -> hd1, mid1 is now an unreferenced orphan blob.
+    //    Verify `/api/admin/maintenance/prune-orphan-blobs` requires API token, supports dry_run,
+    //    and reclaims mid1 without touching any referenced blob.
+    let prune_denied = client
+        .post(format!("{base_url}/api/admin/maintenance/prune-orphan-blobs?min_age_secs=0"))
+        .bearer_auth("sync-tok")
+        .send()
+        .await?;
+    assert_eq!(prune_denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let prune_dry: serde_json::Value = client
+        .post(format!(
+            "{base_url}/api/admin/maintenance/prune-orphan-blobs?min_age_secs=0&dry_run=1"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(prune_dry["candidates"], 1);
+    assert_eq!(prune_dry["removed_blobs"], 0);
+    assert_eq!(prune_dry["dry_run"], true);
+
+    let prune_live: serde_json::Value = client
+        .post(format!(
+            "{base_url}/api/admin/maintenance/prune-orphan-blobs?min_age_secs=0"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(prune_live["removed_blobs"], 1);
+    assert_eq!(prune_live["removed_files"], 1);
+    assert_eq!(prune_live["bytes_reclaimed"], mid1.len() as u64);
+    assert!(!objects::object_path(ro.paths(), &mid1_sha)?.exists());
+    assert!(objects::object_path(ro.paths(), &hd1_sha)?.exists());
+
     server_handle.abort();
     Ok(())
 }
