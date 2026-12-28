@@ -560,6 +560,56 @@ pub(in crate::web) async fn api_search_overview(
         file_q.limit = 4;
         file_q.kind = Some("file".into());
 
+        let mom_search_q = MomentSearchQuery {
+            text: text.clone(),
+            author: p.sender.clone(),
+            tag: tag_filter.clone(),
+            after: p.after,
+            before: p.before,
+            cursor: None,
+            limit: 4,
+            relevance,
+            mode,
+        };
+        let art_search_q = ArticleSearchQuery {
+            text: text.clone(),
+            publisher: None,
+            state: None,
+            tag: tag_filter.clone(),
+            after: p.after,
+            before: p.before,
+            cursor: None,
+            limit: 4,
+            relevance,
+            mode,
+        };
+
+        // Single-pass vector prefetch across all active overview domains (messages, OCR images,
+        // moments, articles) instead of scanning the vector store four independent times.
+        let overview_vecs = if tag_filter.is_none() && !trimmed.is_empty() {
+            qv_slice.and_then(|qv| {
+                super::hybrid::prefetch_overview_vectors(
+                    st,
+                    qv,
+                    &base_q,
+                    allow_img.then_some(&img_q),
+                    (!chat_only).then_some(&mom_search_q),
+                    (!chat_only && !has_sender).then_some(&art_search_q),
+                )
+            })
+        } else {
+            None
+        };
+        let (msg_vec_hits, img_vec_hits, mom_vec_hits, art_vec_hits) = match overview_vecs {
+            Some(ov) => (
+                Some(ov.messages),
+                Some(ov.images),
+                Some(ov.moments),
+                Some(ov.articles),
+            ),
+            None => (None, None, None, None),
+        };
+
         // 1. Messages, Images, Files previews + exact totals (prefer Tantivy even for empty-text filters)
         st.refresh_search();
         let (msg_res, img_res, file_res) = {
@@ -572,13 +622,13 @@ pub(in crate::web) async fn api_search_overview(
             };
             let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
-                let m = super::hybrid::search_messages_hybrid(
-                    st, db, reader, &base_q, qv_slice, None, None,
+                let m = super::hybrid::search_messages_hybrid_with_vec_hits(
+                    st, db, reader, &base_q, qv_slice, msg_vec_hits, None, None,
                 )
                 .unwrap_or_else(|_| empty_res());
                 let i = if allow_img {
-                    super::hybrid::search_messages_hybrid(
-                        st, db, reader, &img_q, qv_slice, None, None,
+                    super::hybrid::search_messages_hybrid_with_vec_hits(
+                        st, db, reader, &img_q, qv_slice, img_vec_hits, None, None,
                     )
                     .unwrap_or_else(|_| empty_res())
                 } else {
@@ -714,21 +764,12 @@ pub(in crate::web) async fn api_search_overview(
             }
             (total, hits, mfacets, None::<String>, false)
         } else {
-            match super::hybrid::search_moments_hybrid(
+            match super::hybrid::search_moments_hybrid_with_vec_hits(
                 st,
                 db,
-                &MomentSearchQuery {
-                    text: text.clone(),
-                    author: p.sender.clone(),
-                    tag: tag_filter.clone(),
-                    after: p.after,
-                    before: p.before,
-                    cursor: None,
-                    limit: 4,
-                    relevance,
-                    mode,
-                },
+                &mom_search_q,
                 qv_slice,
+                mom_vec_hits,
             ) {
                 Ok((v, sem_ids)) => (
                     v.total,
@@ -859,22 +900,12 @@ pub(in crate::web) async fn api_search_overview(
             }
             (total, hits, afacets, None::<String>, false)
         } else {
-            match super::hybrid::search_articles_hybrid(
+            match super::hybrid::search_articles_hybrid_with_vec_hits(
                 st,
                 db,
-                &ArticleSearchQuery {
-                    text: text.clone(),
-                    publisher: None,
-                    state: None,
-                    tag: tag_filter.clone(),
-                    after: p.after,
-                    before: p.before,
-                    cursor: None,
-                    limit: 4,
-                    relevance,
-                    mode,
-                },
+                &art_search_q,
                 qv_slice,
+                art_vec_hits,
             ) {
                 Ok(v) => (v.total, v.hits, v.month_facets, v.next_cursor, v.fallback),
                 Err(_) => (0, Vec::new(), Default::default(), None, false),

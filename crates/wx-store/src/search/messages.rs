@@ -5,9 +5,9 @@ use anyhow::{bail, ensure, Result};
 use rusqlite::OptionalExtension;
 
 use super::{
-    can_try_smart_fallback, extract_forwarded_texts, stable_ord, MessageHit, MessageSearchQuery,
-    MessageSearchResponse, OrdMaps, SearchHitAttachment, SearchMode, SearchReader, Snippet,
-    StructuredFacets, SQL_IN_CHUNK_SIZE,
+    can_try_smart_fallback, extract_forwarded_texts, stable_ord, MessageHit,
+    MessageIdSearchResponse, MessageSearchQuery, MessageSearchResponse, OrdMaps,
+    SearchHitAttachment, SearchMode, SearchReader, Snippet, StructuredFacets, SQL_IN_CHUNK_SIZE,
 };
 use crate::{
     db::ArchiveDb,
@@ -155,32 +155,16 @@ fn execute_tagged_message_search(
     })
 }
 
-pub(super) fn execute_message_search(
+/// Execute lexical message search returning only hit IDs + facets (no SQLite message hydration).
+/// Callers needing `--same-image` verification or tag filtering should use `execute_message_search`.
+pub(super) fn execute_message_search_ids(
     db: &ArchiveDb,
     reader: &LexicalReadOnly,
     q: &MessageSearchQuery,
     cached_maps: Option<&OrdMaps>,
     on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
-) -> Result<MessageSearchResponse> {
+) -> Result<MessageIdSearchResponse> {
     let limit = if q.limit == 0 { 30 } else { q.limit };
-    if q.same_image {
-        ensure!(
-            !q.relevance,
-            "--same-image requires chronological order (cannot combine with --relevance)"
-        );
-        ensure!(
-            q.kind.is_none() || q.kind.as_deref() == Some("ocr"),
-            "--same-image applies only to OCR queries"
-        );
-    }
-
-    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if q.text.trim().is_empty() {
-            return db.filter_messages(q);
-        }
-        return execute_tagged_message_search(db, reader, q, tag);
-    }
-
     let has_filter = q.room.is_some()
         || q.sender.is_some()
         || q.after.is_some()
@@ -189,10 +173,10 @@ pub(super) fn execute_message_search(
         || q.has_image
         || q.same_image;
     if q.text.trim().is_empty() && !has_filter {
-        return Ok(MessageSearchResponse {
+        return Ok(MessageIdSearchResponse {
             total: 0,
             facets: StructuredFacets::default(),
-            hits: Vec::new(),
+            ids: Vec::new(),
             next_cursor: None,
             fallback: false,
         });
@@ -204,32 +188,20 @@ pub(super) fn execute_message_search(
         sender: q.sender.as_deref().map(stable_ord),
         after: q.after,
         before: q.before,
-        kind: if q.same_image {
-            Some("ocr".to_string())
-        } else {
-            q.kind.clone()
-        },
-        has_image: q.has_image || q.same_image,
+        kind: q.kind.clone(),
+        has_image: q.has_image,
         exclude: q.exclude.clone(),
-        limit: if q.same_image {
-            SAME_IMAGE_CANDIDATE_CAP + 1
-        } else {
-            limit
-        },
+        limit,
         relevance: if q.text.trim().is_empty() {
             false
         } else {
             q.relevance
         },
-        mode: if q.same_image {
-            SearchMode::Exact
-        } else {
-            q.mode
-        },
+        mode: q.mode,
         fallback: false,
     };
 
-    let main_facet_mask = if q.same_image || q.skip_facets {
+    let main_facet_mask = if q.skip_facets {
         FACET_NONE
     } else {
         let mut mask = FACET_NONE;
@@ -249,62 +221,22 @@ pub(super) fn execute_message_search(
     };
 
     let mut used_fallback = false;
-    let res = if q.same_image {
-        reader.search_with_facets(&lex_q, FACET_NONE)?
-    } else {
-        let primary =
+    let primary =
+        reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?;
+    let res = if primary.total == 0 && can_try_smart_fallback(lex_q.mode, &q.text) {
+        lex_q.fallback = true;
+        let fb =
             reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?;
-        if primary.total == 0 && can_try_smart_fallback(lex_q.mode, &q.text) {
-            lex_q.fallback = true;
-            let fb =
-                reader.search_cursor_with_facets(&lex_q, q.cursor.as_deref(), main_facet_mask)?;
-            if fb.total > 0 {
-                used_fallback = true;
-                fb
-            } else {
-                lex_q.fallback = false;
-                primary
-            }
+        if fb.total > 0 {
+            used_fallback = true;
+            fb
         } else {
+            lex_q.fallback = false;
             primary
         }
+    } else {
+        primary
     };
-
-    if q.same_image {
-        if res.total > SAME_IMAGE_CANDIDATE_CAP {
-            bail!(
-                "--same-image matched {} candidates (cap {}); narrow time range, room, or sender",
-                res.total,
-                SAME_IMAGE_CANDIDATE_CAP
-            );
-        }
-        let mut verified_hits = Vec::new();
-        let mut facets = StructuredFacets::default();
-        let mut total_verified = 0usize;
-        for hit in &res.hits {
-            let id = hit.key as i64;
-            if let Some((msg_hit, room_id)) = verify_and_hydrate_same_image(db, id, &q.text)? {
-                total_verified += 1;
-                *facets.room.entry(room_id).or_default() += 1;
-                *facets.sender.entry(msg_hit.sender.clone()).or_default() += 1;
-                *facets.kind.entry("ocr".to_string()).or_default() += 1;
-                if let Some(m) = lexical::unix_secs_to_month_string(msg_hit.sent_ts) {
-                    *facets.month.entry(m).or_default() += 1;
-                }
-                if verified_hits.len() < limit {
-                    verified_hits.push(msg_hit);
-                }
-            }
-        }
-        populate_hit_blob_ref_counts(db, &mut verified_hits);
-        return Ok(MessageSearchResponse {
-            total: total_verified,
-            facets,
-            hits: verified_hits,
-            next_cursor: None,
-            fallback: false,
-        });
-    }
 
     let facets = if q.skip_facets {
         StructuredFacets::default()
@@ -319,8 +251,6 @@ pub(super) fn execute_message_search(
                 && !fq.has_image
                 && fq.exclude.as_deref().is_none_or(|s| s.trim().is_empty())
         };
-        // Disjunctive faceting: each facet dimension drops its own active filter so users
-        // can switch rooms/senders/months/kinds without clearing first.
         let mut precomputed_room_facets: Option<BTreeMap<String, usize>> = None;
         let room_raw = if lex_q.room.is_some() {
             let mut fq = lex_q.clone();
@@ -328,7 +258,6 @@ pub(super) fn execute_message_search(
             fq.limit = 0;
             fq.relevance = false;
             if is_unfiltered(&fq) {
-                // Fast O(rooms) lookup from pre-aggregated `room_stats` instead of scanning all docs.
                 let mut rooms = BTreeMap::new();
                 if let Ok(mut stmt) = db
                     .conn()
@@ -374,9 +303,6 @@ pub(super) fn execute_message_search(
             res.month_facets
         };
 
-        // Single-pass `kind_mask` faceting: kinds that only appear in single-kind hits already have
-        // their exact count in `single_kind_counts` (zero extra Tantivy queries); only kinds present
-        // in multi-kind docs require an exact per-kind count pass.
         let (single_kind_counts, multi_kind_mask) = if lex_q.kind.is_some() {
             let mut fq = lex_q.clone();
             fq.kind = None;
@@ -463,22 +389,109 @@ pub(super) fn execute_message_search(
         }
     };
 
-    let hit_ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
+    let ids: Vec<i64> = res.hits.iter().map(|h| h.key as i64).collect();
+    Ok(MessageIdSearchResponse {
+        total: res.total,
+        facets,
+        ids,
+        next_cursor: res.next_cursor,
+        fallback: used_fallback,
+    })
+}
+
+pub(super) fn execute_message_search(
+    db: &ArchiveDb,
+    reader: &LexicalReadOnly,
+    q: &MessageSearchQuery,
+    cached_maps: Option<&OrdMaps>,
+    on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
+) -> Result<MessageSearchResponse> {
+    let limit = if q.limit == 0 { 30 } else { q.limit };
+    if q.same_image {
+        ensure!(
+            !q.relevance,
+            "--same-image requires chronological order (cannot combine with --relevance)"
+        );
+        ensure!(
+            q.kind.is_none() || q.kind.as_deref() == Some("ocr"),
+            "--same-image applies only to OCR queries"
+        );
+    }
+
+    if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if q.text.trim().is_empty() {
+            return db.filter_messages(q);
+        }
+        return execute_tagged_message_search(db, reader, q, tag);
+    }
+
+    if q.same_image {
+        let lex_q = Query {
+            text: q.text.clone(),
+            room: q.room.as_deref().map(stable_ord),
+            sender: q.sender.as_deref().map(stable_ord),
+            after: q.after,
+            before: q.before,
+            kind: Some("ocr".to_string()),
+            has_image: true,
+            exclude: q.exclude.clone(),
+            limit: SAME_IMAGE_CANDIDATE_CAP + 1,
+            relevance: false,
+            mode: SearchMode::Exact,
+            fallback: false,
+        };
+        let res = reader.search_with_facets(&lex_q, FACET_NONE)?;
+        if res.total > SAME_IMAGE_CANDIDATE_CAP {
+            bail!(
+                "--same-image matched {} candidates (cap {}); narrow time range, room, or sender",
+                res.total,
+                SAME_IMAGE_CANDIDATE_CAP
+            );
+        }
+        let mut verified_hits = Vec::new();
+        let mut facets = StructuredFacets::default();
+        let mut total_verified = 0usize;
+        for hit in &res.hits {
+            let id = hit.key as i64;
+            if let Some((msg_hit, room_id)) = verify_and_hydrate_same_image(db, id, &q.text)? {
+                total_verified += 1;
+                *facets.room.entry(room_id).or_default() += 1;
+                *facets.sender.entry(msg_hit.sender.clone()).or_default() += 1;
+                *facets.kind.entry("ocr".to_string()).or_default() += 1;
+                if let Some(m) = lexical::unix_secs_to_month_string(msg_hit.sent_ts) {
+                    *facets.month.entry(m).or_default() += 1;
+                }
+                if verified_hits.len() < limit {
+                    verified_hits.push(msg_hit);
+                }
+            }
+        }
+        populate_hit_blob_ref_counts(db, &mut verified_hits);
+        return Ok(MessageSearchResponse {
+            total: total_verified,
+            facets,
+            hits: verified_hits,
+            next_cursor: None,
+            fallback: false,
+        });
+    }
+
+    let id_res = execute_message_search_ids(db, reader, q, cached_maps, on_full_fallback)?;
     let hits = hydrate_message_hits_batch(
         db,
-        &hit_ids,
+        &id_res.ids,
         &q.text,
         q.kind.as_deref(),
         q.has_image,
-        lex_q.mode,
+        q.mode,
     )?;
 
     Ok(MessageSearchResponse {
-        total: res.total,
-        facets,
+        total: id_res.total,
+        facets: id_res.facets,
         hits,
-        next_cursor: res.next_cursor,
-        fallback: used_fallback,
+        next_cursor: id_res.next_cursor,
+        fallback: id_res.fallback,
     })
 }
 

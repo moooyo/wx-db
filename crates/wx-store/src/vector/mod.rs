@@ -234,6 +234,14 @@ impl ChunkMeta {
     }
 }
 
+/// Single sub-query descriptor for `VectorReader::search_multi`.
+#[derive(Debug, Clone, Copy)]
+pub struct VectorMultiQuery<'a> {
+    pub filter: &'a VectorFilter,
+    pub limit: usize,
+    pub min_score: f32,
+}
+
 /// Structured pre-filter applied before 1-bit Hamming scan (100% exact recall on filtered subsets).
 #[derive(Debug, Clone, Default)]
 pub struct VectorFilter {
@@ -858,78 +866,136 @@ impl VectorReader {
         limit: usize,
         min_score: f32,
     ) -> Result<Vec<VectorHit>> {
-        if limit == 0 || self.metas.is_empty() {
+        let mut results = self.search_multi(
+            raw_query_vec,
+            &[VectorMultiQuery {
+                filter,
+                limit,
+                min_score,
+            }],
+        )?;
+        Ok(results.pop().unwrap_or_default())
+    }
+
+    /// Execute multiple filtered vector queries against the same query embedding in ONE sequential
+    /// pass over `meta.bin` + `vectors.b1` and ONE deduplicated monotonic `pread` pass over
+    /// `vectors.i8` (used by `/api/search/overview` to avoid scanning 1M+ chunks four times).
+    pub fn search_multi(
+        &self,
+        raw_query_vec: &[f32],
+        queries: &[VectorMultiQuery<'_>],
+    ) -> Result<Vec<Vec<VectorHit>>> {
+        if queries.is_empty() {
             return Ok(Vec::new());
         }
+        if self.metas.is_empty() || queries.iter().all(|q| q.limit == 0) {
+            return Ok(vec![Vec::new(); queries.len()]);
+        }
+
         let dims = self.manifest.dims;
         let b1_words = self.manifest.b1_words();
         let q_unit = mrl_l2_normalize(raw_query_vec, dims)?;
         let q_b1 = quantize_b1(&q_unit);
 
-        let coarse_k = (limit.saturating_mul(20)).clamp(400, DEFAULT_COARSE_K);
-        // Max-heap on `(hamming_dist, slot)` so `.peek()` is always the worst kept distance.
-        let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::with_capacity(coarse_k + 1);
-        let mut worst_dist = u32::MAX;
+        let mut states: Vec<(usize, BinaryHeap<(u32, usize)>, u32)> = queries
+            .iter()
+            .map(|q| {
+                if q.limit == 0 {
+                    (0, BinaryHeap::new(), u32::MAX)
+                } else {
+                    let ck = (q.limit.saturating_mul(20)).clamp(400, DEFAULT_COARSE_K);
+                    (ck, BinaryHeap::with_capacity(ck + 1), u32::MAX)
+                }
+            })
+            .collect();
 
         for (slot, meta) in self.metas.iter().enumerate() {
-            if self.is_dead(slot) || !filter.matches(meta) {
+            if self.is_dead(slot) {
                 continue;
             }
-            let base = slot * b1_words;
-            let doc_words = &self.b1[base..base + b1_words];
-            let mut dist = 0u32;
-            for (&qw, &dw) in q_b1.iter().zip(doc_words.iter()) {
-                dist += (qw ^ dw).count_ones();
-            }
-            if heap.len() < coarse_k {
-                heap.push((dist, slot));
-                if heap.len() == coarse_k {
-                    worst_dist = heap.peek().map(|&(d, _)| d).unwrap_or(u32::MAX);
+            let mut dist_opt: Option<u32> = None;
+            for (qi, q) in queries.iter().enumerate() {
+                let (coarse_k, heap, worst_dist) = &mut states[qi];
+                if *coarse_k == 0 || !q.filter.matches(meta) {
+                    continue;
                 }
-            } else if dist < worst_dist {
-                heap.pop();
-                heap.push((dist, slot));
-                worst_dist = heap.peek().map(|&(d, _)| d).unwrap_or(u32::MAX);
+                let dist = *dist_opt.get_or_insert_with(|| {
+                    let base = slot * b1_words;
+                    let doc_words = &self.b1[base..base + b1_words];
+                    let mut d = 0u32;
+                    for (&qw, &dw) in q_b1.iter().zip(doc_words.iter()) {
+                        d += (qw ^ dw).count_ones();
+                    }
+                    d
+                });
+                if heap.len() < *coarse_k {
+                    heap.push((dist, slot));
+                    if heap.len() == *coarse_k {
+                        *worst_dist = heap.peek().map(|&(d, _)| d).unwrap_or(u32::MAX);
+                    }
+                } else if dist < *worst_dist {
+                    heap.pop();
+                    heap.push((dist, slot));
+                    *worst_dist = heap.peek().map(|&(d, _)| d).unwrap_or(u32::MAX);
+                }
             }
         }
 
-        if heap.is_empty() {
-            return Ok(Vec::new());
+        // Merge and sort all coarse candidate `(slot, query_idx)` pairs ascending by `slot` so
+        // `vectors.i8` is read monotonically and shared slots are `pread` + rescored only once.
+        let total_candidates: usize = states.iter().map(|(_, h, _)| h.len()).sum();
+        if total_candidates == 0 {
+            return Ok(vec![Vec::new(); queries.len()]);
         }
-
-        // Sort candidate slots ascending so `pread` offsets are strictly monotonic forward.
-        let mut candidates: Vec<usize> = heap.into_iter().map(|(_, slot)| slot).collect();
-        candidates.sort_unstable();
+        let mut slot_queries: Vec<(usize, usize)> = Vec::with_capacity(total_candidates);
+        for (qi, (_, heap, _)) in states.into_iter().enumerate() {
+            for (_, slot) in heap {
+                slot_queries.push((slot, qi));
+            }
+        }
+        slot_queries.sort_unstable();
 
         let mut i8_buf = vec![0u8; dims];
-        let mut scored: Vec<VectorHit> = Vec::with_capacity(candidates.len());
-        for slot in candidates {
+        let mut out: Vec<Vec<VectorHit>> = queries
+            .iter()
+            .map(|q| Vec::with_capacity(q.limit.min(256)))
+            .collect();
+
+        let mut idx = 0usize;
+        while idx < slot_queries.len() {
+            let slot = slot_queries[idx].0;
             let offset = (slot as u64) * (dims as u64);
             self.i8_file.read_exact_at(&mut i8_buf, offset)?;
             let score = cosine_f32_i8(&q_unit, &i8_buf);
-            if score >= min_score {
-                let m = self.metas[slot];
-                scored.push(VectorHit {
-                    slot: slot as u64,
-                    entity_kind: m.entity_kind,
-                    primary_id: m.primary_id,
-                    end_id: m.end_id,
-                    room_ord: m.room_ord,
-                    sender_ord: m.sender_ord,
-                    ts: m.ts,
-                    score,
-                });
+            let m = self.metas[slot];
+            while idx < slot_queries.len() && slot_queries[idx].0 == slot {
+                let qi = slot_queries[idx].1;
+                if score >= queries[qi].min_score {
+                    out[qi].push(VectorHit {
+                        slot: slot as u64,
+                        entity_kind: m.entity_kind,
+                        primary_id: m.primary_id,
+                        end_id: m.end_id,
+                        room_ord: m.room_ord,
+                        sender_ord: m.sender_ord,
+                        ts: m.ts,
+                        score,
+                    });
+                }
+                idx += 1;
             }
         }
 
-        scored.sort_unstable_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| b.ts.cmp(&a.ts))
-                .then_with(|| b.primary_id.cmp(&a.primary_id))
-        });
-        scored.truncate(limit);
-        Ok(scored)
+        for (qi, scored) in out.iter_mut().enumerate() {
+            scored.sort_unstable_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| b.ts.cmp(&a.ts))
+                    .then_with(|| b.primary_id.cmp(&a.primary_id))
+            });
+            scored.truncate(queries[qi].limit);
+        }
+        Ok(out)
     }
 }

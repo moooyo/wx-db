@@ -34,7 +34,7 @@ pub use index::{
     rebuild_finalize_commit, rebuild_lock_free, resolve_active_dir, sync_dirty, RebuildSession,
     StagedRebuild,
 };
-use messages::execute_message_search;
+use messages::{execute_message_search, execute_message_search_ids};
 pub(crate) use messages::populate_hit_blob_ref_counts;
 pub use messages::{
     hydrate_message_hits_by_ids, load_ord_maps_fast, load_ord_maps_full, search_messages,
@@ -139,6 +139,16 @@ pub struct MessageSearchResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     #[serde(default)]
+    pub fallback: bool,
+}
+
+/// Unhydrated lexical message search output for hybrid RRF fusion before final page hydration.
+#[derive(Debug, Clone)]
+pub struct MessageIdSearchResponse {
+    pub total: usize,
+    pub facets: StructuredFacets,
+    pub ids: Vec<i64>,
+    pub next_cursor: Option<String>,
     pub fallback: bool,
 }
 
@@ -281,6 +291,17 @@ impl SearchReader {
         on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
     ) -> Result<MessageSearchResponse> {
         execute_message_search(db, &self.messages, q, ord_maps, on_full_fallback)
+    }
+
+    /// Return lexical message IDs + facets without hydrating SQLite rows (used by hybrid RRF).
+    pub fn search_message_ids_with_maps(
+        &self,
+        db: &ArchiveDb,
+        q: &MessageSearchQuery,
+        ord_maps: Option<&OrdMaps>,
+        on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
+    ) -> Result<MessageIdSearchResponse> {
+        execute_message_search_ids(db, &self.messages, q, ord_maps, on_full_fallback)
     }
 
     pub fn search_articles(
