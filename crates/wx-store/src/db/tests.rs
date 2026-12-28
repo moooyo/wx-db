@@ -3602,4 +3602,199 @@ mod sysmsg_tests {
         assert_eq!(rep2, ImageReuseReport::default());
         Ok(())
     }
+
+    #[test]
+    fn prune_orphan_blobs_respects_all_ref_sites_age_window_purged_tombstones_and_dry_run() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_me")?;
+
+        let old_ts = now_ms() - 48 * 3600 * 1000;
+        let old_mtime = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+
+        let put_old = |db: &mut ArchiveDb, payload: &[u8]| -> Result<String> {
+            let (sha, _) = objects::put_bytes(db.paths(), payload)?;
+            let path = objects::object_path(db.paths(), &sha)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .set_modified(old_mtime)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+            }
+            db.conn.execute(
+                "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+                 VALUES (?1, ?2, 'image/jpeg', 'image', 'present', ?3)",
+                params![sha, payload.len() as i64, old_ts],
+            )?;
+            Ok(sha)
+        };
+
+        // 1. Referenced blobs across all 8 reference sites must NEVER be pruned.
+        let ref_att_blob = put_old(&mut db, b"ref-msg-attachment-blob")?;
+        let ref_att_thumb = put_old(&mut db, b"ref-msg-attachment-thumb")?;
+        let ref_avatar = put_old(&mut db, b"ref-contact-avatar")?;
+        let ref_emoticon = put_old(&mut db, b"ref-emoticon-blob")?;
+        let ref_art_html = put_old(&mut db, b"<html>article</html>")?;
+        let ref_art_asset = put_old(&mut db, b"ref-article-asset")?;
+        let ref_moment = put_old(&mut db, b"ref-moment-media")?;
+        let ref_statement = put_old(&mut db, b"date,amount\n")?;
+
+        db.conn.execute(
+            "INSERT INTO contacts (handle, kind, avatar_sha256, updated_ms) VALUES ('wxid_a', 'person', ?1, 1)",
+            [&ref_avatar],
+        )?;
+        db.conn.execute(
+            "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, text, raw_json, updated_ms)
+             VALUES ('m1', 'wxid_a', 'wxid_a', 3, 0, 100, 100, '', '', 1)",
+            [],
+        )?;
+        let mid = db.conn.last_insert_rowid();
+        db.conn.execute(
+            "INSERT INTO message_attachments (message_id, slot, role, quality, blob_sha256, thumb_sha256)
+             VALUES (?1, 'main', 'image', 'original', ?2, ?3)",
+            params![mid, ref_att_blob, ref_att_thumb],
+        )?;
+        db.conn.execute(
+            "INSERT INTO emoticons (md5, blob_sha256, updated_ms) VALUES ('00000000000000000000000000000001', ?1, 1)",
+            [&ref_emoticon],
+        )?;
+        db.conn.execute(
+            "INSERT INTO articles (canonical_key, publisher_id, canonical_url, title, html_sha256, capture_state, updated_ms)
+             VALUES ('k1', 'gh_pub', 'https://mp.weixin.qq.com/s/k1', 't', ?1, 'complete', 1)",
+            [&ref_art_html],
+        )?;
+        let aid = db.conn.last_insert_rowid();
+        db.conn.execute(
+            "INSERT INTO article_assets (article_id, url, blob_sha256) VALUES (?1, 'https://img/1', ?2)",
+            params![aid, ref_art_asset],
+        )?;
+        db.conn.execute(
+            "INSERT INTO moments (tid, author, posted_ts, text, raw_xml, updated_ms) VALUES ('t1', 'wxid_a', 100, 'hi', '', 1)",
+            [],
+        )?;
+        let mom_id = db.conn.last_insert_rowid();
+        db.conn.execute(
+            "INSERT INTO moment_media (moment_id, idx, blob_sha256) VALUES (?1, 0, ?2)",
+            params![mom_id, ref_moment],
+        )?;
+        db.conn.execute(
+            "INSERT INTO statements (source, blob_sha256, imported_ms) VALUES ('csv', ?1, 1)",
+            [&ref_statement],
+        )?;
+
+        // 2. Unreferenced old present orphan (with derivative + enrich_attempts + corrupt_blobs entry).
+        let orphan_present = put_old(&mut db, b"orphan-superseded-mid-image-payload")?;
+        let deriv_dir = db.paths().derivatives_dir().join(&orphan_present[..2]);
+        fs::create_dir_all(&deriv_dir)?;
+        let deriv_path = deriv_dir.join(format!("{orphan_present}.thumb-480.webp"));
+        fs::write(&deriv_path, b"cached-thumb")?;
+        db.conn.execute(
+            "INSERT INTO enrich_attempts (kind, blob_sha256, outcome, model, attempted_ms)
+             VALUES ('ocr', ?1, 'empty', 'test', 1)",
+            [&orphan_present],
+        )?;
+        let mut st = db.load_local_state()?;
+        st.corrupt_blobs.insert(orphan_present.clone());
+        db.save_local_state(&st)?;
+
+        // 3. Unreferenced old missing orphan (DB row only, no file on disk).
+        let orphan_missing = objects::sha256_bytes(b"orphan-missing-row");
+        db.conn.execute(
+            "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+             VALUES (?1, 999, 'image/jpeg', 'image', 'missing', ?2)",
+            params![orphan_missing, old_ts],
+        )?;
+
+        // 4. Unreferenced RECENT blob (must be skipped by 24h min_age_secs!).
+        let (orphan_recent, _) = objects::put_bytes(db.paths(), b"brand-new-in-flight-blob")?;
+        db.conn.execute(
+            "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+             VALUES (?1, 24, 'image/jpeg', 'image', 'present', ?2)",
+            params![orphan_recent, now_ms()],
+        )?;
+
+        // 5. Unreferenced PURGED tombstone (must NEVER be deleted!).
+        let orphan_purged = put_old(&mut db, b"purged-tombstone-blob")?;
+        db.purge_blob(&orphan_purged, "owner purge", false)?;
+
+        // Dry run reports 2 eligible orphans, skips 1 recent, deletes nothing.
+        let dry = db.prune_orphan_blobs(PruneOrphanBlobsOptions {
+            min_age_secs: 86_400,
+            limit: 0,
+            dry_run: true,
+        })?;
+        assert_eq!(dry.candidates, 2);
+        assert_eq!(dry.skipped_recent, 1);
+        assert_eq!(dry.removed_blobs, 0);
+        assert_eq!(dry.removed_files, 0);
+        assert!(objects::object_path(db.paths(), &orphan_present)?.exists());
+
+        // Live run with limit=1 removes only 1 orphan first, then second run removes the remaining 1.
+        let live1 = db.prune_orphan_blobs(PruneOrphanBlobsOptions {
+            min_age_secs: 86_400,
+            limit: 1,
+            dry_run: false,
+        })?;
+        assert_eq!(live1.removed_blobs, 1);
+        assert_eq!(live1.skipped_recent, 1);
+
+        let live2 = db.prune_orphan_blobs(PruneOrphanBlobsOptions {
+            min_age_secs: 86_400,
+            limit: 0,
+            dry_run: false,
+        })?;
+        assert_eq!(live2.removed_blobs, 1);
+        assert_eq!(live1.removed_files + live2.removed_files, 1);
+        assert_eq!(
+            live1.bytes_reclaimed + live2.bytes_reclaimed,
+            b"orphan-superseded-mid-image-payload".len() as u64
+        );
+
+        // Physical file, derivative, enrich_attempts, and corrupt_blobs are all cleaned up.
+        assert!(!objects::object_path(db.paths(), &orphan_present)?.exists());
+        assert!(!deriv_path.exists());
+        let enrich_left: i64 = db.conn.query_row(
+            "SELECT COUNT(*) FROM enrich_attempts WHERE blob_sha256 = ?1",
+            [&orphan_present],
+            |r| r.get(0),
+        )?;
+        assert_eq!(enrich_left, 0);
+        assert!(!db.load_local_state()?.corrupt_blobs.contains(&orphan_present));
+
+        // Recent blob, purged tombstone, and all 8 referenced blobs remain intact!
+        for keep in [
+            &ref_att_blob,
+            &ref_att_thumb,
+            &ref_avatar,
+            &ref_emoticon,
+            &ref_art_html,
+            &ref_art_asset,
+            &ref_moment,
+            &ref_statement,
+            &orphan_recent,
+            &orphan_purged,
+        ] {
+            let exists: i64 = db.conn.query_row(
+                "SELECT COUNT(*) FROM blobs WHERE sha256 = ?1",
+                [keep],
+                |r| r.get(0),
+            )?;
+            assert_eq!(exists, 1, "expected blob {keep} to remain");
+        }
+        assert!(objects::object_path(db.paths(), &orphan_recent)?.exists());
+
+        // Subsequent run with 24h window is a no-op (only skips the 1 recent blob).
+        let noop = db.prune_orphan_blobs(PruneOrphanBlobsOptions::default())?;
+        assert_eq!(noop.candidates, 0);
+        assert_eq!(noop.removed_blobs, 0);
+        assert_eq!(noop.skipped_recent, 1);
+        Ok(())
+    }
 }

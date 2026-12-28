@@ -363,6 +363,7 @@ Long-running maintenance jobs execute heavy I/O lock-free outside `WriteActor` a
 - **`POST /api/admin/maintenance/fetch-emoticons`** (optional `?async=1`) — Downloads up to 100 pending emoticon originals from allowlisted WeChat CDN hosts into `objects/`.
 - **`POST /api/admin/maintenance/enrich`** (optional `?async=1`) — Runs resumable OCR and voice transcription against `WX_DB_ENRICH_ENDPOINT` (returns `503 Service Unavailable` if `WX_DB_ENRICH_ENDPOINT` is not configured).
 - **`POST /api/admin/maintenance/repair-image-originals`** (optional `?async=1`) — Upgrades existing `thumb` (and smaller mid-res `original`) image attachments in place by reusing the largest already-archived `original` blob sharing the exact same `thumb_sha256` (skipping `< 1 KiB` thumbnails and purged blobs), returning `{"thumbs_upgraded", "hd_upgraded", "messages_dirtied", "indexed_dirty"}`.
+- **`POST /api/admin/maintenance/prune-orphan-blobs`** (optional `?async=1`, `?min_age_secs=86400`, `?limit=0`, `?dry_run=1`) — Removes unreferenced non-`purged` blobs across all 8 schema reference sites (along with their physical files in `objects/`, cached derivatives, and `enrich_attempts` rows) once older than `min_age_secs`, returning `{"candidates", "candidate_bytes", "removed_blobs", "removed_files", "bytes_reclaimed", "skipped_recent", "dry_run"}`.
 
 ---
 

@@ -490,6 +490,10 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
             post(api_admin_repair_image_originals),
         )
         .route(
+            "/api/admin/maintenance/prune-orphan-blobs",
+            post(api_admin_prune_orphan_blobs),
+        )
+        .route(
             "/api/sync/batch",
             post(api_sync_batch).layer(DefaultBodyLimit::disable()),
         )
