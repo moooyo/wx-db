@@ -1120,6 +1120,76 @@ pub(super) async fn api_admin_compact_article_blobs(
     }
 }
 
+async fn run_repair_image_originals_job(
+    st: &Arc<WebState>,
+) -> Result<(crate::db::ImageReuseReport, usize)> {
+    let st_w = Arc::clone(st);
+    let (rep, indexed) = st
+        .write_actor
+        .run(move |db| {
+            let rep = db.repair_reusable_image_originals()?;
+            let indexed = if rep.messages_dirtied > 0 {
+                let n = search::sync_dirty(db)?;
+                st_w.mark_search_flushed();
+                n
+            } else {
+                0
+            };
+            Ok((rep, indexed))
+        })
+        .await?;
+    let changed = rep.thumbs_upgraded > 0 || rep.hd_upgraded > 0;
+    if changed {
+        st.after_write(indexed > 0).await;
+    }
+    Ok((rep, indexed))
+}
+
+pub(super) async fn api_admin_repair_image_originals(
+    State(st): State<Arc<WebState>>,
+    AxumQuery(q): AxumQuery<AdminJobQuery>,
+) -> Response {
+    let Some(job_guard) = st.maintenance.try_start("repair-image-originals") else {
+        return (
+            StatusCode::CONFLICT,
+            "repair-image-originals already running",
+        )
+            .into_response();
+    };
+    if q.is_async() {
+        let st_bg = Arc::clone(&st);
+        tokio::spawn(async move {
+            let (changed, err) = match run_repair_image_originals_job(&st_bg).await {
+                Ok((rep, _)) => (rep.thumbs_upgraded > 0 || rep.hd_upgraded > 0, None),
+                Err(e) => (false, Some(format!("{e:#}"))),
+            };
+            MaintenanceRegistry::finish(&st_bg, job_guard, changed, err).await;
+        });
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": true, "job": "repair-image-originals" })),
+        )
+            .into_response();
+    }
+    match run_repair_image_originals_job(&st).await {
+        Ok((rep, indexed)) => {
+            let changed = rep.thumbs_upgraded > 0 || rep.hd_upgraded > 0;
+            MaintenanceRegistry::finish(&st, job_guard, changed, None).await;
+            Json(serde_json::json!({
+                "thumbs_upgraded": rep.thumbs_upgraded,
+                "hd_upgraded": rep.hd_upgraded,
+                "messages_dirtied": rep.messages_dirtied,
+                "indexed_dirty": indexed,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            MaintenanceRegistry::finish(&st, job_guard, false, Some(format!("{e:#}"))).await;
+            err_resp(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

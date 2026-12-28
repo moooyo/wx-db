@@ -126,6 +126,26 @@ pub enum WechatCmd {
         #[arg(long, default_value_t = 30_000)]
         idle_poll_ms: u64,
     },
+    /// One-shot scan of local `msg/attach/**/Img/` and `msg/video/` to push any already-downloaded
+    /// originals (`.dat`, `_h.dat`, `.mp4`) missing from or higher-resolution than the remote archive.
+    ScanMediaUpgrades {
+        #[arg(long)]
+        wechat_dir: PathBuf,
+        #[arg(long)]
+        wxid: String,
+        /// Remote `wx-db` server base URL (or set `WX_DB_SERVER_URL`).
+        #[arg(long)]
+        server: Option<String>,
+        /// Sync bearer token (defaults to `WX_DB_SYNC_TOKEN` env var or macOS Keychain).
+        #[arg(long)]
+        sync_token: Option<String>,
+        /// Optional inclusive `YYYY-MM` lower bound (e.g. `2026-12`).
+        #[arg(long)]
+        since_month: Option<String>,
+        /// Report upgradeable matches without uploading blobs or committing records.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Read-only diagnostic inspecting an unencrypted iOS Finder backup for WeChat data.
     IosDoctor {
         #[arg(long)]
@@ -321,6 +341,37 @@ pub async fn dispatch(sub: WechatCmd, #[allow(unused)] archive_root: Option<&std
                 idle_poll_ms,
             })
             .await
+        }
+        WechatCmd::ScanMediaUpgrades {
+            wechat_dir,
+            wxid,
+            server,
+            sync_token,
+            since_month,
+            dry_run,
+        } => {
+            let server_url = server
+                .or_else(|| std::env::var("WX_DB_SERVER_URL").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing --server URL (or WX_DB_SERVER_URL environment variable)"
+                    )
+                })?;
+            let resolved_token = wechat::keychain::resolve_sync_token(sync_token.as_deref());
+            let transport = wechat::spool::HttpSyncTransport::new(&server_url, &resolved_token)?;
+            let rep = wechat::media_scan::scan_media_upgrades_async(
+                &wechat::media_scan::MediaUpgradeScanOptions {
+                    wechat_dir,
+                    wxid,
+                    since_month,
+                    dry_run,
+                },
+                &transport,
+            )
+            .await?;
+            print_json(&rep)
         }
         WechatCmd::IosDoctor {
             backup_dir,

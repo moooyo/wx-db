@@ -862,10 +862,12 @@ pub async fn run_watch_session(
             if !ready.is_empty() {
                 let mut queries = Vec::new();
                 for item in &ready {
+                    let candidate_bytes = item.upgrade_candidate_bytes();
                     for sha in &item.thumb_sha256s {
                         queries.push(ThumbUpgradeQuery {
                             thumb_sha256: sha.clone(),
                             role: item.role.clone(),
+                            candidate_bytes,
                         });
                     }
                 }

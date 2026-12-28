@@ -502,6 +502,11 @@ pub struct IngestStats {
 pub struct ThumbUpgradeQuery {
     pub thumb_sha256: String,
     pub role: String,
+    /// Optional decoded-size lower bound (set for newly downloaded HD `_h.dat` images) allowing
+    /// the server to also match `quality = 'original'` image attachments whose stored blob is
+    /// smaller than this candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,4 +519,10 @@ pub struct ThumbUpgradeMatch {
     pub source_key: Option<String>,
     pub room_id: String,
     pub msg_type: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_bytes: Option<u64>,
 }

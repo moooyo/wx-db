@@ -486,6 +486,10 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
         .route("/api/admin/maintenance/enrich", post(api_admin_enrich))
         .route("/api/admin/maintenance/embed", post(api_admin_embed))
         .route(
+            "/api/admin/maintenance/repair-image-originals",
+            post(api_admin_repair_image_originals),
+        )
+        .route(
             "/api/sync/batch",
             post(api_sync_batch).layer(DefaultBodyLimit::disable()),
         )

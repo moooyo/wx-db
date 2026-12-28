@@ -29,7 +29,7 @@ The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile ti
 
 - **`GET /api/sync/status`** — Archive summary counts (same schema as `GET /api/status`) for collector health checks.
 - **`POST /api/sync/blobs/missing`** — Body: `{"sha256": ["<64-hex>", ...]}` (up to 10,000 hashes). Returns `{"missing": [...]}` listing digests absent from `objects/`. Confirms durability before reusing files not yet registered in the archive.
-- **`POST /api/sync/attachments/upgrade-targets`** — Body: `{"targets": [{"thumb_sha256": "<64-hex>", "role": "image"|"video"}]}` (up to 1,000 targets). Returns `{"matches": [{"thumb_sha256", "role", "slot", "msg_key", "source_key?", "room_id", "msg_type"}]}` listing archived thumbnail-only attachments that collectors can upgrade when a full original appears.
+- **`POST /api/sync/attachments/upgrade-targets`** — Body: `{"targets": [{"thumb_sha256": "<64-hex>", "role": "image"|"video", "candidate_bytes"?: <u64>}]}` (up to 128 targets). Returns `{"matches": [{"thumb_sha256", "role", "slot", "msg_key", "source_key?", "room_id", "msg_type", "quality?", "blob_sha256?", "blob_bytes?"}]}` listing archived thumbnail-only attachments (and, when `candidate_bytes` is provided for a newly downloaded HD `_h.dat` image, existing `original` image attachments holding a smaller mid-res blob) that collectors can upgrade.
 - **`PUT /api/sync/blobs/{sha256}`** — Streaming single-blob upload (up to 256 MiB; clients use it for blobs `<= 16 MiB`). Verifies SHA-256 on the fly (`422` on mismatch) and confirms the immutable object in `objects/<xx>/<sha256>` before replying.
 - **`POST /api/sync/uploads`** — Init/resume a chunked upload (`{"sha256": "<64-hex>", "total_bytes": 123456789}`). Returns `{"status": "uploading"|"complete", "offset": <bytes>, "chunk_size": 8388608}`.
 - **`PATCH /api/sync/uploads/{sha256}`** — Append the next chunk (`X-Upload-Offset: <u64>`, optional `X-Chunk-Sha256: <64-hex>`). Returns `409 Conflict` with `{"expected_offset": <u64>}` if the offset is stale. Offsets report staging progress, not durable publication.
@@ -362,6 +362,7 @@ Long-running maintenance jobs execute heavy I/O lock-free outside `WriteActor` a
 - **`POST /api/admin/maintenance/fetch-articles`** (optional `?async=1`, `?partial_id=<article_id>`) — Runs a polite official-account article capture round for pending articles, or (when `partial_id` is supplied) retries only missing image URLs for that partial article under the `refill-article-images` job lock.
 - **`POST /api/admin/maintenance/fetch-emoticons`** (optional `?async=1`) — Downloads up to 100 pending emoticon originals from allowlisted WeChat CDN hosts into `objects/`.
 - **`POST /api/admin/maintenance/enrich`** (optional `?async=1`) — Runs resumable OCR and voice transcription against `WX_DB_ENRICH_ENDPOINT` (returns `503 Service Unavailable` if `WX_DB_ENRICH_ENDPOINT` is not configured).
+- **`POST /api/admin/maintenance/repair-image-originals`** (optional `?async=1`) — Upgrades existing `thumb` (and smaller mid-res `original`) image attachments in place by reusing the largest already-archived `original` blob sharing the exact same `thumb_sha256` (skipping `< 1 KiB` thumbnails and purged blobs), returning `{"thumbs_upgraded", "hd_upgraded", "messages_dirtied", "indexed_dirty"}`.
 
 ---
 

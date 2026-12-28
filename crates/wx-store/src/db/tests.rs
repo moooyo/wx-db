@@ -1727,10 +1727,12 @@ mod sysmsg_tests {
             ThumbUpgradeQuery {
                 thumb_sha256: thumb_sha.clone(),
                 role: "video".into(),
+                candidate_bytes: None,
             },
             ThumbUpgradeQuery {
                 thumb_sha256: thumb_sha.clone(),
                 role: "image".into(),
+                candidate_bytes: None,
             },
         ])?;
         assert_eq!(targets.len(), 1);
@@ -3293,6 +3295,311 @@ mod sysmsg_tests {
 
         // Missing moment ID returns an error.
         assert!(db.moment_context(999_999, 2, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_message_image_reuse_hd_upgrade_guards_and_backfill() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "wxid_me")?;
+
+        let make_jpeg = |tag: u8, total_len: usize| -> Vec<u8> {
+            let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0, tag];
+            v.resize(total_len.saturating_sub(2), tag);
+            v.extend_from_slice(&[0xFF, 0xD9]);
+            v
+        };
+        let stage = |db: &ArchiveDb, bytes: &[u8]| -> Result<String> {
+            Ok(objects::put_bytes(db.paths(), bytes)?.0)
+        };
+        let blob_rec = |sha: &str, bytes: usize| {
+            IngestRecord::Blob(BlobInput {
+                sha256: sha.into(),
+                bytes: Some(bytes as u64),
+                mime: Some("image/jpeg".into()),
+                media_kind: Some("image".into()),
+                ocr_text: None,
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            })
+        };
+        let img_msg = |msg_key: &str,
+                       room_id: &str,
+                       sent_ts: i64,
+                       quality: &str,
+                       blob_sha: &str,
+                       thumb_sha: Option<&str>,
+                       bytes: usize| {
+            IngestRecord::Message(MessageInput {
+                msg_key: msg_key.into(),
+                source_key: None,
+                room_id: room_id.into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(sent_ts),
+                msg_type: 3,
+                sub_type: 0,
+                sent_ts,
+                sort_seq: sent_ts,
+                outgoing: false,
+                recalled: false,
+                text: String::new(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![AttachmentInput {
+                    slot: "main".into(),
+                    role: "image".into(),
+                    quality: quality.into(),
+                    blob_sha256: Some(blob_sha.into()),
+                    thumb_sha256: thumb_sha.map(str::to_string),
+                    bytes: Some(bytes as u64),
+                    mime: Some("image/jpeg".into()),
+                    filename: None,
+                    duration_ms: None,
+                    width: None,
+                    height: None,
+                }],
+            })
+        };
+
+        // 1. Live Direction 1: Room A has mid (4 KiB) and Room C has HD (12 KiB) for thumb_a (>= 1 KiB).
+        //    Incoming thumb-only message in Room B must immediately reuse the largest (12 KiB HD) blob.
+        let thumb_a = make_jpeg(0x11, 2048);
+        let mid_a = make_jpeg(0x12, 4096);
+        let hd_a = make_jpeg(0x13, 12_288);
+        let thumb_a_sha = stage(&db, &thumb_a)?;
+        let mid_a_sha = stage(&db, &mid_a)?;
+        let hd_a_sha = stage(&db, &hd_a)?;
+
+        db.ingest_batch(&[
+            img_msg("srv:room_a:1", "room_a", 1000, "original", &mid_a_sha, Some(&thumb_a_sha), mid_a.len()),
+            img_msg("srv:room_c:2", "room_c", 1001, "original", &hd_a_sha, Some(&thumb_a_sha), hd_a.len()),
+        ])?;
+        // Direction 2 already upgraded room_a's mid to room_c's larger HD original on ingest!
+        let (ra_q, ra_blob): (String, String) = db.conn.query_row(
+            "SELECT ma.quality, ma.blob_sha256 FROM message_attachments ma
+             JOIN messages m ON m.id = ma.message_id WHERE m.msg_key = 'srv:room_a:1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(ra_q, "original");
+        assert_eq!(ra_blob, hd_a_sha);
+
+        // Now Room B arrives with only thumb_a -> immediately promoted to hd_a_sha.
+        db.ingest_batch(&[img_msg(
+            "srv:room_b:3",
+            "room_b",
+            1002,
+            "thumb",
+            &thumb_a_sha,
+            Some(&thumb_a_sha),
+            thumb_a.len(),
+        )])?;
+        let (rb_q, rb_blob, rb_thumb): (String, String, Option<String>) = db.conn.query_row(
+            "SELECT ma.quality, ma.blob_sha256, ma.thumb_sha256 FROM message_attachments ma
+             JOIN messages m ON m.id = ma.message_id WHERE m.msg_key = 'srv:room_b:3'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(rb_q, "original");
+        assert_eq!(rb_blob, hd_a_sha);
+        assert_eq!(rb_thumb.as_deref(), Some(thumb_a_sha.as_str()));
+
+        // Anti-downgrade guard: re-ingesting smaller mid_a into room_c must NOT overwrite hd_a!
+        db.ingest_batch(&[img_msg(
+            "srv:room_c:2",
+            "room_c",
+            1001,
+            "original",
+            &mid_a_sha,
+            Some(&thumb_a_sha),
+            mid_a.len(),
+        )])?;
+        let rc_blob: String = db.conn.query_row(
+            "SELECT ma.blob_sha256 FROM message_attachments ma
+             JOIN messages m ON m.id = ma.message_id WHERE m.msg_key = 'srv:room_c:2'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(rc_blob, hd_a_sha);
+
+        // 2. Live Direction 2 + HD upgrade: Room D arrives with thumb_b first, then Room E arrives
+        //    with mid_b (4 KiB), then Room E upgrades to hd_b (16 KiB). Both rooms track the best blob.
+        let thumb_b = make_jpeg(0x21, 2048);
+        let mid_b = make_jpeg(0x22, 4096);
+        let hd_b = make_jpeg(0x23, 16_384);
+        let thumb_b_sha = stage(&db, &thumb_b)?;
+        let mid_b_sha = stage(&db, &mid_b)?;
+        let hd_b_sha = stage(&db, &hd_b)?;
+
+        db.ingest_batch(&[img_msg(
+            "srv:room_d:10",
+            "room_d",
+            2000,
+            "thumb",
+            &thumb_b_sha,
+            Some(&thumb_b_sha),
+            thumb_b.len(),
+        )])?;
+        db.ingest_batch(&[img_msg(
+            "srv:room_e:11",
+            "room_e",
+            2001,
+            "original",
+            &mid_b_sha,
+            Some(&thumb_b_sha),
+            mid_b.len(),
+        )])?;
+        let (rd_q, rd_blob): (String, String) = db.conn.query_row(
+            "SELECT ma.quality, ma.blob_sha256 FROM message_attachments ma
+             JOIN messages m ON m.id = ma.message_id WHERE m.msg_key = 'srv:room_d:10'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(rd_q, "original");
+        assert_eq!(rd_blob, mid_b_sha);
+
+        // find_thumb_upgrade_targets: candidate_bytes=None skips original; candidate_bytes=16000 matches;
+        // candidate_bytes=4000 skips (no self-match).
+        assert!(db
+            .find_thumb_upgrade_targets(&[ThumbUpgradeQuery {
+                thumb_sha256: thumb_b_sha.clone(),
+                role: "image".into(),
+                candidate_bytes: None,
+            }])?
+            .is_empty());
+        assert!(db
+            .find_thumb_upgrade_targets(&[ThumbUpgradeQuery {
+                thumb_sha256: thumb_b_sha.clone(),
+                role: "image".into(),
+                candidate_bytes: Some(4000),
+            }])?
+            .is_empty());
+        let hd_targets = db.find_thumb_upgrade_targets(&[ThumbUpgradeQuery {
+            thumb_sha256: thumb_b_sha.clone(),
+            role: "image".into(),
+            candidate_bytes: Some(16_000),
+        }])?;
+        assert_eq!(hd_targets.len(), 2);
+        assert!(hd_targets.iter().all(|m| {
+            m.quality.as_deref() == Some("original")
+                && m.blob_sha256.as_deref() == Some(mid_b_sha.as_str())
+                && m.blob_bytes == Some(mid_b.len() as u64)
+        }));
+
+        // Deliver hd_b to room_e -> upgrades both room_e and sibling room_d to hd_b!
+        db.ingest_batch(&[img_msg(
+            "srv:room_e:11",
+            "room_e",
+            2001,
+            "original",
+            &hd_b_sha,
+            Some(&thumb_b_sha),
+            hd_b.len(),
+        )])?;
+        for mk in ["srv:room_d:10", "srv:room_e:11"] {
+            let b: String = db.conn.query_row(
+                "SELECT ma.blob_sha256 FROM message_attachments ma
+                 JOIN messages m ON m.id = ma.message_id WHERE m.msg_key = ?1",
+                [mk],
+                |r| r.get(0),
+            )?;
+            assert_eq!(b, hd_b_sha, "expected HD upgrade for {mk}");
+        }
+
+        // 3. Tiny (< 1 KiB) blank placeholder thumbnail must NOT cross-reuse across messages.
+        let thumb_tiny = make_jpeg(0x31, 883);
+        let orig_tiny = make_jpeg(0x32, 8192);
+        let thumb_tiny_sha = stage(&db, &thumb_tiny)?;
+        let orig_tiny_sha = stage(&db, &orig_tiny)?;
+        db.ingest_batch(&[
+            img_msg("srv:room_t1:20", "room_t1", 3000, "original", &orig_tiny_sha, Some(&thumb_tiny_sha), orig_tiny.len()),
+            img_msg("srv:room_t2:21", "room_t2", 3001, "thumb", &thumb_tiny_sha, Some(&thumb_tiny_sha), thumb_tiny.len()),
+        ])?;
+        let (t2_q, t2_blob): (String, String) = db.conn.query_row(
+            "SELECT ma.quality, ma.blob_sha256 FROM message_attachments ma
+             JOIN messages m ON m.id = ma.message_id WHERE m.msg_key = 'srv:room_t2:21'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(t2_q, "thumb");
+        assert_eq!(t2_blob, thumb_tiny_sha);
+
+        // 4. Historical backfill (`repair_reusable_image_originals`): simulate pre-existing archive rows
+        //    (mid original, HD original with OCR, thumb with thumb_sha, thumb with NULL thumb_sha,
+        //    purged original, and tiny-thumb row).
+        let thumb_c = make_jpeg(0x41, 2048);
+        let mid_c = make_jpeg(0x42, 4096);
+        let hd_c = make_jpeg(0x43, 14_336);
+        let purged_c = make_jpeg(0x44, 5120);
+        let thumb_c_sha = stage(&db, &thumb_c)?;
+        let mid_c_sha = stage(&db, &mid_c)?;
+        let hd_c_sha = stage(&db, &hd_c)?;
+        let purged_c_sha = stage(&db, &purged_c)?;
+
+        // Install blobs into objects/ and mark hd_c with OCR text and purged_c as purged.
+        db.ingest_batch(&[
+            blob_rec(&thumb_c_sha, thumb_c.len()),
+            blob_rec(&mid_c_sha, mid_c.len()),
+            blob_rec(&hd_c_sha, hd_c.len()),
+            blob_rec(&purged_c_sha, purged_c.len()),
+        ])?;
+        db.conn.execute(
+            "UPDATE blobs SET ocr_text = 'invoice 9981' WHERE sha256 = ?1",
+            [&hd_c_sha],
+        )?;
+        db.purge_blob(&purged_c_sha, "owner purge", false)?;
+
+        // Insert raw pre-existing rows bypassing live reuse so repair_reusable_image_originals has real work.
+        let seed_raw_msg = |db: &ArchiveDb, key: &str, ts: i64, q: &str, b: &str, t: Option<&str>| -> Result<i64> {
+            db.conn.execute(
+                "INSERT INTO messages (msg_key, room_id, sender, msg_type, sub_type, sent_ts, sort_seq, text, raw_json, updated_ms)
+                 VALUES (?1, 'room_hist', 'wxid_alice', 3, 0, ?2, ?2, '', '', 1)",
+                params![key, ts],
+            )?;
+            let id = db.conn.last_insert_rowid();
+            db.conn.execute(
+                "INSERT INTO message_attachments (message_id, slot, role, quality, blob_sha256, thumb_sha256)
+                 VALUES (?1, 'main', 'image', ?2, ?3, ?4)",
+                params![id, q, b, t],
+            )?;
+            Ok(id)
+        };
+        let id_mid = seed_raw_msg(&db, "srv:room_hist:1", 4001, "original", &mid_c_sha, Some(&thumb_c_sha))?;
+        let _id_hd = seed_raw_msg(&db, "srv:room_hist:2", 4002, "original", &hd_c_sha, Some(&thumb_c_sha))?;
+        let id_t1 = seed_raw_msg(&db, "srv:room_hist:3", 4003, "thumb", &thumb_c_sha, Some(&thumb_c_sha))?;
+        let id_t2 = seed_raw_msg(&db, "srv:room_hist:4", 4004, "thumb", &thumb_c_sha, None)?;
+        let id_purged = seed_raw_msg(&db, "srv:room_hist:5", 4005, "original", &purged_c_sha, Some(&thumb_c_sha))?;
+        db.conn.execute("DELETE FROM index_dirty", [])?;
+
+        let rep = db.repair_reusable_image_originals()?;
+        assert_eq!(rep.thumbs_upgraded, 2);
+        assert_eq!(rep.hd_upgraded, 1);
+        assert_eq!(rep.messages_dirtied, 3);
+
+        for upgraded_id in [id_mid, id_t1, id_t2] {
+            let (q, b, t): (String, String, Option<String>) = db.conn.query_row(
+                "SELECT quality, blob_sha256, thumb_sha256 FROM message_attachments WHERE message_id = ?1",
+                [upgraded_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(q, "original");
+            assert_eq!(b, hd_c_sha);
+            assert_eq!(t.as_deref(), Some(thumb_c_sha.as_str()));
+        }
+        // Purged row must remain untouched!
+        let p_blob: String = db.conn.query_row(
+            "SELECT blob_sha256 FROM message_attachments WHERE message_id = ?1",
+            [id_purged],
+            |r| r.get(0),
+        )?;
+        assert_eq!(p_blob, purged_c_sha);
+
+        // Second run is strictly idempotent.
+        let rep2 = db.repair_reusable_image_originals()?;
+        assert_eq!(rep2, ImageReuseReport::default());
         Ok(())
     }
 }
