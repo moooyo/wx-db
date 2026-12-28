@@ -145,6 +145,56 @@ fn append_only_writer_incremental_refresh_prefilter_and_true_purge() -> Result<(
     assert!(reader.refresh()?);
     assert_eq!(reader.chunk_count(), 3);
 
+    // Single-pass `search_multi` must match independent `search` calls identically across
+    // overlapping filters and disabled (`limit == 0`) sub-queries.
+    let f_msg = VectorFilter {
+        entity_kind: Some(EntityKind::MessageWindow),
+        ..Default::default()
+    };
+    let f_msg_img = VectorFilter {
+        entity_kind: Some(EntityKind::MessageWindow),
+        has_image: true,
+        ..Default::default()
+    };
+    let f_art = VectorFilter {
+        entity_kind: Some(EntityKind::Article),
+        ..Default::default()
+    };
+    let f_mom = VectorFilter {
+        entity_kind: Some(EntityKind::Moment),
+        ..Default::default()
+    };
+    let multi = reader.search_multi(
+        &target,
+        &[
+            VectorMultiQuery {
+                filter: &f_msg,
+                limit: 5,
+                min_score: 0.2,
+            },
+            VectorMultiQuery {
+                filter: &f_msg_img,
+                limit: 5,
+                min_score: 0.2,
+            },
+            VectorMultiQuery {
+                filter: &f_art,
+                limit: 0,
+                min_score: 0.2,
+            },
+            VectorMultiQuery {
+                filter: &f_mom,
+                limit: 5,
+                min_score: -1.0,
+            },
+        ],
+    )?;
+    assert_eq!(multi.len(), 4);
+    assert_eq!(multi[0], reader.search(&target, &f_msg, 5, 0.2)?);
+    assert_eq!(multi[1], reader.search(&target, &f_msg_img, 5, 0.2)?);
+    assert!(multi[2].is_empty());
+    assert_eq!(multi[3], reader.search(&target, &f_mom, 5, -1.0)?);
+
     // True purge erases bytes in place and hides slot after tombstone refresh.
     let purged = purge_entity_if_present(&paths, "message", 10, Some((1, 1_700_000_050)))?;
     assert_eq!(purged, 1);

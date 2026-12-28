@@ -8,11 +8,121 @@ use rusqlite::{params, OptionalExtension};
 use super::super::*;
 use crate::{
     embed::rrf_fuse,
-    vector::{kind_name_to_bit, EntityKind, VectorFilter, DEFAULT_MIN_COSINE},
+    vector::{
+        kind_name_to_bit, EntityKind, VectorFilter, VectorHit, VectorMultiQuery, DEFAULT_MIN_COSINE,
+    },
 };
 
 const HYBRID_LEX_WEIGHT: f32 = 1.05;
 const HYBRID_VEC_WEIGHT: f32 = 1.0;
+
+/// Precomputed vector candidates across all four overview domains from a single `search_multi` pass.
+pub(super) struct OverviewVectorHits {
+    pub messages: Vec<VectorHit>,
+    pub images: Vec<VectorHit>,
+    pub moments: Vec<VectorHit>,
+    pub articles: Vec<VectorHit>,
+}
+
+fn message_vector_filter(q: &MessageSearchQuery) -> VectorFilter {
+    VectorFilter {
+        entity_kind: Some(EntityKind::MessageWindow),
+        room_ord: q.room.as_deref().map(search::stable_ord),
+        sender_ord: q.sender.as_deref().map(search::stable_ord),
+        after: q.after,
+        before: q.before,
+        kind_bit: q.kind.as_deref().and_then(kind_name_to_bit),
+        has_image: q.has_image,
+    }
+}
+
+fn article_vector_filter(q: &ArticleSearchQuery) -> VectorFilter {
+    VectorFilter {
+        entity_kind: Some(EntityKind::Article),
+        room_ord: q
+            .publisher
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(search::stable_ord),
+        sender_ord: None,
+        after: q.after,
+        before: q.before,
+        kind_bit: None,
+        has_image: false,
+    }
+}
+
+fn moment_vector_filter(q: &MomentSearchQuery) -> VectorFilter {
+    VectorFilter {
+        entity_kind: Some(EntityKind::Moment),
+        room_ord: None,
+        sender_ord: q
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(search::stable_ord),
+        after: q.after,
+        before: q.before,
+        kind_bit: None,
+        has_image: false,
+    }
+}
+
+/// Prefetch semantic candidates for messages, images (OCR), moments, and articles in ONE sequential
+/// scan over `views/vector/` instead of four independent scans.
+pub(super) fn prefetch_overview_vectors(
+    st: &WebState,
+    qv: &[f32],
+    base_q: &MessageSearchQuery,
+    img_q: Option<&MessageSearchQuery>,
+    mom_q: Option<&MomentSearchQuery>,
+    art_q: Option<&ArticleSearchQuery>,
+) -> Option<OverviewVectorHits> {
+    let msg_f = message_vector_filter(base_q);
+    let img_f = img_q.map(message_vector_filter).unwrap_or_default();
+    let mom_f = mom_q.map(moment_vector_filter).unwrap_or_default();
+    let art_f = art_q.map(article_vector_filter).unwrap_or_default();
+    // Overview displays at most 4–6 previews per domain; 32 candidates (coarse_k=640) gives >100×
+    // oversampling while slashing random `vectors.i8` preads across all four domains.
+    const OVERVIEW_CANDIDATE_K: usize = 32;
+    let queries = [
+        VectorMultiQuery {
+            filter: &msg_f,
+            limit: OVERVIEW_CANDIDATE_K,
+            min_score: DEFAULT_MIN_COSINE,
+        },
+        VectorMultiQuery {
+            filter: &img_f,
+            limit: if img_q.is_some() { OVERVIEW_CANDIDATE_K } else { 0 },
+            min_score: DEFAULT_MIN_COSINE,
+        },
+        VectorMultiQuery {
+            filter: &mom_f,
+            limit: if mom_q.is_some() { OVERVIEW_CANDIDATE_K } else { 0 },
+            min_score: DEFAULT_MIN_COSINE,
+        },
+        VectorMultiQuery {
+            filter: &art_f,
+            limit: if art_q.is_some() { OVERVIEW_CANDIDATE_K } else { 0 },
+            min_score: DEFAULT_MIN_COSINE,
+        },
+    ];
+    let guard = st.vectors.read().expect("vectors read lock");
+    let vr = guard.as_ref()?;
+    let mut batches = vr.search_multi(qv, &queries).ok()?;
+    let articles = batches.pop().unwrap_or_default();
+    let moments = batches.pop().unwrap_or_default();
+    let images = batches.pop().unwrap_or_default();
+    let messages = batches.pop().unwrap_or_default();
+    Some(OverviewVectorHits {
+        messages,
+        images,
+        moments,
+        articles,
+    })
+}
 
 fn parse_hybrid_offset(cursor: Option<&str>) -> Option<usize> {
     cursor
@@ -29,6 +139,20 @@ pub(super) fn search_messages_hybrid(
     reader: &SearchReader,
     q: &MessageSearchQuery,
     query_vec: Option<&[f32]>,
+    ord_maps: Option<&search::OrdMaps>,
+    on_full_fallback: Option<&mut dyn FnMut(&search::OrdMaps)>,
+) -> Result<search::MessageSearchResponse> {
+    search_messages_hybrid_with_vec_hits(st, db, reader, q, query_vec, None, ord_maps, on_full_fallback)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_messages_hybrid_with_vec_hits(
+    st: &WebState,
+    db: &ArchiveDb,
+    reader: &SearchReader,
+    q: &MessageSearchQuery,
+    query_vec: Option<&[f32]>,
+    precomputed_vec_hits: Option<Vec<VectorHit>>,
     ord_maps: Option<&search::OrdMaps>,
     on_full_fallback: Option<&mut dyn FnMut(&search::OrdMaps)>,
 ) -> Result<search::MessageSearchResponse> {
@@ -51,23 +175,17 @@ pub(super) fn search_messages_hybrid(
     let limit = if q.limit == 0 { 30 } else { q.limit };
     let candidate_k = (hybrid_offset + limit).saturating_mul(2).clamp(80, 400);
 
-    let filter = VectorFilter {
-        entity_kind: Some(EntityKind::MessageWindow),
-        room_ord: q.room.as_deref().map(search::stable_ord),
-        sender_ord: q.sender.as_deref().map(search::stable_ord),
-        after: q.after,
-        before: q.before,
-        kind_bit: q.kind.as_deref().and_then(kind_name_to_bit),
-        has_image: q.has_image,
-    };
-
-    let vec_hits = {
-        let guard = st.vectors.read().expect("vectors read lock");
-        match guard.as_ref() {
-            Some(vr) => vr
-                .search(qv, &filter, candidate_k, DEFAULT_MIN_COSINE)
-                .unwrap_or_default(),
-            None => Vec::new(),
+    let vec_hits = match precomputed_vec_hits {
+        Some(hits) => hits,
+        None => {
+            let filter = message_vector_filter(q);
+            let guard = st.vectors.read().expect("vectors read lock");
+            match guard.as_ref() {
+                Some(vr) => vr
+                    .search(qv, &filter, candidate_k, DEFAULT_MIN_COSINE)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
         }
     };
 
@@ -120,8 +238,9 @@ pub(super) fn search_messages_hybrid(
     let mut lex_q = q.clone();
     lex_q.cursor = None;
     lex_q.limit = candidate_k;
-    let lex_res = reader.search_messages_with_maps(db, &lex_q, ord_maps, on_full_fallback)?;
-    let lex_ids: Vec<i64> = lex_res.hits.iter().map(|h| h.id).collect();
+    // Fetch only lexical IDs + facets before RRF so we don't hydrate 80+ SQLite rows twice.
+    let lex_res = reader.search_message_ids_with_maps(db, &lex_q, ord_maps, on_full_fallback)?;
+    let lex_ids = lex_res.ids;
 
     let fused = rrf_fuse(&lex_ids, &vec_ids, HYBRID_LEX_WEIGHT, HYBRID_VEC_WEIGHT);
     let extra_sem = fused.iter().filter(|f| f.semantic_only).count();
@@ -261,6 +380,16 @@ pub(super) fn search_articles_hybrid(
     q: &ArticleSearchQuery,
     query_vec: Option<&[f32]>,
 ) -> Result<search::ArticleSearchResponse> {
+    search_articles_hybrid_with_vec_hits(st, db, q, query_vec, None)
+}
+
+pub(super) fn search_articles_hybrid_with_vec_hits(
+    st: &WebState,
+    db: &ArchiveDb,
+    q: &ArticleSearchQuery,
+    query_vec: Option<&[f32]>,
+    precomputed_vec_hits: Option<Vec<VectorHit>>,
+) -> Result<search::ArticleSearchResponse> {
     let Some(qv) = query_vec else {
         return search::search_articles(db, q);
     };
@@ -289,28 +418,17 @@ pub(super) fn search_articles_hybrid(
     let limit = if q.limit == 0 { 20 } else { q.limit };
     let candidate_k = (offset + limit).saturating_mul(3).clamp(60, 300);
 
-    let filter = VectorFilter {
-        entity_kind: Some(EntityKind::Article),
-        room_ord: q
-            .publisher
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(search::stable_ord),
-        sender_ord: None,
-        after: q.after,
-        before: q.before,
-        kind_bit: None,
-        has_image: false,
-    };
-
-    let vec_hits = {
-        let guard = st.vectors.read().expect("vectors read lock");
-        match guard.as_ref() {
-            Some(vr) => vr
-                .search(qv, &filter, candidate_k, DEFAULT_MIN_COSINE)
-                .unwrap_or_default(),
-            None => Vec::new(),
+    let vec_hits = match precomputed_vec_hits {
+        Some(hits) => hits,
+        None => {
+            let filter = article_vector_filter(q);
+            let guard = st.vectors.read().expect("vectors read lock");
+            match guard.as_ref() {
+                Some(vr) => vr
+                    .search(qv, &filter, candidate_k, DEFAULT_MIN_COSINE)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
         }
     };
     if vec_hits.is_empty() {
@@ -370,6 +488,16 @@ pub(super) fn search_moments_hybrid(
     q: &MomentSearchQuery,
     query_vec: Option<&[f32]>,
 ) -> Result<(search::MomentSearchResponse, HashSet<i64>)> {
+    search_moments_hybrid_with_vec_hits(st, db, q, query_vec, None)
+}
+
+pub(super) fn search_moments_hybrid_with_vec_hits(
+    st: &WebState,
+    db: &ArchiveDb,
+    q: &MomentSearchQuery,
+    query_vec: Option<&[f32]>,
+    precomputed_vec_hits: Option<Vec<VectorHit>>,
+) -> Result<(search::MomentSearchResponse, HashSet<i64>)> {
     let Some(qv) = query_vec else {
         return Ok((search::search_moments_query(db, q)?, HashSet::new()));
     };
@@ -385,28 +513,17 @@ pub(super) fn search_moments_hybrid(
     let limit = if q.limit == 0 { 30 } else { q.limit };
     let candidate_k = (offset + limit).saturating_mul(2).clamp(60, 300);
 
-    let filter = VectorFilter {
-        entity_kind: Some(EntityKind::Moment),
-        room_ord: None,
-        sender_ord: q
-            .author
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(search::stable_ord),
-        after: q.after,
-        before: q.before,
-        kind_bit: None,
-        has_image: false,
-    };
-
-    let vec_hits = {
-        let guard = st.vectors.read().expect("vectors read lock");
-        match guard.as_ref() {
-            Some(vr) => vr
-                .search(qv, &filter, candidate_k, DEFAULT_MIN_COSINE)
-                .unwrap_or_default(),
-            None => Vec::new(),
+    let vec_hits = match precomputed_vec_hits {
+        Some(hits) => hits,
+        None => {
+            let filter = moment_vector_filter(q);
+            let guard = st.vectors.read().expect("vectors read lock");
+            match guard.as_ref() {
+                Some(vr) => vr
+                    .search(qv, &filter, candidate_k, DEFAULT_MIN_COSINE)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
         }
     };
     if vec_hits.is_empty() {
