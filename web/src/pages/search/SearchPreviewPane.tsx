@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { X } from 'lucide-preact';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Button, Surface } from '../../glass/ui';
+import { glide } from '../../hooks/useGlide';
 import {
   apiJson,
   blobUrl,
@@ -36,7 +37,8 @@ import type {
   WebSearchHit,
   WebTransferRow,
 } from '../../lib/ui-types';
-import { Avatar, LoadingState } from '../../components/Motion';
+import { Avatar } from '../../components/Common';
+import { Skeleton } from '../../components/Skeleton';
 
 export type PreviewTarget =
   | { kind: 'msg'; id: string; hit: WebSearchHit }
@@ -50,8 +52,9 @@ export type PreviewTarget =
 
 export interface SearchPreviewPaneProps {
   target: PreviewTarget | null;
+  nar: boolean;
   onClose: () => void;
-  onOpenLightbox: (media: LightboxMedia) => void;
+  onOpenViewer: (media: LightboxMedia) => void;
   roomAvatars?: Record<string, string | null>;
 }
 
@@ -80,16 +83,13 @@ function getSystemMessageText(m: WebMessageRow): string {
   return ((m.rich?.kind === 'system' ? m.rich.text : m.text) || '').trim();
 }
 
-/** Format a readable single-bubble summary for non-text messages inside the context thread. */
 function formatContextBubbleText(m: WebMessageRow): string {
   const rich = m.rich;
   const trimmedText = (m.text || '').trim();
 
   if (rich?.kind === 'transfer' || (m.msg_type === 49 && m.sub_type === 2000)) {
     const detail =
-      rich?.kind === 'transfer'
-        ? [rich.amount, rich.memo].filter(Boolean).join(' ')
-        : '';
+      rich?.kind === 'transfer' ? [rich.amount, rich.memo].filter(Boolean).join(' ') : '';
     return detail ? `[转账] ${detail}` : trimmedText || '[转账]';
   }
   if (
@@ -165,7 +165,9 @@ function formatContextBubbleText(m: WebMessageRow): string {
     rich?.kind === 'link_card' ||
     (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type))
   ) {
-    const title = (rich?.kind === 'link_card' ? rich.title : stripLinkCardPrefix(trimmedText)).trim();
+    const title = (
+      rich?.kind === 'link_card' ? rich.title : stripLinkCardPrefix(trimmedText)
+    ).trim();
     return title ? `[链接] ${title}` : '[链接]';
   }
 
@@ -187,7 +189,6 @@ function formatContextBubbleText(m: WebMessageRow): string {
   if (m.msg_type === 43 || m.msg_type === 62 || atts.some((a) => a.role === 'video')) {
     return trimmedText || '[视频]';
   }
-
   return trimmedText || '[消息]';
 }
 
@@ -208,8 +209,9 @@ function extractArticleParagraphs(safeHtml: string | null | undefined): string[]
 
 export function SearchPreviewPane({
   target,
+  nar,
   onClose,
-  onOpenLightbox,
+  onOpenViewer,
   roomAvatars,
 }: SearchPreviewPaneProps) {
   const scrRef = useRef<HTMLDivElement>(null);
@@ -220,13 +222,12 @@ export function SearchPreviewPane({
   const [ctxHasNewer, setCtxHasNewer] = useState(true);
   const ctxRowsRef = useRef<WebMessageRow[] | null>(null);
   ctxRowsRef.current = ctxRows;
-  const scrolledKeyRef = useRef<string | null>(null);
+  const scrolledRef = useRef<{ key: string; group: string } | null>(null);
 
   const isMsgOrImg = target?.kind === 'msg' || target?.kind === 'img';
   const msgHit = isMsgOrImg ? target.hit : null;
   const imgSha = target?.kind === 'img' ? target.sha : null;
 
-  // Additional detail queries for specific target kinds (declared before early return)
   const { data: blobRefs } = useQuery<BlobRefItem[]>(
     imgSha ? `/api/blobs/${encodeURIComponent(imgSha)}/refs` : null,
     (signal) => apiJson<BlobRefItem[]>(`/api/blobs/${encodeURIComponent(imgSha!)}/refs`, { signal }),
@@ -335,12 +336,11 @@ export function SearchPreviewPane({
     { staleTimeMs: 60_000 }
   );
 
-  // Fetch +/-20 message context window for msg/img preview without flashing empty state
   useEffect(() => {
     if (!msgHit) {
       setCtxRows(null);
       setCtxSettledMsgId(null);
-      scrolledKeyRef.current = null;
+      scrolledRef.current = null;
       return;
     }
     const curRows = ctxRowsRef.current;
@@ -349,12 +349,9 @@ export function SearchPreviewPane({
         ? curRows.findIndex((r) => r.id === msgHit.id)
         : -1;
 
-    // Fast path: same room and target message already present in loaded context window
     if (hitIdx >= 0) {
       setCtxSettledMsgId(msgHit.id);
-      if (hitIdx >= 4 && hitIdx <= curRows!.length - 5) {
-        return;
-      }
+      if (hitIdx >= 4 && hitIdx <= curRows!.length - 5) return;
     }
 
     const ctxUrl = `/api/messages/${msgHit.id}/context?before=20&after=20`;
@@ -366,7 +363,6 @@ export function SearchPreviewPane({
         (rows.length === 0 ||
           (prev[0]?.id === rows[0]?.id && prev[prev.length - 1]?.id === rows[rows.length - 1]?.id));
       if (!sameWindow) {
-        scrolledKeyRef.current = null;
         setCtxRows(rows);
       }
       setCtxHasOlder(true);
@@ -394,10 +390,7 @@ export function SearchPreviewPane({
       })
       .catch(() => {
         if (!alive) return;
-        if (hitIdx < 0) {
-          scrolledKeyRef.current = null;
-          setCtxRows([]);
-        }
+        if (hitIdx < 0) setCtxRows([]);
         setCtxSettledMsgId(msgHit.id);
       });
     return () => {
@@ -406,38 +399,45 @@ export function SearchPreviewPane({
     };
   }, [msgHit?.id, msgHit?.room_id]);
 
-  const hasTargetInCtx = Boolean(
-    msgHit && ctxRows && ctxRows.some((r) => r.id === msgHit.id)
-  );
+  const hasTargetInCtx = Boolean(msgHit && ctxRows && ctxRows.some((r) => r.id === msgHit.id));
   const scrollKey = target
     ? isMsgOrImg
       ? `${target.id}:${otherImageRefs.length}`
       : target.id
     : null;
+  const scrollGroup = msgHit ? msgHit.room_id : target?.id || '';
 
-  // Keep the highlighted message anchored ~96px from top once its context (and any cross-room refs) load
   useLayoutEffect(() => {
     const sc = scrRef.current;
     if (!sc || !target || !scrollKey) return;
-    if (scrolledKeyRef.current === scrollKey) return;
+    const prev = scrolledRef.current;
+    if (prev && prev.key === scrollKey) return;
     if (isMsgOrImg) {
       if (!ctxRows) return;
       if (!hasTargetInCtx && ctxSettledMsgId !== target.hit.id) return;
-      const el = sc.querySelector<HTMLElement>('.cx.on');
-      scrolledKeyRef.current = scrollKey;
-      if (el) {
-        const nextTop =
-          sc.scrollTop + (el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 96);
-        sc.scrollTop = Math.max(0, nextTop);
+      const getEl = () => sc.querySelector<HTMLElement>('.cx.on');
+      const el = getEl();
+      scrolledRef.current = { key: scrollKey, group: scrollGroup };
+      if (!el) {
+        sc.scrollTop = 0;
+        return;
+      }
+      if (prev && prev.group === scrollGroup) {
+        glide(sc, getEl, 96);
       } else {
         sc.scrollTop = 0;
+        sc.scrollTop = Math.max(
+          0,
+          el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 96
+        );
       }
     } else {
-      scrolledKeyRef.current = scrollKey;
+      scrolledRef.current = { key: scrollKey, group: scrollGroup };
       sc.scrollTop = 0;
     }
   }, [
     scrollKey,
+    scrollGroup,
     isMsgOrImg,
     ctxRows,
     hasTargetInCtx,
@@ -498,10 +498,13 @@ export function SearchPreviewPane({
   };
 
   if (!target) {
-    return <aside class="side wide keep none" aria-label="预览" />;
+    return (
+      <aside className="side wide none" aria-label="预览">
+        <Surface glass={nar} panel className="side-in" />
+      </aside>
+    );
   }
 
-  // Header metadata + primary open action
   let headerTitle = '';
   let headerSub = '';
   let openLabel = '打开会话';
@@ -515,7 +518,10 @@ export function SearchPreviewPane({
       navigate(`/chat/${encodeURIComponent(target.hit.room_id)}?around=${target.hit.id}`);
   } else if (target.kind === 'person') {
     headerTitle = target.person.display_name;
-    headerSub = '联系人';
+    headerSub =
+      personProfile?.nickname && personProfile.nickname !== target.person.display_name
+        ? personProfile.nickname
+        : '联系人';
     openLabel = '打开会话';
     const destRoom =
       target.person.dm_room_id || personProfile?.dm_room_id || personProfile?.shared_rooms?.[0]?.[0];
@@ -587,457 +593,409 @@ export function SearchPreviewPane({
       : undefined);
   const roomOwnerName = roomOwnerRow?.display_name || roomSummary?.owner || null;
   const roomSignature = roomSummary?.signature || roomContactProfile?.signature || null;
-  const artParagraphs =
-    target.kind === 'art' ? extractArticleParagraphs(artDetail?.safe_html) : [];
+  const artParagraphs = target.kind === 'art' ? extractArticleParagraphs(artDetail?.safe_html) : [];
 
   return (
-    <aside class="side wide keep" aria-label="预览">
-      <div class="row" style={{ padding: '14px 20px 10px', gap: '10px' }}>
-        <span class="grow">
-          <b
-            class="truncate"
-            style={{
-              display: 'block',
-              fontWeight: 600,
-              fontSize: '15.5px',
-              color: 'var(--ink)',
-              lineHeight: 1.35,
-            }}
-          >
-            {headerTitle}
-          </b>
-          <span class="mono micro truncate" style={{ display: 'block' }}>
-            {headerSub}
+    <aside className="side wide" aria-label="预览">
+      <Surface glass={nar} panel className="side-in">
+        <div className="pvh">
+          <span className="grow">
+            <b className="truncate">{headerTitle}</b>
+            <span className="mono micro truncate">{headerSub}</span>
           </span>
-        </span>
-        <button type="button" class="btn btn-primary" onClick={onOpen}>
-          {openLabel}
-        </button>
-        <button
-          type="button"
-          class="icon-btn xbtn"
-          aria-label="关闭预览"
-          onClick={onClose}
+          <Button size="md" text={openLabel} main onPress={onOpen} />
+          <button
+            type="button"
+            className="icon-btn xbtn"
+            aria-label="关闭预览"
+            onClick={onClose}
+          >
+            <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
+          </button>
+        </div>
+
+        <div
+          ref={scrRef}
+          className="scr pvs"
+          tabIndex={0}
+          aria-label="预览内容"
+          onScroll={handleCtxScroll}
         >
-          <X size={18} strokeWidth={1.6} aria-hidden="true" />
-        </button>
-      </div>
-
-      <div
-        ref={scrRef}
-        class="scr"
-        style={{ padding: '4px 16px 24px' }}
-        onScroll={handleCtxScroll}
-      >
-        {/* Message / Image Context Thread */}
-        {isMsgOrImg && (
-          <>
-            {otherImageRefs.length > 0 && (
-              <div style={{ marginBottom: '14px' }}>
-                <h3 style={{ marginTop: '4px' }}>这张图还出现在</h3>
-                {otherImageRefs.slice(0, 6).map((rf) => {
-                  const refAvatar =
-                    (rf as BlobRefItem & { room_avatar?: string | null }).room_avatar ||
-                    (rf.room_id ? resolvedRoomAvatars[rf.room_id] : null) ||
-                    null;
-                  return (
-                    <button
-                      key={`${rf.kind}-${rf.id}`}
-                      type="button"
-                      class="pr"
-                      onClick={() =>
-                        rf.room_id &&
-                        navigate(`/chat/${encodeURIComponent(rf.room_id)}?around=${rf.id}`)
-                      }
-                    >
-                      <Avatar
-                        id={rf.room_id || rf.id}
-                        name={rf.room_title || rf.sender_name}
-                        sha256={refAvatar}
-                        size={28}
-                      />
-                      <span class="grow truncate">{rf.room_title || rf.sender_name}</span>
-                      <span class="mono micro">{fmtDate(rf.ts)}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {visibleCtxRows === null ? (
-              <LoadingState text="载入上下文…" />
-            ) : (
-              visibleCtxRows.map((m, idx) => {
-                const prev = visibleCtxRows[idx - 1];
-                const showDay = prev
-                  ? fmtDate(prev.sent_ts) !== fmtDate(m.sent_ts)
-                  : fmtDate(m.sent_ts) !== fmtDate(target.hit.sent_ts);
-
-                if (isSystemMessage(m)) {
-                  return (
-                    <div key={m.id}>
-                      {showDay && <p class="sys">{fmtDate(m.sent_ts)}</p>}
-                      <p class="sys">{getSystemMessageText(m)}</p>
-                    </div>
-                  );
-                }
-
-                const isTarget = m.id === target.hit.id;
-                const isForwardMsg =
-                  m.msg_type === 49 && m.sub_type === 19 && Boolean(m.forwarded_json);
-                const mediaAtts = isForwardMsg
-                  ? []
-                  : (m.attachments || []).filter(
-                      (a) =>
-                        (a.role === 'image' || a.role === 'video') &&
-                        (a.thumb_sha256 || a.blob_sha256)
-                    );
-                const firstOcr = isTarget ? mediaAtts.find((a) => a.ocr_text)?.ocr_text : null;
-                const liveVideo = (m.attachments || []).find(
-                  (x) => x.role === 'live_video' || x.slot === 'main_live_video'
-                );
-                const recalledBubStyle = m.recalled
-                  ? {
-                      textDecoration: 'line-through',
-                      color: 'var(--subtle)',
-                      background: 'none',
-                      boxShadow: isTarget
-                        ? 'inset 0 0 0 1px var(--hair), 0 0 0 2px var(--bg), 0 0 0 4px var(--jade)'
-                        : 'inset 0 0 0 1px var(--hair)',
-                    }
-                  : undefined;
-
-                return (
-                  <div key={m.id}>
-                    {showDay && <p class="sys">{fmtDate(m.sent_ts)}</p>}
-                    <div class={`cx ${m.outgoing ? 'me' : ''} ${isTarget ? 'on' : ''}`}>
-                      {!m.outgoing && (
+          {isMsgOrImg && (
+            <>
+              {otherImageRefs.length > 0 && (
+                <>
+                  <h3>这张图还出现在</h3>
+                  {otherImageRefs.slice(0, 6).map((rf) => {
+                    const refAvatar =
+                      (rf as BlobRefItem & { room_avatar?: string | null }).room_avatar ||
+                      (rf.room_id ? resolvedRoomAvatars[rf.room_id] : null) ||
+                      null;
+                    return (
+                      <button
+                        key={`${rf.kind}-${rf.id}`}
+                        type="button"
+                        className="pr"
+                        onClick={() =>
+                          rf.room_id &&
+                          navigate(`/chat/${encodeURIComponent(rf.room_id)}?around=${rf.id}`)
+                        }
+                      >
                         <Avatar
-                          id={m.sender}
-                          name={m.sender_name || m.sender}
-                          sha256={m.sender_avatar}
+                          id={rf.room_id || rf.id}
+                          name={rf.room_title || rf.sender_name}
+                          sha256={refAvatar}
                           size={28}
                         />
-                      )}
-                      <div class="cxb">
-                        <p class="micro">
-                          {m.outgoing ? '' : `${m.sender_name || m.sender} `}
-                          {fmtTime(m.sent_ts)}
-                        </p>
-                        {mediaAtts.length > 0 ? (
-                          <>
-                            <div class={`cxp ${mediaAtts.length > 1 ? 'm' : ''}`}>
-                              {mediaAtts.map((a) => {
-                                const isVideo = a.role === 'video';
-                                const playable = isVideo && isPlayableVideo(a);
-                                const thumbSha = a.thumb_sha256 || a.blob_sha256!;
-                                const openSha = isVideo
-                                  ? playable
-                                    ? a.blob_sha256!
-                                    : thumbSha
-                                  : a.blob_sha256 || a.thumb_sha256!;
-                                const ratio =
-                                  a.width && a.height && a.width > 0 && a.height > 0
-                                    ? a.width / a.height
-                                    : 1.4;
-                                return (
-                                  <img
-                                    key={a.slot}
-                                    src={blobUrl(thumbSha, { thumb: 480 })}
-                                    alt=""
-                                    style={{
-                                      width:
-                                        mediaAtts.length > 1
-                                          ? '78px'
-                                          : ratio < 1
-                                            ? '170px'
-                                            : '250px',
-                                      aspectRatio: mediaAtts.length > 1 ? '1' : String(ratio),
-                                      cursor: 'zoom-in',
-                                    }}
-                                    onClick={(e) =>
-                                      isVideo
-                                        ? onOpenLightbox({
-                                            sha256: openSha,
-                                            thumbSha256:
-                                              a.thumb_sha256 ||
-                                              (!playable ? a.blob_sha256 : null),
-                                            kind: 'video',
-                                            coverOnly: !playable,
-                                            notice: playable
-                                              ? undefined
-                                              : '视频没有存下来，只有封面',
-                                            durationMs: a.duration_ms,
-                                            roomId: m.room_id,
-                                            messageId: m.id,
-                                            senderName: m.sender_name,
-                                            senderAvatar: m.sender_avatar,
-                                            sentTs: m.sent_ts,
-                                            width: a.width,
-                                            height: a.height,
-                                            originRect: e.currentTarget.getBoundingClientRect(),
-                                          })
-                                        : onOpenLightbox({
-                                            sha256: openSha,
-                                            thumbSha256: a.thumb_sha256,
-                                            liveVideoSha256: liveVideo?.blob_sha256 || null,
-                                            kind: 'image',
-                                            roomId: m.room_id,
-                                            messageId: m.id,
-                                            senderName: m.sender_name,
-                                            senderAvatar: m.sender_avatar,
-                                            sentTs: m.sent_ts,
-                                            width: a.width,
-                                            height: a.height,
-                                            originRect: e.currentTarget.getBoundingClientRect(),
-                                          })
-                                    }
-                                  />
-                                );
-                              })}
-                            </div>
-                            {firstOcr && <p class="octx">{firstOcr}</p>}
-                          </>
-                        ) : (
-                          <p class="bub" style={recalledBubStyle}>
-                            {formatContextBubbleText(m)}
-                          </p>
+                        <span className="grow truncate">{rf.room_title || rf.sender_name}</span>
+                        <span className="mono micro">{fmtDate(rf.ts)}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+
+              {visibleCtxRows === null ? (
+                <Skeleton kind="people" />
+              ) : (
+                visibleCtxRows.map((m, idx) => {
+                  const prev = visibleCtxRows[idx - 1];
+                  const showDay = prev
+                    ? fmtDate(prev.sent_ts) !== fmtDate(m.sent_ts)
+                    : fmtDate(m.sent_ts) !== fmtDate(target.hit.sent_ts);
+
+                  if (isSystemMessage(m)) {
+                    return (
+                      <div key={m.id}>
+                        {showDay && <p className="sys">{fmtDate(m.sent_ts)}</p>}
+                        <p className="sys">{getSystemMessageText(m)}</p>
+                      </div>
+                    );
+                  }
+
+                  const isTarget = m.id === target.hit.id;
+                  const isForwardMsg =
+                    m.msg_type === 49 && m.sub_type === 19 && Boolean(m.forwarded_json);
+                  const mediaAtts = isForwardMsg
+                    ? []
+                    : (m.attachments || []).filter(
+                        (a) =>
+                          (a.role === 'image' || a.role === 'video') &&
+                          (a.thumb_sha256 || a.blob_sha256)
+                      );
+                  const firstOcr = isTarget ? mediaAtts.find((a) => a.ocr_text)?.ocr_text : null;
+                  const liveVideo = (m.attachments || []).find(
+                    (x) => x.role === 'live_video' || x.slot === 'main_live_video'
+                  );
+
+                  return (
+                    <div key={m.id}>
+                      {showDay && <p className="sys">{fmtDate(m.sent_ts)}</p>}
+                      <div
+                        className={`cx${m.outgoing ? ' me' : ''}${isTarget ? ' on' : ''}`}
+                      >
+                        {!m.outgoing && (
+                          <Avatar
+                            id={m.sender}
+                            name={m.sender_name || m.sender}
+                            sha256={m.sender_avatar}
+                            size={28}
+                          />
                         )}
+                        <div className="grow">
+                          <p className="micro">
+                            {m.outgoing ? '' : `${m.sender_name || m.sender} `}
+                            {fmtTime(m.sent_ts)}
+                          </p>
+                          {mediaAtts.length > 0 ? (
+                            <>
+                              <div className={`cxp${mediaAtts.length > 1 ? ' m' : ''}`}>
+                                {mediaAtts.map((a) => {
+                                  const isVideo = a.role === 'video';
+                                  const playable = isVideo && isPlayableVideo(a);
+                                  const thumbSha = (a.thumb_sha256 || a.blob_sha256)!;
+                                  const openSha = isVideo
+                                    ? playable
+                                      ? a.blob_sha256!
+                                      : thumbSha
+                                    : (a.blob_sha256 || a.thumb_sha256)!;
+                                  const ratio =
+                                    a.width && a.height && a.width > 0 && a.height > 0
+                                      ? a.width / a.height
+                                      : 1.4;
+                                  return (
+                                    <img
+                                      key={a.slot}
+                                      src={blobUrl(thumbSha, { thumb: 480 })}
+                                      alt=""
+                                      style={{
+                                        width:
+                                          mediaAtts.length > 1
+                                            ? undefined
+                                            : ratio < 1
+                                              ? '170px'
+                                              : '250px',
+                                        aspectRatio: mediaAtts.length > 1 ? '1' : String(ratio),
+                                        cursor: 'zoom-in',
+                                      }}
+                                      onClick={(e) =>
+                                        onOpenViewer({
+                                          sha256: openSha,
+                                          thumbSha256:
+                                            a.thumb_sha256 ||
+                                            (isVideo && !playable ? a.blob_sha256 : null),
+                                          liveVideoSha256: isVideo
+                                            ? null
+                                            : liveVideo?.blob_sha256 || null,
+                                          kind: isVideo ? 'video' : 'image',
+                                          coverOnly: isVideo && !playable,
+                                          durationMs: a.duration_ms,
+                                          roomId: m.room_id,
+                                          messageId: m.id,
+                                          senderName: m.sender_name,
+                                          senderAvatar: m.sender_avatar,
+                                          sentTs: m.sent_ts,
+                                          width: a.width,
+                                          height: a.height,
+                                          originRect: e.currentTarget.getBoundingClientRect(),
+                                        })
+                                      }
+                                    />
+                                  );
+                                })}
+                              </div>
+                              {firstOcr && <p className="octx">{firstOcr}</p>}
+                            </>
+                          ) : (
+                            <p
+                              className="bub"
+                              style={
+                                m.recalled
+                                  ? {
+                                      textDecoration: 'line-through',
+                                      color: 'var(--subtle)',
+                                      background: 'none',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {formatContextBubbleText(m)}
+                            </p>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })
-            )}
-          </>
-        )}
+                  );
+                })
+              )}
+            </>
+          )}
 
-        {/* Person Profile Preview */}
-        {target.kind === 'person' && (
-          <dl class="kv" style={{ padding: '6px 4px' }}>
-            {personProfile?.nickname && (
-              <>
-                <dt>昵称</dt>
-                <dd>{personProfile.nickname}</dd>
-              </>
-            )}
-            {(personProfile?.alias_id || target.person.handle) && (
-              <>
-                <dt>微信号</dt>
-                <dd>{personProfile?.alias_id || target.person.handle}</dd>
-              </>
-            )}
-            {personProfile?.region && (
-              <>
-                <dt>地区</dt>
-                <dd>{personProfile.region}</dd>
-              </>
-            )}
-            {personProfile?.signature && (
-              <>
-                <dt>签名</dt>
-                <dd>{personProfile.signature}</dd>
-              </>
-            )}
-            {personProfile?.labels_json &&
-              parseJsonSafe<string[]>(personProfile.labels_json, []).length > 0 && (
+          {target.kind === 'person' && (
+            <dl className="kv">
+              {personProfile?.nickname && (
                 <>
-                  <dt>标签</dt>
-                  <dd>{parseJsonSafe<string[]>(personProfile.labels_json, []).join('、')}</dd>
+                  <dt>昵称</dt>
+                  <dd>{personProfile.nickname}</dd>
                 </>
               )}
-            {personProfile?.shared_rooms && personProfile.shared_rooms.length > 0 && (
-              <>
-                <dt>共同群聊</dt>
-                <dd>{personProfile.shared_rooms.map(([, title]) => title).join('、')}</dd>
-              </>
-            )}
-          </dl>
-        )}
-
-        {/* Room / Group / Official Account Preview */}
-        {target.kind === 'room' && (
-          <dl class="kv" style={{ padding: '6px 4px' }}>
-            {target.room.kind === 'group' && roomOwnerName && (
-              <>
-                <dt>群主</dt>
-                <dd>{roomOwnerName}</dd>
-              </>
-            )}
-            {target.room.kind === 'group' && roomMembers && roomMembers.length > 0 && (
-              <>
-                <dt>成员</dt>
-                <dd>
-                  {roomMembers
-                    .slice(0, 18)
-                    .map((m) => m.display_name)
-                    .join('、')}
-                  {roomMembers.length > 18 ? ` 等 ${roomMembers.length} 人` : ''}
-                </dd>
-              </>
-            )}
-            {roomFirstTs && roomFirstTs > 0 ? (
-              <>
-                <dt>最早一条</dt>
-                <dd>{fmtMonthLabel(fmtMonthKey(roomFirstTs))}</dd>
-              </>
-            ) : target.room.kind !== 'group' && !roomSummaryLoading && !roomContactLoading ? (
-              roomSignature ? (
-                <>
-                  <dt>简介</dt>
-                  <dd>{roomSignature}</dd>
-                </>
-              ) : roomContactProfile?.alias_id ? (
+              {(personProfile?.alias_id || target.person.handle) && (
                 <>
                   <dt>微信号</dt>
-                  <dd>{roomContactProfile.alias_id}</dd>
+                  <dd>{personProfile?.alias_id || target.person.handle}</dd>
                 </>
-              ) : (
+              )}
+              {personProfile?.region && (
+                <>
+                  <dt>地区</dt>
+                  <dd>{personProfile.region}</dd>
+                </>
+              )}
+              {personProfile?.signature && (
+                <>
+                  <dt>签名</dt>
+                  <dd>{personProfile.signature}</dd>
+                </>
+              )}
+              {personProfile?.labels_json &&
+                parseJsonSafe<string[]>(personProfile.labels_json, []).length > 0 && (
+                  <>
+                    <dt>标签</dt>
+                    <dd>{parseJsonSafe<string[]>(personProfile.labels_json, []).join('、')}</dd>
+                  </>
+                )}
+              {personProfile?.shared_rooms && personProfile.shared_rooms.length > 0 && (
+                <>
+                  <dt>共同群聊</dt>
+                  <dd>{personProfile.shared_rooms.map(([, title]) => title).join('、')}</dd>
+                </>
+              )}
+            </dl>
+          )}
+
+          {target.kind === 'room' && (
+            <dl className="kv">
+              {target.room.kind === 'group' && roomOwnerName && (
+                <>
+                  <dt>群主</dt>
+                  <dd>{roomOwnerName}</dd>
+                </>
+              )}
+              {target.room.kind === 'group' && roomMembers && roomMembers.length > 0 && (
+                <>
+                  <dt>成员</dt>
+                  <dd>
+                    {roomMembers
+                      .slice(0, 18)
+                      .map((m) => m.display_name)
+                      .join('、')}
+                    {roomMembers.length > 18 ? ` 等 ${roomMembers.length} 人` : ''}
+                  </dd>
+                </>
+              )}
+              {roomFirstTs && roomFirstTs > 0 ? (
                 <>
                   <dt>最早一条</dt>
-                  <dd>暂无消息</dd>
+                  <dd>{fmtMonthLabel(fmtMonthKey(roomFirstTs))}</dd>
                 </>
-              )
-            ) : null}
-          </dl>
-        )}
+              ) : target.room.kind !== 'group' && !roomSummaryLoading && !roomContactLoading ? (
+                roomSignature ? (
+                  <>
+                    <dt>签名</dt>
+                    <dd>{roomSignature}</dd>
+                  </>
+                ) : roomContactProfile?.alias_id ? (
+                  <>
+                    <dt>微信号</dt>
+                    <dd>{roomContactProfile.alias_id}</dd>
+                  </>
+                ) : (
+                  <>
+                    <dt>最早一条</dt>
+                    <dd>暂无消息</dd>
+                  </>
+                )
+              ) : null}
+            </dl>
+          )}
 
-        {/* Article Preview */}
-        {target.kind === 'art' && (
-          <>
-            {target.art.cover_sha256 && (
-              <img
-                src={blobUrl(target.art.cover_sha256, { thumb: 800 })}
-                alt=""
-                style={{
-                  display: 'block',
-                  width: 'calc(100% - 8px)',
-                  maxHeight: '420px',
-                  objectFit: 'cover',
-                  borderRadius: '8px',
-                  margin: '0 4px 14px',
-                }}
-              />
-            )}
-            <div style={{ padding: '0 4px', fontSize: '14.5px', lineHeight: 1.8, color: 'var(--ink-2)' }}>
-              {artParagraphs.length > 0 ? (
-                artParagraphs.map((p, i) => (
-                  <p key={i} style={{ marginBottom: '10px' }}>
-                    {p}
-                  </p>
-                ))
-              ) : target.art.snippets?.length ? (
-                target.art.snippets.slice(0, 3).map((sn, i) => (
-                  <p key={i} style={{ marginBottom: '10px' }}>
-                    {sn.text}
-                  </p>
-                ))
-              ) : (
-                <p class="meta">点击「阅读」查看全文</p>
-              )}
-            </div>
-          </>
-        )}
-
-        {/* Moment Preview */}
-        {target.kind === 'mom' && (() => {
-          const media = parseJsonSafe<WebMomentMediaItem[]>(target.moment.media_json, []);
-          const firstSha = media[0]?.blob_sha256 || media[0]?.thumb_sha256 || null;
-          return (
+          {target.kind === 'art' && (
             <>
-              {firstSha && (
+              {target.art.cover_sha256 && (
                 <img
-                  src={blobUrl(firstSha, { thumb: 800 })}
+                  className="pvi"
+                  src={blobUrl(target.art.cover_sha256, { thumb: 800 })}
                   alt=""
-                  style={{
-                    width: 'calc(100% - 8px)',
-                    maxHeight: '340px',
-                    objectFit: 'cover',
-                    borderRadius: '8px',
-                    margin: '0 4px 14px',
-                    cursor: 'zoom-in',
-                  }}
-                  onClick={(e) =>
-                    onOpenLightbox({
-                      sha256: media[0]?.blob_sha256 || firstSha,
-                      kind: 'image',
-                      senderName: target.moment.author_name,
-                      senderAvatar: target.moment.author_avatar,
-                      sentTs: target.moment.posted_ts,
-                      originRect: e.currentTarget.getBoundingClientRect(),
-                    })
-                  }
                 />
               )}
-              <div style={{ padding: '0 4px', fontSize: '14.5px', lineHeight: 1.75, color: 'var(--ink-2)' }}>
-                {target.moment.text && <p style={{ marginBottom: '10px', whiteSpace: 'pre-wrap' }}>{target.moment.text}</p>}
-                {(target.moment.comments_resolved || []).map((c, i) => (
-                  <p key={i} style={{ marginBottom: '6px', fontSize: '13.5px', color: 'var(--subtle)' }}>
-                    <b style={{ color: 'var(--name)', fontWeight: 500 }}>{c.name}</b>
-                    {c.reply_to_name ? ` 回复 ${c.reply_to_name}` : ''}：{c.content}
-                  </p>
-                ))}
+              <div className="pvb">
+                {artParagraphs.length > 0 ? (
+                  artParagraphs.map((p, i) => <p key={i}>{p}</p>)
+                ) : target.art.snippets?.length ? (
+                  target.art.snippets.slice(0, 3).map((sn, i) => <p key={i}>{sn.text}</p>)
+                ) : (
+                  <p className="meta">点击「阅读」查看全文</p>
+                )}
               </div>
             </>
-          );
-        })()}
+          )}
 
-        {/* Ledger Entry Preview */}
-        {target.kind === 'entry' && (
-          <dl class="kv" style={{ padding: '6px 4px' }}>
-            <dt>金额</dt>
-            <dd class="mono">{fmtLedgerAmount(target.entry)}</dd>
-            {target.entry.category && (
-              <>
-                <dt>分类</dt>
-                <dd>{target.entry.category}</dd>
-              </>
-            )}
-            <dt>类型</dt>
-            <dd>
-              {target.entry.tx_kind === 'expense'
-                ? '支出'
-                : target.entry.tx_kind === 'income'
-                  ? '收入'
-                  : target.entry.tx_kind === 'refund'
-                    ? '退款'
-                    : target.entry.tx_kind}
-            </dd>
-            <dt>来源</dt>
-            <dd>{target.entry.source === 'statement' ? '账单文件' : '微信记录'}</dd>
-          </dl>
-        )}
+          {target.kind === 'mom' &&
+            (() => {
+              const media = parseJsonSafe<WebMomentMediaItem[]>(target.moment.media_json, []);
+              const firstSha = media[0]?.blob_sha256 || media[0]?.thumb_sha256 || null;
+              return (
+                <>
+                  {firstSha && (
+                    <img
+                      className="pvi"
+                      src={blobUrl(firstSha, { thumb: 800 })}
+                      alt=""
+                      style={{ cursor: 'zoom-in' }}
+                      onClick={(e) =>
+                        onOpenViewer({
+                          sha256: media[0]?.blob_sha256 || firstSha,
+                          kind: 'image',
+                          senderName: target.moment.author_name,
+                          senderAvatar: target.moment.author_avatar,
+                          sentTs: target.moment.posted_ts,
+                          originRect: e.currentTarget.getBoundingClientRect(),
+                        })
+                      }
+                    />
+                  )}
+                  <div className="pvb">
+                    {target.moment.text && (
+                      <p style={{ whiteSpace: 'pre-wrap' }}>{target.moment.text}</p>
+                    )}
+                    {(target.moment.comments_resolved || []).map((c, i) => (
+                      <p key={i} className="meta">
+                        <b style={{ color: 'var(--name)', fontWeight: 500 }}>{c.name}</b>
+                        {c.reply_to_name ? `回复${c.reply_to_name}` : ''}：{c.content}
+                      </p>
+                    ))}
+                  </div>
+                </>
+              );
+            })()}
 
-        {/* Transfer / Red Packet Preview */}
-        {target.kind === 'transfer' && (
-          <dl class="kv" style={{ padding: '6px 4px' }}>
-            {target.transfer.amount && (
-              <>
-                <dt>金额</dt>
-                <dd class="mono">{target.transfer.amount}</dd>
-              </>
-            )}
-            {target.transfer.memo && (
-              <>
-                <dt>备注</dt>
-                <dd>{target.transfer.memo}</dd>
-              </>
-            )}
-            {target.transfer.status_text && (
-              <>
-                <dt>状态</dt>
-                <dd>{target.transfer.status_text}</dd>
-              </>
-            )}
-            {target.transfer.room_title && (
-              <>
-                <dt>会话</dt>
-                <dd>{target.transfer.room_title}</dd>
-              </>
-            )}
-          </dl>
-        )}
-      </div>
+          {target.kind === 'entry' && (
+            <dl className="kv">
+              <dt>金额</dt>
+              <dd className="mono">{fmtLedgerAmount(target.entry)}</dd>
+              {target.entry.category && (
+                <>
+                  <dt>分类</dt>
+                  <dd>{target.entry.category}</dd>
+                </>
+              )}
+              <dt>类型</dt>
+              <dd>
+                {target.entry.tx_kind === 'expense'
+                  ? '支出'
+                  : target.entry.tx_kind === 'income'
+                    ? '收入'
+                    : target.entry.tx_kind === 'refund'
+                      ? '退款'
+                      : target.entry.tx_kind}
+              </dd>
+              <dt>来源</dt>
+              <dd>{target.entry.source === 'statement' ? '账单文件' : '微信记录'}</dd>
+            </dl>
+          )}
+
+          {target.kind === 'transfer' && (
+            <dl className="kv">
+              {target.transfer.amount && (
+                <>
+                  <dt>金额</dt>
+                  <dd className="mono">{target.transfer.amount}</dd>
+                </>
+              )}
+              {target.transfer.memo && (
+                <>
+                  <dt>备注</dt>
+                  <dd>{target.transfer.memo}</dd>
+                </>
+              )}
+              {target.transfer.status_text && (
+                <>
+                  <dt>状态</dt>
+                  <dd>{target.transfer.status_text}</dd>
+                </>
+              )}
+              {target.transfer.room_title && (
+                <>
+                  <dt>会话</dt>
+                  <dd>{target.transfer.room_title}</dd>
+                </>
+              )}
+            </dl>
+          )}
+        </div>
+      </Surface>
     </aside>
   );
 }

@@ -1,44 +1,36 @@
-import { Fragment } from 'preact';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Pin } from 'lucide-preact';
-import { apiJson, fmtShortDate, prefersReducedMotion, qs } from '../../lib/api';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Tabs, type At, type Item } from '../../glass/ui';
+import { flipPost, flipPre } from '../../hooks/useGlide';
+import { apiJson, fmtShortDate, qs } from '../../lib/api';
 import { getPageState, getSavedScroll, savePageState, saveScroll } from '../../lib/pageMemory';
 import { useInfiniteQuery } from '../../lib/useInfiniteQuery';
-import type {
-  AnchorRect,
-  RoomSummary,
-  RoomsPageResponse,
-} from '../../lib/ui-types';
-import {
-  Avatar,
-  EmptyState,
-  InfiniteScrollFooter,
-  LoadingState,
-  SegmentedControl,
-  type SegmentedItem,
-} from '../../components/Motion';
+import type { RoomSummary, RoomsPageResponse } from '../../lib/ui-types';
+import { Avatar, InfiniteSentinel } from '../../components/Common';
+import { Skeleton } from '../../components/Skeleton';
 
 export type RoomFilterKind = 'all' | 'person' | 'group' | 'biz';
 
-const FILTER_ITEMS: SegmentedItem<RoomFilterKind>[] = [
-  { value: 'all', label: '全部' },
-  { value: 'person', label: '联系人' },
-  { value: 'group', label: '群聊' },
-  { value: 'biz', label: '公众号' },
+const FILTER_ITEMS: Item[] = [
+  { v: 'all', n: '全部' },
+  { v: 'person', n: '联系人' },
+  { v: 'group', n: '群聊' },
+  { v: 'biz', n: '公众号' },
 ];
 
 export interface RoomListSidebarProps {
   activeRoomId: string | null;
   pinOverrides: Record<string, number | null>;
+  isOffline: boolean;
   onRegisterFlipPrep?: (fn: () => void) => void;
   onSelectRoom: (room: RoomSummary) => void;
-  onRoomContextMenu: (room: RoomSummary, rect: AnchorRect) => void;
+  onRoomContextMenu: (room: RoomSummary, anchor: At) => void;
   onRoomsLoaded?: (rooms: RoomSummary[], rawItems: RoomSummary[]) => void;
 }
 
 export function RoomListSidebar({
   activeRoomId,
   pinOverrides,
+  isOffline,
   onRegisterFlipPrep,
   onSelectRoom,
   onRoomContextMenu,
@@ -49,29 +41,23 @@ export function RoomListSidebar({
   );
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const flipBeforeRef = useRef<Map<string, number> | null>(null);
+  const flipBeforeRef = useRef<Record<string, number> | null>(null);
   const restoredScrollRef = useRef(false);
 
-  const handleSetFilter = (v: RoomFilterKind) => {
-    setFilter(v);
-    savePageState('chat:filter', v);
+  const handleSetFilter = (v: string) => {
+    const next = v as RoomFilterKind;
+    setFilter(next);
+    savePageState('chat:filter', next);
   };
 
-  // Expose synchronous pre-update row position snapshot for 340ms FLIP pin animation
   useEffect(() => {
     if (!onRegisterFlipPrep) return;
     onRegisterFlipPrep(() => {
-      const container = scrollRef.current;
-      if (!container) return;
-      const snap = new Map<string, number>();
-      container.querySelectorAll<HTMLElement>('[data-rid]').forEach((el) => {
-        if (el.dataset.rid) snap.set(el.dataset.rid, el.getBoundingClientRect().top);
-      });
-      flipBeforeRef.current = snap;
+      flipBeforeRef.current = flipPre(scrollRef.current, 'rid');
     });
   }, [onRegisterFlipPrep]);
 
-  const queryKey = `/api/rooms${qs({ kind: filter === 'all' ? undefined : filter, limit: 80 })}`;
+  const queryKey = `/api/rooms${qs({ kind: filter === 'all' ? undefined : filter, limit: 200 })}`;
 
   const { items, loading, loadingMore, hasMore, nextCursor, moreError, loadMore } =
     useInfiniteQuery<RoomsPageResponse, RoomSummary, string>({
@@ -82,7 +68,7 @@ export function RoomListSidebar({
           `/api/rooms${qs({
             kind: filter === 'all' ? undefined : filter,
             cursor: cursor ?? undefined,
-            limit: 80,
+            limit: 200,
           })}`,
           { signal }
         ),
@@ -91,7 +77,6 @@ export function RoomListSidebar({
       getItemKey: (r) => r.room_id,
     });
 
-  // Merge optimistic pin overrides and sort pinned first, then last_ts DESC
   const rooms = useMemo(() => {
     const merged = items.map((r) =>
       r.room_id in pinOverrides ? { ...r, pinned_ts: pinOverrides[r.room_id] } : r
@@ -108,7 +93,6 @@ export function RoomListSidebar({
     if (rooms.length > 0) onRoomsLoaded?.(rooms, items);
   }, [rooms, items, onRoomsLoaded]);
 
-  // Restore saved scroll position once items arrive
   useLayoutEffect(() => {
     if (restoredScrollRef.current || !rooms.length || !scrollRef.current) return;
     restoredScrollRef.current = true;
@@ -116,41 +100,26 @@ export function RoomListSidebar({
     if (saved > 0) scrollRef.current.scrollTop = saved;
   }, [rooms.length]);
 
-  // FLIP smooth row slide after pin toggle (340ms)
   useLayoutEffect(() => {
     const before = flipBeforeRef.current;
-    const container = scrollRef.current;
-    if (!before || !container) return;
+    if (!before || !scrollRef.current) return;
     flipBeforeRef.current = null;
-    if (prefersReducedMotion()) return;
-
-    const rows = container.querySelectorAll<HTMLElement>('[data-rid]');
-    rows.forEach((el) => {
-      const rid = el.dataset.rid;
-      if (!rid) return;
-      const prevTop = before.get(rid);
-      if (prevTop == null) return;
-      const dy = prevTop - el.getBoundingClientRect().top;
-      if (Math.abs(dy) > 1) {
-        el.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], {
-          duration: 340,
-          easing: 'cubic-bezier(.32,.72,0,1)',
-        });
-      }
-    });
+    flipPost(scrollRef.current, 'rid', before);
   }, [rooms]);
 
   return (
-    <aside class="list" aria-label="会话列表">
+    <aside className="list" aria-label="会话列表">
       <div
         ref={scrollRef}
-        class="scr lscr"
+        className="scr lscr"
+        tabIndex={0}
+        aria-label="会话列表"
         onScroll={(e) => saveScroll('chat:rooms', e.currentTarget.scrollTop)}
       >
         {loading && rooms.length === 0 ? (
-          <LoadingState text="载入会话…" />
+          <Skeleton kind="rooms" />
         ) : rooms.length === 0 ? (
-          <EmptyState text="暂无会话" />
+          <p className="empty">暂无会话</p>
         ) : (
           <>
             {rooms.map((r, i) => {
@@ -167,38 +136,38 @@ export function RoomListSidebar({
                 : r.last_preview || '';
               return (
                 <Fragment key={r.room_id}>
-                  {showDivider && <div class="room-pin-divider" />}
+                  {showDivider && <div className="room-pin-divider" />}
                   <div
-                    class={`room-row ${isPinned ? 'pinned' : ''} ${isActive ? 'active' : ''}`}
+                    className={`room-row${isActive ? ' active' : ''}`}
                     data-rid={r.room_id}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      onRoomContextMenu(r, {
-                        top: e.clientY,
-                        bottom: e.clientY,
-                        left: e.clientX,
-                        right: e.clientX,
-                        width: 0,
-                        height: 0,
-                      });
+                      onRoomContextMenu(r, { x: e.clientX, y: e.clientY });
                     }}
                   >
                     <button
                       type="button"
-                      class="room-row-main"
+                      className="room-row-main"
                       aria-current={isActive ? 'true' : undefined}
                       onClick={() => onSelectRoom(r)}
                     >
                       <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={44} />
-                      <div class="room-meta">
-                        <div class="room-row1">
-                          <span class="room-title truncate">{r.title}</span>
-                          <span class="room-time">{fmtShortDate(r.last_ts)}</span>
+                      <div className="room-meta">
+                        <div className="room-row1">
+                          <span className="room-title truncate">{r.title}</span>
+                          <span className="room-time">{fmtShortDate(r.last_ts)}</span>
                         </div>
-                        <div class="room-preview">
-                          <span class="truncate grow">{previewText}</span>
+                        <div className="room-preview">
+                          <span className="truncate grow">{previewText}</span>
                           {isPinned && (
-                            <Pin class="pinm" size={13} aria-label="已置顶" />
+                            <svg
+                              className="i pinm"
+                              viewBox="0 0 24 24"
+                              role="img"
+                              aria-label="已置顶"
+                            >
+                              <path d="M9 4h6l-1 6 3 3H7l3-3-1-6ZM12 13v7" />
+                            </svg>
                           )}
                         </div>
                       </div>
@@ -207,10 +176,11 @@ export function RoomListSidebar({
                 </Fragment>
               );
             })}
-            <InfiniteScrollFooter
+            <InfiniteSentinel
               hasMore={hasMore}
               loading={loadingMore}
               error={Boolean(moreError)}
+              offline={isOffline}
               cursor={nextCursor}
               onLoadMore={() => void loadMore()}
             />
@@ -218,13 +188,16 @@ export function RoomListSidebar({
         )}
       </div>
 
-      <div class="dock">
-        <div class="segw">
-          <SegmentedControl
+      <span className="fade" aria-hidden="true" />
+      <div className="dock">
+        <div className="grow">
+          <Tabs
             items={FILTER_ITEMS}
             value={filter}
-            onChange={handleSetFilter}
-            ariaLabel="会话筛选"
+            onPick={handleSetFilter}
+            label="会话筛选"
+            fill
+            className="grow"
           />
         </div>
       </div>

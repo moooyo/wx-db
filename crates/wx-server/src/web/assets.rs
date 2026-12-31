@@ -1,11 +1,11 @@
-//! Embedded Vite + Preact UI static asset serving, precompressed content negotiation, and ETag 304.
+//! Embedded Vite + React UI static asset serving, precompressed content negotiation, and ETag 304.
 use super::*;
 
 mod embedded_assets {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 }
 
-/// Strict zero-CDN Content Security Policy for the self-hosted Vite + Preact SPA.
+/// Strict zero-CDN Content Security Policy for the self-hosted Vite + React SPA.
 pub(super) const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 
 fn static_decompressed_cache() -> &'static RwLock<HashMap<String, Bytes>> {

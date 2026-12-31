@@ -1,5 +1,5 @@
-import type { RefObject } from 'preact';
-import { ArrowDown, Loader2, MoreHorizontal } from 'lucide-preact';
+import type { CSSProperties, RefObject } from 'react';
+import { Button, MoreButton, type At } from '../../glass/ui';
 import {
   blobUrl,
   fmtDateDivider,
@@ -10,43 +10,54 @@ import {
   parseJsonSafe,
 } from '../../lib/api';
 import type {
-  AnchorRect,
   AttachmentRow,
   ForwardItem,
   LightboxMedia,
   WebMessageRow,
 } from '../../lib/ui-types';
-import { Avatar, EmptyState, LoadingState } from '../../components/Motion';
+import { Avatar } from '../../components/Common';
+import { Skeleton } from '../../components/Skeleton';
+import { Status } from '../../components/Status';
 import { MessageBubble } from './MessageBubble';
 
 export interface ChatTimelineProps {
-  timelineRef: RefObject<HTMLDivElement>;
+  timelineRef: RefObject<HTMLDivElement | null>;
   roomId: string;
   roomKind: string;
   firstTs: number | null;
+  hasSenderFilter: boolean;
   messages: WebMessageRow[];
   loading: boolean;
+  loadError: boolean;
   loadingOlder: boolean;
+  olderError: boolean;
   loadingNewer: boolean;
+  newerError: boolean;
   hasOlder: boolean;
   hasNewer: boolean;
+  isOffline: boolean;
   awayFromBottom: boolean;
   jumpKey: number;
   jumpDirY: string;
   flashMsgId: number | null;
   ocrOpen: Record<string, boolean>;
   onScroll: () => void;
+  onRetryRoom: () => void;
+  onRetryOlder: () => void;
+  onRetryNewer: () => void;
   onBackToLatest: () => void;
   onToggleOcr: (key: string) => void;
-  onOpenLightbox: (media: LightboxMedia) => void;
-  onOpenProfile: (handle: string, rect: AnchorRect) => void;
-  onOpenRoomProfile?: (rect: AnchorRect) => void;
-  onOpenMenu: (msg: WebMessageRow, rect: AnchorRect) => void;
-  onOpenDetail: (msg: WebMessageRow, rect: AnchorRect) => void;
+  onOpenViewer: (media: LightboxMedia) => void;
+  onOpenProfile: (handle: string, anchor: At) => void;
+  onOpenRoomProfile?: (anchor: At) => void;
+  onOpenMenu: (msg: WebMessageRow, anchor: At) => void;
+  onCopy: (msg: WebMessageRow) => void;
+  onOpenNote: (msg: WebMessageRow, anchor: At) => void;
+  onOnlySender: (msg: WebMessageRow) => void;
   onOpenForward: (
     title: string,
     items: ForwardItem[],
-    rect: AnchorRect,
+    anchor: At,
     attachments: AttachmentRow[],
     messageId: number
   ) => void;
@@ -69,32 +80,55 @@ export function ChatTimeline({
   roomId,
   roomKind,
   firstTs,
+  hasSenderFilter,
   messages,
   loading,
+  loadError,
   loadingOlder,
+  olderError,
   loadingNewer,
+  newerError,
   hasOlder,
   hasNewer,
+  isOffline,
   awayFromBottom,
   jumpKey,
   jumpDirY,
   flashMsgId,
   ocrOpen,
   onScroll,
+  onRetryRoom,
+  onRetryOlder,
+  onRetryNewer,
   onBackToLatest,
   onToggleOcr,
-  onOpenLightbox,
+  onOpenViewer,
   onOpenProfile,
   onOpenRoomProfile,
   onOpenMenu,
-  onOpenDetail,
+  onCopy,
+  onOpenNote,
+  onOnlySender,
   onOpenForward,
   onJumpToMessage,
 }: ChatTimelineProps) {
+  if (loadError && messages.length === 0) {
+    return <Status kind="miss" onRetry={onRetryRoom} />;
+  }
+
+  if (loading && messages.length === 0) {
+    return (
+      <div className="flow">
+        <div className="conv">
+          <Skeleton kind="talk" />
+        </div>
+      </div>
+    );
+  }
+
   const isSys = (m: WebMessageRow) =>
     m.msg_type === 10000 || m.msg_type === 10002 || m.rich?.kind === 'system';
 
-  // Group consecutive same-sender plain image messages (within 120s, same day, max 9) into `.alb`
   type RenderEntry =
     | { kind: 'single'; msg: WebMessageRow }
     | { kind: 'album'; items: Array<{ msg: WebMessageRow; att: AttachmentRow }> };
@@ -143,30 +177,27 @@ export function ChatTimeline({
     <>
       <div
         ref={timelineRef}
-        class="scr flow"
+        className="scr flow"
         onScroll={onScroll}
         tabIndex={0}
         aria-label="消息记录"
       >
         <div
-          class={`conv ${jumpKey > 0 ? (jumpKey % 2 ? 'jumpa' : 'jumpb') : ''}`}
-          style={{ '--jy': jumpDirY } as Record<string, string>}
+          className={`conv${jumpKey > 0 ? (jumpKey % 2 ? ' jumpa' : ' jumpb') : ''}`}
+          style={{ '--jy': jumpDirY } as CSSProperties}
         >
-          {loadingOlder && (
-            <div class="infinite-scroll-status">
-              <Loader2 size={14} class="spin" aria-hidden="true" />
-              <span>正在载入更早的消息…</span>
-            </div>
-          )}
-
           {!hasOlder && !loading && messages.length > 0 && firstTs && (
-            <p class="sys mono">{fmtMonthLabel(fmtMonthKey(firstTs))}，最早的一条</p>
+            <p className="sys">{fmtMonthLabel(fmtMonthKey(firstTs))}，最早的一条</p>
+          )}
+          {hasOlder && (loadingOlder || olderError || isOffline) && (
+            <Skeleton
+              kind="more"
+              fail={olderError || isOffline ? onRetryOlder : null}
+            />
           )}
 
-          {loading && messages.length === 0 ? (
-            <LoadingState text="正在载入消息…" />
-          ) : messages.length === 0 ? (
-            <EmptyState text="暂无消息" />
+          {messages.length === 0 ? (
+            <p className="empty">暂无消息</p>
           ) : (
             entries.map((entry) => {
               if (entry.kind === 'album') {
@@ -197,6 +228,17 @@ export function ChatTimeline({
                 const n = entry.items.length;
                 const albClass = n === 2 || n === 4 ? 'alb n2' : 'alb';
 
+                const moreItems: Array<{ n: string; go: (at: At) => void }> = [
+                  { n: '复制', go: () => onCopy(first) },
+                  { n: '备注与标签', go: (anchor) => onOpenNote(first, anchor) },
+                ];
+                if (isGroupRoom && !first.outgoing && !hasSenderFilter) {
+                  moreItems.push({
+                    n: `只看${first.sender_name || first.sender}`,
+                    go: () => onOnlySender(first),
+                  });
+                }
+
                 return (
                   <div key={`alb-${first.id}`}>
                     {entry.items.map(({ msg }) => (
@@ -206,34 +248,29 @@ export function ChatTimeline({
                         data-day={dk}
                         data-mid={msg.id}
                         data-ts={msg.sent_ts}
-                        style={{ display: 'flow-root', height: 0 }}
                       />
                     ))}
-                    {isNewDay && <div class="date-divider">{fmtDateDivider(first.sent_ts)}</div>}
-                    {isTimeGap && <div class="time-divider">{fmtTime(first.sent_ts)}</div>}
+                    {isNewDay && <div className="date-divider">{fmtDateDivider(first.sent_ts)}</div>}
+                    {isTimeGap && <div className="time-divider">{fmtTime(first.sent_ts)}</div>}
                     <div
-                      class={`msg-row ${first.outgoing ? 'outgoing' : 'incoming'} ${isFirstInGroup ? 'f' : ''} ${isFlashing ? 'flash' : ''}`}
+                      className={`msg-row ${first.outgoing ? 'outgoing' : 'incoming'}${
+                        isFirstInGroup ? ' f' : ''
+                      }${isFlashing ? ' flash' : ''}`}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        onOpenMenu(first, {
-                          top: e.clientY,
-                          bottom: e.clientY,
-                          left: e.clientX,
-                          right: e.clientX,
-                          width: 0,
-                          height: 0,
-                        });
+                        onOpenMenu(first, { x: e.clientX, y: e.clientY });
                       }}
                     >
                       {showAvatar && (
                         <button
                           type="button"
-                          class="msg-avatar-btn"
-                          aria-label={`查看 ${first.sender_name || first.sender} 的资料`}
+                          className="msg-avatar-btn"
+                          aria-label={`查看${first.sender_name || first.sender}的资料`}
                           onClick={(e) => {
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            if (roomKind === 'biz' && onOpenRoomProfile) onOpenRoomProfile(rect);
-                            else onOpenProfile(first.sender, rect);
+                            const r = e.currentTarget.getBoundingClientRect();
+                            const anchor = { x: r.left, y: r.top, w: r.width, h: r.height };
+                            if (roomKind === 'biz' && onOpenRoomProfile) onOpenRoomProfile(anchor);
+                            else onOpenProfile(first.sender, anchor);
                           }}
                         >
                           <Avatar
@@ -244,27 +281,25 @@ export function ChatTimeline({
                           />
                         </button>
                       )}
-                      {showGap && <span class="msg-gap" aria-hidden="true" />}
+                      {showGap && <span className="msg-gap" aria-hidden="true" />}
 
-                      <div class="msg-body">
+                      <div className="msg-body">
                         {showSenderName && (
-                          <div class="msg-head">
-                            <span class="msg-sender">{first.sender_name || first.sender}</span>
-                          </div>
+                          <span className="msg-sender">{first.sender_name || first.sender}</span>
                         )}
-                        <div class={albClass}>
+                        <div className={albClass}>
                           {entry.items.map(({ msg, att }) => {
-                            const sha = att.blob_sha256 || att.thumb_sha256!;
+                            const sha = (att.blob_sha256 || att.thumb_sha256)!;
                             return (
                               <button
                                 key={msg.id}
                                 type="button"
-                                class="pic"
+                                className="pic"
                                 data-thumb-mid={msg.id}
                                 data-thumb-sha={att.blob_sha256 || sha}
-                                aria-label={`查看${msg.sender_name || ''}发的图片`}
+                                aria-label="查看图片"
                                 onClick={(e) =>
-                                  onOpenLightbox({
+                                  onOpenViewer({
                                     sha256: att.blob_sha256 || sha,
                                     thumbSha256: att.thumb_sha256,
                                     kind: 'image',
@@ -281,7 +316,7 @@ export function ChatTimeline({
                               >
                                 <img
                                   src={blobUrl(att.thumb_sha256 || sha, { thumb: 240 })}
-                                  alt="图片"
+                                  alt=""
                                   loading="lazy"
                                 />
                               </button>
@@ -290,17 +325,9 @@ export function ChatTimeline({
                         </div>
                       </div>
 
-                      <div class="msg-tools">
-                        <span class="micro">{fmtTime(first.sent_ts)}</span>
-                        <button
-                          type="button"
-                          class="icon-btn"
-                          aria-label="更多"
-                          title="更多"
-                          onClick={(e) => onOpenMenu(first, e.currentTarget.getBoundingClientRect())}
-                        >
-                          <MoreHorizontal size={16} aria-hidden="true" />
-                        </button>
+                      <div className="msg-tools">
+                        <span className="micro mono">{fmtTime(first.sent_ts)}</span>
+                        <MoreButton label="更多" items={moreItems} />
                       </div>
                     </div>
                   </div>
@@ -329,28 +356,25 @@ export function ChatTimeline({
 
               return (
                 <div key={m.id}>
-                  <span
-                    data-ym={ym}
-                    data-day={dk}
-                    data-mid={m.id}
-                    data-ts={m.sent_ts}
-                    style={{ display: 'flow-root', height: 0 }}
-                  />
-                  {isNewDay && <div class="date-divider">{fmtDateDivider(m.sent_ts)}</div>}
-                  {isTimeGap && <div class="time-divider">{fmtTime(m.sent_ts)}</div>}
+                  <span data-ym={ym} data-day={dk} data-mid={m.id} data-ts={m.sent_ts} />
+                  {isNewDay && <div className="date-divider">{fmtDateDivider(m.sent_ts)}</div>}
+                  {isTimeGap && <div className="time-divider">{fmtTime(m.sent_ts)}</div>}
                   <MessageBubble
                     message={m}
                     roomId={roomId}
                     roomKind={roomKind}
+                    hasSenderFilter={hasSenderFilter}
                     isFirstInGroup={isFirstInGroup}
                     isFlashing={flashMsgId === m.id}
                     isOcrOpen={Boolean(ocrOpen[String(m.id)])}
                     onToggleOcr={onToggleOcr}
-                    onOpenLightbox={onOpenLightbox}
+                    onOpenViewer={onOpenViewer}
                     onOpenProfile={onOpenProfile}
                     onOpenRoomProfile={onOpenRoomProfile}
                     onOpenMenu={onOpenMenu}
-                    onOpenDetail={onOpenDetail}
+                    onCopy={onCopy}
+                    onOpenNote={onOpenNote}
+                    onOnlySender={onOnlySender}
                     onOpenForward={onOpenForward}
                     onJumpToMessage={onJumpToMessage}
                   />
@@ -359,20 +383,19 @@ export function ChatTimeline({
             })
           )}
 
-          {loadingNewer && (
-            <div class="infinite-scroll-status">
-              <Loader2 size={14} class="spin" aria-hidden="true" />
-              <span>正在载入更新的消息…</span>
-            </div>
+          {hasNewer && (loadingNewer || newerError || isOffline) && (
+            <Skeleton
+              kind="more"
+              fail={newerError || isOffline ? onRetryNewer : null}
+            />
           )}
         </div>
       </div>
 
       {(awayFromBottom || hasNewer) && (
-        <button type="button" class="latest gl" onClick={onBackToLatest}>
-          <span>回到最新</span>
-          <ArrowDown size={15} aria-hidden="true" />
-        </button>
+        <div className="latest">
+          <Button size="md" text="回到最新" after="down" onPress={onBackToLatest} />
+        </div>
       )}
     </>
   );

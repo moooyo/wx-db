@@ -12,7 +12,7 @@ It archives three personal domains under a single normalized SQLite database (`a
 
 - `crates/wx-protocol` — shared wire DTOs, rich XML parsing, magic-byte sniffing, and binary sync framing (`B / R / E`).
 - `crates/wx-store` — SQLite `ArchiveDb` schema/migrations, content-addressed `objects/` durability (`BatchSyncTracker`), Tantivy message search + SQLite FTS5, and in-memory pinyin contact lookup.
-- `crates/wx-server` (binary `wx-db-server`) — Axum HTTP/2 server, embedded Preact Web UI, `WriteActor`, in-process maintenance scheduler, article fetcher/MHTML importer, emoticon fetcher, lazy media derivatives, and enrichment runner.
+- `crates/wx-server` (binary `wx-db-server`) — Axum HTTP/2 server, embedded React Web UI, `WriteActor`, in-process maintenance scheduler, article fetcher/MHTML importer, emoticon fetcher, lazy media derivatives, and enrichment runner.
 - `crates/wx-collector` (binary `wx-db-sync`) — read-only macOS WeChat 4.x & iOS Finder backup collector, FSEvents WAL watcher, media decoders, and HTTPS/2 sync client.
 - `crates/wx-collector-ffi` — UniFFI bridge exposing the collector to the native macOS `WxDbSync` menu-bar app.
 - `crates/wx-ledger` — optional multi-currency billing reconciliation and CSV/Beancount export.

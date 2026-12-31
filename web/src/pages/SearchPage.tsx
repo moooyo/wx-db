@@ -1,5 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Bookmark, ListFilter, ReceiptText, Search, X } from 'lucide-preact';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import {
+  Button,
+  Field,
+  Page,
+  Tabs,
+  Toolbar,
+  fail,
+  say,
+  type Item,
+  type Tool,
+} from '../glass/ui';
+import { useFit } from '../hooks/useFit';
 import {
   apiFetch,
   apiJson,
@@ -10,6 +29,7 @@ import {
   fmtBytes,
   fmtDate,
   fmtMinorMoney,
+  fmtMonthKey,
   fmtMonthLabel,
   loadRecentSearches,
   monthToUnixRange,
@@ -33,7 +53,6 @@ import type {
   RecentSearchEntry,
   SearchCountsResponse,
   SearchOverviewResponse,
-  ShowToastFn,
   StructuredFacets,
   TagCountRow,
   TransfersResponse,
@@ -42,22 +61,18 @@ import type {
   WebSearchHit,
   WebSearchResponse,
 } from '../lib/ui-types';
-import {
-  Avatar,
-  HighlightText,
-  InfiniteScrollFooter,
-  KindChip,
-  LoadingState,
-  SegmentedControl,
-  type SegmentedItem,
-} from '../components/Motion';
-import { MonthBars, buildMonthRange } from '../components/MonthBars';
+import { Calendar } from '../components/Calendar';
+import { Avatar, HighlightText, InfiniteSentinel, KIND_LABELS, KindChip } from '../components/Common';
+import { MonthBars, buildMonthRange, type MonthBarEntry } from '../components/MonthBars';
+import { Skeleton } from '../components/Skeleton';
+import { Status } from '../components/Status';
 import { SearchPreviewPane, type PreviewTarget } from './search/SearchPreviewPane';
 
 export interface SearchPageProps {
   params: URLSearchParams;
-  onOpenLightbox: (media: LightboxMedia) => void;
-  showToast: ShowToastFn;
+  onOpenViewer: (media: LightboxMedia) => void;
+  onRetryLink: () => void;
+  isOffline: boolean;
 }
 
 type SearchScope =
@@ -71,15 +86,38 @@ type SearchScope =
   | 'ledger';
 
 const ALL_KIND_KEYS = ['body', 'ocr', 'voice', 'forward', 'file'] as const;
+const SAVED_SCOPE_KEY = 'wx_db_saved_search_scope_v1';
 
-const KIND_LABELS: Record<string, string> = {
-  body: '正文',
-  ocr: '图片文字',
-  voice: '语音',
-  forward: '合并转发',
-  file: '文件',
-  note: '备注',
+const SCOPE_LABELS: Record<SearchScope, string> = {
+  all: '全部',
+  messages: '消息',
+  contacts: '联系人与群',
+  images: '图片',
+  files: '文件',
+  moments: '朋友圈',
+  articles: '文章',
+  ledger: '账单',
 };
+
+function readSavedScopeMap(): Record<string, SearchScope> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SAVED_SCOPE_KEY) || '{}');
+    return raw && typeof raw === 'object' ? (raw as Record<string, SearchScope>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSavedScope(id: number, scope: SearchScope): void {
+  try {
+    const map = readSavedScopeMap();
+    if (scope === 'all') delete map[String(id)];
+    else map[String(id)] = scope;
+    localStorage.setItem(SAVED_SCOPE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 function getRoomMemberCount(room: DirectoryRoom): number {
   return (room as DirectoryRoom & { member_count?: number }).member_count ?? 0;
@@ -98,6 +136,11 @@ function fmtLedgerAmount(entry: LedgerEntry): string {
   return `${currencySymbol(entry.amount?.currency || 'CNY')}${raw}`;
 }
 
+function fmtDayShort(ymd: string): string {
+  const ts = dayToLocalUnixStart(ymd);
+  return ts != null ? fmtDate(ts) : ymd;
+}
+
 interface SavedState {
   q: string;
   room: string | null;
@@ -112,11 +155,10 @@ interface SavedState {
   relevance: boolean;
 }
 
-export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProps) {
-  const rootRef = useRef<HTMLDivElement>(null);
+export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: SearchPageProps) {
   const inputRef = useRef<HTMLInputElement>(null);
-  const filterBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const { nar, slim, low, pageRef } = useFit();
 
   const hasUrlParams = Boolean(
     params.get('q') ||
@@ -124,7 +166,8 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       params.get('sender') ||
       params.get('kind') ||
       params.get('tag') ||
-      params.get('month')
+      params.get('month') ||
+      params.get('scope')
   );
   const mem = !hasUrlParams ? getPageState<SavedState>('search:state') : undefined;
 
@@ -146,23 +189,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
 
   const [selected, setSelected] = useState<PreviewTarget | null>(null);
   const [previewClosed, setPreviewClosed] = useState(false);
-  const [isNarrow, setIsNarrow] = useState<boolean>(
-    typeof window !== 'undefined' ? window.innerWidth <= 1180 : false
-  );
-  const [isPhone, setIsPhone] = useState<boolean>(
-    typeof window !== 'undefined' ? window.innerWidth <= 760 : false
-  );
   const [recentList, setRecentList] = useState<RecentSearchEntry[]>(loadRecentSearches);
 
-  const closeFilter = useCallback((restoreFocus = true) => {
-    setFilterOpen(false);
-    if (restoreFocus) {
-      filterBtnRef.current?.focus({ preventScroll: true });
-    }
-  }, []);
-
-  // Sync URL query params when navigated from Chat ("在此会话中检索" / "检索 TA 的消息")
+  // Sync URL query params when navigated externally (Chat / Archive / Back button)
+  const paramsStr = params.toString();
+  const lastWrittenUrlRef = useRef<string>('');
   useEffect(() => {
+    if (paramsStr === lastWrittenUrlRef.current) return;
+    if (!paramsStr) return;
     const uq = params.get('q');
     const ur = params.get('room');
     const us = params.get('sender');
@@ -170,19 +204,38 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     const ut = params.get('tag');
     const um = params.get('month');
     const usc = params.get('scope') as SearchScope | null;
-    if (uq !== null || ur !== null || us !== null || uk !== null || ut !== null || um !== null) {
-      setQInput(uq ?? '');
-      setDebouncedQ(uq ?? '');
-      setRoom(ur);
-      setSender(us);
-      setKind(uk);
-      setTag(ut);
-      setMonth(um);
-      if (usc) setScope(usc);
-      setSelected(null);
-      setPreviewClosed(false);
+    setQInput(uq ?? '');
+    setDebouncedQ(uq ?? '');
+    setRoom(ur);
+    setSender(us);
+    setKind(uk);
+    setTag(ut);
+    setMonth(um);
+    setFromDate('');
+    setToDate('');
+    setHasImage(false);
+    setScope(usc || 'all');
+    setSelected(null);
+    setPreviewClosed(false);
+  }, [paramsStr]);
+
+  // Write current criteria back to the URL so reload & browser back preserve state
+  useEffect(() => {
+    const query = qs({
+      q: debouncedQ.trim() || undefined,
+      room: room || undefined,
+      sender: sender || undefined,
+      kind: kind || undefined,
+      tag: tag || undefined,
+      month: month || undefined,
+      scope: scope !== 'all' ? scope : undefined,
+    });
+    const stripped = query.startsWith('?') ? query.slice(1) : query;
+    lastWrittenUrlRef.current = stripped;
+    if (window.location.pathname === '/search') {
+      navigate(`/search${query}`, { replace: true });
     }
-  }, [params.toString()]);
+  }, [debouncedQ, room, sender, kind, tag, month, scope]);
 
   // Debounce text input cleanly (160ms)
   useEffect(() => {
@@ -207,18 +260,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     });
   }, [qInput, room, sender, kind, tag, month, fromDate, toDate, hasImage, scope, relevance]);
 
-  // Observe width <= 1180px (overlay preview) and <= 760px (12-month phone histogram)
+  // Respond to global Cmd/Ctrl+K focus event when already on /search
   useEffect(() => {
-    const el = rootRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const sync = () => {
-      setIsNarrow(el.offsetWidth <= 1180);
-      setIsPhone(el.offsetWidth <= 760);
+    const onFocusSearch = () => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
     };
-    sync();
-    const ro = new ResizeObserver(sync);
-    ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('wx-focus-search', onFocusSearch);
+    return () => window.removeEventListener('wx-focus-search', onFocusSearch);
   }, []);
 
   // Restore scroll offset once
@@ -231,8 +280,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   }, []);
 
   const parsed = useMemo(() => parseQueryInput(debouncedQ), [debouncedQ]);
+  const browseMedia = scope === 'images' || scope === 'files';
   const isActive = Boolean(
-    parsed.q ||
+    browseMedia ||
+      parsed.q ||
       parsed.exclude.length > 0 ||
       room ||
       sender ||
@@ -244,16 +295,14 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       hasImage
   );
 
-  // Auto-focus search input on mount when landing in idle state
+  // Auto-focus search input when landing in idle state
   useEffect(() => {
     if (!isActive) {
       inputRef.current?.focus({ preventScroll: true });
     }
-    // Intentionally run once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Domain visibility rules matching chat-only and sender filter scoping
   const hasChatOnlyFilter = Boolean(room || kind || hasImage);
   const hasSenderFilter = Boolean(sender);
   const hideContacts = hasChatOnlyFilter || hasSenderFilter || Boolean(tag);
@@ -261,9 +310,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
   const hideArticles = hasChatOnlyFilter || hasSenderFilter;
   const hideLedger = hasChatOnlyFilter || hasSenderFilter || Boolean(tag);
 
-  // Record recent search when active text settles
+  // Record recent search when active query settles
   useEffect(() => {
-    if (!parsed.q && !tag) return;
+    if (!parsed.q && !tag && !room && !sender) return;
     const t = window.setTimeout(() => {
       pushRecentSearch({
         q: debouncedQ.trim(),
@@ -271,17 +320,19 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
           room: room || undefined,
           sender: sender || undefined,
           month: month || undefined,
+          from: fromDate || undefined,
+          to: toDate || undefined,
           kind: kind || undefined,
           tag: tag || undefined,
+          scope: scope !== 'all' ? scope : undefined,
           has_image: hasImage || undefined,
         },
       });
       setRecentList(loadRecentSearches());
     }, 900);
     return () => window.clearTimeout(t);
-  }, [debouncedQ, parsed.q, room, sender, month, kind, tag, hasImage]);
+  }, [debouncedQ, parsed.q, room, sender, month, fromDate, toDate, kind, tag, scope, hasImage]);
 
-  // Compute time range bounds from month or fromDate/toDate
   const timeRange = useMemo(() => {
     if (month) return monthToUnixRange(month);
     const after = fromDate ? dayToLocalUnixStart(fromDate) : null;
@@ -306,27 +357,29 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     [parsed, room, sender, kind, tag, timeRange, hasImage, relevance]
   );
 
-  // Landing data: Saved searches & Tags
-  const { data: savedSearches } = useQuery<WebSavedSearchRow[]>(
+  // Landing data
+  const { data: savedSearches, loading: savedLoading } = useQuery<WebSavedSearchRow[]>(
     '/api/saved-searches',
     (signal) => apiJson<WebSavedSearchRow[]>('/api/saved-searches', { signal }),
     { staleTimeMs: 30_000 }
   );
-  const { data: allTags } = useQuery<TagCountRow[]>(
+  const { data: allTags, loading: tagsLoading } = useQuery<TagCountRow[]>(
     '/api/tags',
     (signal) => apiJson<TagCountRow[]>('/api/tags', { signal }),
     { staleTimeMs: 30_000 }
   );
 
-  // Always fetch overview when active (single round-trip for counts + top previews + month facets)
   const overviewUrl = isActive ? `/api/search/overview${qs(commonParams)}` : null;
-  const { data: overview, loading: overviewLoading } = useQuery<SearchOverviewResponse>(
+  const {
+    data: overview,
+    loading: overviewLoading,
+    error: overviewError,
+  } = useQuery<SearchOverviewResponse>(
     overviewUrl,
     (signal) => apiJson<SearchOverviewResponse>(overviewUrl!, { signal }),
     { staleTimeMs: 20_000, keepPreviousData: true }
   );
 
-  // Fetch faceted message search whenever active (powers filter panel counts + message month bars)
   const msgFacetsUrl = isActive
     ? `/api/search${qs({ ...commonParams, limit: 1, facets: true })}`
     : null;
@@ -336,7 +389,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     { staleTimeMs: 20_000, keepPreviousData: true }
   );
 
-  // Unfiltered base facets for current (q, exclude, tag) so filter rows stay frozen without jumping height
   const hasBaseTextOrTag = Boolean(parsed.q || parsed.exclude.length > 0 || tag);
   const baseFacetsUrl =
     isActive && hasBaseTextOrTag
@@ -354,7 +406,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     { staleTimeMs: 20_000, keepPreviousData: true }
   );
 
-  // For filter-only sessions (empty q and no tag, e.g. "只搜这里"), freeze the first settled facets
   const frozenFilterOnlyFacetsRef = useRef<StructuredFacets | null>(null);
   if (!isActive || hasBaseTextOrTag) {
     frozenFilterOnlyFacetsRef.current = null;
@@ -518,13 +569,26 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     () => ({
       messages: rawCounts?.messages || 0,
       contacts: hideContacts ? 0 : rawCounts?.contacts || 0,
-      images: rawCounts?.images || 0,
-      files: rawCounts?.files || 0,
+      images:
+        rawCounts?.images ??
+        (scope === 'images' ? msgInfinite.firstPage?.total || msgInfinite.items.length : 0),
+      files:
+        rawCounts?.files ??
+        (scope === 'files' ? msgInfinite.firstPage?.total || msgInfinite.items.length : 0),
       moments: hideMoments ? 0 : rawCounts?.moments || 0,
       articles: hideArticles ? 0 : rawCounts?.articles || 0,
       ledger: hideLedger ? 0 : rawCounts?.ledger || 0,
     }),
-    [rawCounts, hideContacts, hideMoments, hideArticles, hideLedger]
+    [
+      rawCounts,
+      hideContacts,
+      hideMoments,
+      hideArticles,
+      hideLedger,
+      scope,
+      msgInfinite.firstPage?.total,
+      msgInfinite.items.length,
+    ]
   );
 
   const totalAll =
@@ -537,23 +601,28 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     (counts.ledger || 0);
 
   const effectiveScope: SearchScope =
-    scope === 'all' || (counts[scope] || 0) > 0 ? scope : 'all';
+    scope === 'all' || browseMedia || (counts[scope] || 0) > 0 ? scope : 'all';
 
-  const scopeItems: SegmentedItem<SearchScope>[] = useMemo(
+  const fmtCount = (n: number | undefined) => {
+    if (!n) return undefined;
+    return n > 9999 ? '9999+' : n;
+  };
+
+  const scopeItems: Item[] = useMemo(
     () => [
-      { value: 'all', label: '全部', count: totalAll || null },
-      { value: 'messages', label: '消息', count: counts.messages || null, disabled: !counts.messages },
-      { value: 'contacts', label: '联系人', count: counts.contacts || null, disabled: !counts.contacts },
-      { value: 'images', label: '图片', count: counts.images || null, disabled: !counts.images },
-      { value: 'files', label: '文件', count: counts.files || null, disabled: !counts.files },
-      { value: 'moments', label: '朋友圈', count: counts.moments || null, disabled: !counts.moments },
-      { value: 'articles', label: '文章', count: counts.articles || null, disabled: !counts.articles },
-      { value: 'ledger', label: '账单', count: counts.ledger || null, disabled: !counts.ledger },
+      { v: 'all', n: '全部', k: fmtCount(totalAll) },
+      { v: 'messages', n: '消息', k: fmtCount(counts.messages), dim: !counts.messages },
+      { v: 'contacts', n: '联系人与群', k: fmtCount(counts.contacts), dim: !counts.contacts },
+      { v: 'images', n: '图片', k: fmtCount(counts.images), dim: !counts.images },
+      { v: 'files', n: '文件', k: fmtCount(counts.files), dim: !counts.files },
+      { v: 'moments', n: '朋友圈', k: fmtCount(counts.moments), dim: !counts.moments },
+      { v: 'articles', n: '文章', k: fmtCount(counts.articles), dim: !counts.articles },
+      { v: 'ledger', n: '账单', k: fmtCount(counts.ledger), dim: !counts.ledger },
     ],
     [counts, totalAll]
   );
 
-  // Single consistent 12..24 month X-axis across all 8 scopes for the current query
+  // Shared 12..24 month axis across scopes
   const monthAxis = useMemo(() => {
     const yms: string[] = [];
     const collect = (m: Record<string, number> | undefined | null) => {
@@ -569,9 +638,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
 
     const now = new Date();
     const nowYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    if (yms.length === 0) {
-      return { earliestYm: null as string | null, endYm: nowYm };
-    }
+    if (yms.length === 0) return { earliestYm: null as string | null, endYm: nowYm };
     yms.sort();
     const earliestYm = yms[0];
     const maxYm = yms[yms.length - 1];
@@ -590,12 +657,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     hideLedger,
   ]);
 
-  // Build MonthBars dataset for active scope using the shared (earliestYm, endYm) X-axis
   const monthBarsData = useMemo(() => {
-    const maxCols = isPhone ? 12 : 24;
-    if (effectiveScope === 'contacts') {
-      return buildMonthRange({}, monthAxis.earliestYm, monthAxis.endYm, maxCols);
-    }
+    const maxCols = slim ? 12 : 24;
+    if (effectiveScope === 'contacts') return [];
     const pick = (...maps: Array<Record<string, number> | undefined | null>) => {
       for (const m of maps) {
         if (m && Object.keys(m).length > 0) return m;
@@ -608,29 +672,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
         ? {}
         : pick(momentsInfinite.firstPage?.month_facets, overview?.moments?.month_facets) || {};
     } else if (effectiveScope === 'articles') {
-      if (hideArticles) {
-        map = {};
-      } else {
-        const serverMap = pick(
-          articlesInfinite.firstPage?.month_facets,
-          overview?.articles?.month_facets
-        );
-        if (serverMap) {
-          map = serverMap;
-        } else {
-          const hits = articlesInfinite.items.length
-            ? articlesInfinite.items
-            : overview?.articles?.hits || [];
-          const bucketed: Record<string, number> = {};
-          for (const a of hits) {
-            if (!a.published_ts) continue;
-            const d = new Date(a.published_ts * 1000);
-            const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-            bucketed[ym] = (bucketed[ym] || 0) + 1;
-          }
-          map = bucketed;
-        }
-      }
+      map = hideArticles
+        ? {}
+        : pick(articlesInfinite.firstPage?.month_facets, overview?.articles?.month_facets) || {};
     } else if (effectiveScope === 'ledger') {
       map = hideLedger
         ? {}
@@ -659,7 +703,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     }
     return buildMonthRange(map, monthAxis.earliestYm, monthAxis.endYm, maxCols);
   }, [
-    isPhone,
+    slim,
     effectiveScope,
     monthAxis.earliestYm,
     monthAxis.endYm,
@@ -669,16 +713,38 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     momentsInfinite.firstPage?.month_facets,
     overview?.moments?.month_facets,
     articlesInfinite.firstPage?.month_facets,
-    articlesInfinite.items,
     overview?.articles?.month_facets,
-    overview?.articles?.hits,
     overview?.ledger?.month_facets,
     ledgerEntriesFull?.month_facets,
     msgInfinite.firstPage,
     msgFacetsData?.facets?.month,
   ]);
 
-  // Assemble currently visible results per section in strict top-to-bottom order
+  // Calendar months across all available years in facets
+  const calendarMonths: MonthBarEntry[] = useMemo(() => {
+    const map = baseFacetsData?.facets?.month || msgFacetsData?.facets?.month || {};
+    const keys = Object.keys(map)
+      .filter((k) => /^\d{4}-\d{2}$/.test(k))
+      .sort();
+    const years = new Set<number>();
+    const nowY = new Date().getFullYear();
+    if (keys.length === 0) {
+      years.add(nowY);
+    } else {
+      const minY = Number(keys[0].slice(0, 4));
+      const maxY = Math.max(nowY, Number(keys[keys.length - 1].slice(0, 4)));
+      for (let y = minY; y <= maxY; y++) years.add(y);
+    }
+    const out: MonthBarEntry[] = [];
+    for (const y of Array.from(years).sort((a, b) => a - b)) {
+      for (let m = 1; m <= 12; m++) {
+        const k = `${y}-${String(m).padStart(2, '0')}`;
+        out.push({ key: k, value: map[k] ?? 0 });
+      }
+    }
+    return out;
+  }, [baseFacetsData?.facets?.month, msgFacetsData?.facets?.month]);
+
   const showSec = (k: SearchScope) => effectiveScope === 'all' || effectiveScope === k;
   const peopleList =
     !hideContacts && showSec('contacts')
@@ -692,20 +758,25 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
           ? contactsFull?.rooms
           : overview?.directory?.rooms?.slice(0, 3)) || []
       : [];
-  const msgHits = showSec('messages')
-    ? (effectiveScope === 'messages'
-        ? msgInfinite.items
-        : overview?.messages?.hits?.slice(0, 6)) || []
-    : [];
-  const imgHits = showSec('images')
-    ? (effectiveScope === 'images'
-        ? msgInfinite.items
-        : overview?.images?.hits?.slice(0, 4)) || []
-    : [];
   const fileHits = showSec('files')
-    ? (effectiveScope === 'files'
-        ? msgInfinite.items
-        : overview?.files?.hits?.slice(0, 3)) || []
+    ? (effectiveScope === 'files' ? msgInfinite.items : overview?.files?.hits?.slice(0, 3)) || []
+    : [];
+  const fileHitIds = useMemo(() => new Set(fileHits.map((f) => f.id)), [fileHits]);
+  // In overview (`all`), exclude files already shown in the Files section from Messages
+  const msgHits = useMemo(() => {
+    if (!showSec('messages')) return [];
+    const raw =
+      (effectiveScope === 'messages' ? msgInfinite.items : overview?.messages?.hits) || [];
+    if (effectiveScope === 'all') {
+      return raw
+        .filter((h) => !fileHitIds.has(h.id) && !h.snippets?.every((s) => s.kind === 'file'))
+        .slice(0, 6);
+    }
+    return raw;
+  }, [effectiveScope, msgInfinite.items, overview?.messages?.hits, fileHitIds]);
+
+  const imgHits = showSec('images')
+    ? (effectiveScope === 'images' ? msgInfinite.items : overview?.images?.hits?.slice(0, 4)) || []
     : [];
   const artHits = useMemo(() => {
     if (hideArticles || !showSec('articles')) return [];
@@ -735,7 +806,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
           : overview?.ledger?.transfers?.slice(0, 3)) || []
       : [];
 
-  // Room avatar lookup map passed to SearchPreviewPane for cross-room image refs
   const roomAvatars = useMemo(() => {
     const map: Record<string, string | null> = {};
     const addHit = (h: WebSearchHit) => {
@@ -754,7 +824,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     return map;
   }, [overview, msgInfinite.items, contactsFull?.rooms]);
 
-  // Flat navigable list for ArrowUp / ArrowDown & default preview selection
   const navItems: PreviewTarget[] = useMemo(() => {
     const out: PreviewTarget[] = [];
     for (const p of peopleList) out.push({ kind: 'person', id: `p:${p.handle}`, person: p });
@@ -782,7 +851,6 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     transferHits,
   ]);
 
-  // Default preview follows active scope (auto-picks first message/non-person hit on desktop, never auto-opens on <=1180px!)
   const defaultPreview = useMemo(() => {
     if (!navItems.length) return null;
     if (effectiveScope === 'all') {
@@ -797,10 +865,10 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
 
   const effectivePreview: PreviewTarget | null = useMemo(() => {
     if (!isActive || previewClosed) return null;
-    if (isNarrow && !selected) return null;
+    if (nar && !selected) return null;
     if (selected && navItems.some((n) => n.id === selected.id)) return selected;
-    return isNarrow ? null : defaultPreview;
-  }, [isActive, previewClosed, isNarrow, selected, navItems, defaultPreview]);
+    return nar ? null : defaultPreview;
+  }, [isActive, previewClosed, nar, selected, navItems, defaultPreview]);
 
   const openTargetPage = useCallback((t: PreviewTarget) => {
     if (t.kind === 'msg' || t.kind === 'img') {
@@ -815,7 +883,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     } else if (t.kind === 'mom') {
       navigate(`/moments?around=${t.moment.id}`);
     } else if (t.kind === 'entry') {
-      navigate(`/ledger${qs({ month: `${new Date(t.entry.occurred_at * 1000).getFullYear()}-${String(new Date(t.entry.occurred_at * 1000).getMonth() + 1).padStart(2, '0')}`, highlight: String(t.entry.id) })}`);
+      navigate(`/ledger${qs({ month: fmtMonthKey(t.entry.occurred_at), highlight: String(t.entry.id) })}`);
     } else if (t.kind === 'transfer') {
       if (t.transfer.room_id && t.transfer.message_id) {
         navigate(`/chat/${encodeURIComponent(t.transfer.room_id)}?around=${t.transfer.message_id}`);
@@ -849,16 +917,12 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
         const botSafe = sb.bottom - 16;
         if (eb.top < topSafe) sc.scrollTop -= topSafe - eb.top;
         else if (eb.bottom > botSafe) sc.scrollTop += eb.bottom - botSafe;
-        if (document.activeElement !== inputRef.current) {
-          const focusable = el.matches('button') ? el : el.querySelector<HTMLElement>('.hit');
-          focusable?.focus({ preventScroll: true });
-        }
       });
     },
     [navItems, effectivePreview]
   );
 
-  // Sticky title cache so room/sender tokens stay human-readable even when combined filters return 0 hits
+  // Sticky facet title cache so tokens remain readable even with 0 hits
   const facetTitleCacheRef = useRef<Record<string, string>>({});
   const facetTitles = useMemo(() => {
     if (baseFacetsData?.facet_titles) {
@@ -869,6 +933,15 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     }
     return { ...facetTitleCacheRef.current };
   }, [baseFacetsData?.facet_titles, msgFacetsData?.facet_titles]);
+
+  const rangeLabel = !fromDate
+    ? '日期'
+    : !toDate
+      ? `${fmtDayShort(fromDate)}起`
+      : fromDate === toDate
+        ? fmtDayShort(fromDate)
+        : `${fmtDayShort(fromDate)}至${fmtDayShort(toDate)}`;
+
   const tokens = useMemo(() => {
     const list: Array<{ key: string; label: string; remove: () => void }> = [];
     if (room) {
@@ -902,25 +975,19 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       list.push({ key: 'img', label: '仅含图片', remove: () => setHasImage(false) });
     }
     if (fromDate) {
-      const ts = dayToLocalUnixStart(fromDate);
       list.push({
-        key: 'from',
-        label: `${ts != null ? fmtDate(ts) : fromDate}起`,
-        remove: () => setFromDate(''),
-      });
-    }
-    if (toDate) {
-      const ts = dayToLocalUnixStart(toDate);
-      list.push({
-        key: 'to',
-        label: `至${ts != null ? fmtDate(ts) : toDate}`,
-        remove: () => setToDate(''),
+        key: 'range',
+        label: rangeLabel,
+        remove: () => {
+          setFromDate('');
+          setToDate('');
+        },
       });
     }
     return list;
-  }, [room, sender, tag, kind, month, hasImage, fromDate, toDate, facetTitles]);
+  }, [room, sender, tag, kind, month, hasImage, fromDate, rangeLabel, facetTitles]);
 
-  const clearAll = () => {
+  const clearAll = useCallback(() => {
     setQInput('');
     setDebouncedQ('');
     setRoom(null);
@@ -933,16 +1000,22 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     setHasImage(false);
     setScope('all');
     setSelected(null);
+    setPreviewClosed(false);
     setFilterOpen(false);
     inputRef.current?.focus();
-  };
+  }, []);
 
-  const handleSaveSearch = async () => {
-    const label =
-      qInput.trim() ||
-      (tag ? `#${tag}` : room ? facetTitles[room] || room : sender ? facetTitles[sender] || sender : '检索');
+  const handleSaveSearch = useCallback(async () => {
+    const parts = [
+      qInput.trim(),
+      ...tokens.map((t) => t.label),
+      ...(qInput.trim() || tokens.length > 0 || effectiveScope === 'all'
+        ? []
+        : [SCOPE_LABELS[effectiveScope]]),
+    ].filter(Boolean);
+    const label = parts.join('，') || '检索';
     try {
-      await apiPost('/api/saved-searches', {
+      const created = await apiPost<WebSavedSearchRow>('/api/saved-searches', {
         name: label,
         q: qInput.trim(),
         filters: {
@@ -956,23 +1029,27 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
           exclude: parsed.exclude,
         },
       });
+      if (created?.id != null) {
+        writeSavedScope(created.id, effectiveScope);
+      }
       queryClient.invalidate('/api/saved-searches');
-      showToast('已保存');
+      say('已保存');
     } catch {
-      showToast('保存失败', 'error');
+      fail('没有保存', () => void handleSaveSearch());
     }
-  };
+  }, [qInput, tokens, effectiveScope, room, sender, kind, tag, timeRange, hasImage, parsed.exclude]);
 
   const handleDeleteSaved = async (id: number) => {
     try {
       await apiFetch(`/api/saved-searches/${id}`, { method: 'DELETE' });
+      writeSavedScope(id, 'all');
       queryClient.invalidate('/api/saved-searches');
     } catch {
-      showToast('删除失败', 'error');
+      fail('没有删除', () => void handleDeleteSaved(id));
     }
   };
 
-  // Build stable facet columns for the 4-col Filter Popover (keep zero-count rows in place with .nil)
+  // Facet columns (zero-count options remain in place with `.nil`)
   const facets = msgFacetsData?.facets;
   const candidateFacets = hasBaseTextOrTag
     ? baseFacetsData?.facets || facets
@@ -983,11 +1060,9 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
     const curMap = facets?.kind || {};
     return ALL_KIND_KEYS.filter(
       (k) => (baseMap[k] || 0) > 0 || (curMap[k] || 0) > 0 || kind === k
-    ).map((k) => ({
-      key: k,
-      label: KIND_LABELS[k],
-      count: curMap[k] || 0,
-    }));
+    )
+      .slice(0, 6)
+      .map((k) => ({ key: k, label: KIND_LABELS[k], count: curMap[k] || 0 }));
   }, [candidateFacets?.kind, facets?.kind, kind]);
 
   const roomFacetList = useMemo(() => {
@@ -998,9 +1073,7 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 6)
       .map(([k]) => k);
-    if (room && !keys.includes(room)) {
-      keys.push(room);
-    }
+    if (room && !keys.includes(room)) keys.push(room);
     return keys.map((k) => ({ key: k, label: facetTitles[k] || k, count: curMap[k] || 0 }));
   }, [candidateFacets?.room, facets?.room, facetTitles, room]);
 
@@ -1012,1042 +1085,858 @@ export function SearchPage({ params, onOpenLightbox, showToast }: SearchPageProp
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 6)
       .map(([k]) => k);
-    if (sender && !keys.includes(sender)) {
-      keys.push(sender);
-    }
+    if (sender && !keys.includes(sender)) keys.push(sender);
     return keys.map((k) => ({ key: k, label: facetTitles[k] || k, count: curMap[k] || 0 }));
   }, [candidateFacets?.sender, facets?.sender, facetTitles, sender]);
 
   const isSelected = (id: string) => Boolean(effectivePreview && effectivePreview.id === id);
 
+  const toolbarItems: Tool[] = useMemo(
+    () => [
+      { icon: 'save', label: '保存检索', onPress: () => void handleSaveSearch() },
+      { icon: 'filter', text: '筛选', label: '筛选', pop: true },
+    ],
+    [handleSaveSearch]
+  );
+
+  const placeholder =
+    isActive && !qInput
+      ? '输入关键词'
+      : slim
+        ? '检索'
+        : '消息、图片文字、语音、文件、文章、账单';
+
+  const handleFieldKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Backspace' && !qInput && tokens.length > 0) {
+      e.preventDefault();
+      tokens[tokens.length - 1].remove();
+      return;
+    }
+    if (e.key === 'ArrowDown' && isActive) {
+      e.preventDefault();
+      stepSelection(1);
+    } else if (e.key === 'ArrowUp' && isActive) {
+      e.preventDefault();
+      stepSelection(-1);
+    } else if (e.key === 'Enter' && effectivePreview) {
+      e.preventDefault();
+      openTargetPage(effectivePreview);
+    }
+  };
+
+  const handlePageKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      if (filterOpen) {
+        e.preventDefault();
+        setFilterOpen(false);
+        return;
+      }
+      if (effectivePreview) {
+        e.preventDefault();
+        setPreviewClosed(true);
+      }
+    }
+  };
+
+  const showLandingSkeleton = !isActive && savedLoading && tagsLoading && recentList.length === 0;
+  const showActiveMiss = Boolean(isActive && overviewError && !overview && !msgInfinite.items.length);
+  const showActiveSkeleton = Boolean(
+    isActive && !showActiveMiss && overviewLoading && !overview && msgInfinite.items.length === 0
+  );
+  const showEmptyResults = Boolean(
+    isActive && !showActiveSkeleton && !showActiveMiss && navItems.length === 0 && !msgInfinite.loading
+  );
+
+  const selectAndOpen = (t: PreviewTarget) => {
+    setSelected(t);
+    setPreviewClosed(false);
+  };
+
+  const isAll = effectiveScope === 'all';
+  const hasBars = monthBarsData.some((b) => b.value > 0);
+  const hasLedgerHits = ledgerEntryHits.length > 0 || transferHits.length > 0;
+
   return (
-    <div
-      ref={rootRef}
-      class="wx solo"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          if (filterOpen) {
-            e.preventDefault();
-            closeFilter(true);
-          }
-          return;
-        }
-        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          inputRef.current?.focus();
-          return;
-        }
-        if (!isActive || filterOpen || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) {
-          return;
-        }
-        const target = e.target as HTMLElement | null;
-        if (
-          (target?.tagName === 'INPUT' && (target as HTMLInputElement).type === 'date') ||
-          target?.tagName === 'TEXTAREA' ||
-          target?.tagName === 'SELECT' ||
-          target?.isContentEditable ||
-          target?.closest('.fpanel')
-        ) {
-          return;
-        }
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          stepSelection(1);
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          stepSelection(-1);
-        } else if (e.key === 'Enter' && effectivePreview) {
-          const canOpenOnEnter =
-            target === inputRef.current ||
-            target === scrollRef.current ||
-            Boolean(target?.closest('.hit, .pic')) ||
-            !target?.closest('button, a, input, select, textarea');
-          if (canOpenOnEnter) {
-            e.preventDefault();
-            openTargetPage(effectivePreview);
-          }
-        }
-      }}
-    >
-      <div class="stage">
-        <main class="main" aria-label="检索">
+    <Page ref={pageRef} className="solo" onKeyDown={handlePageKeyDown}>
+      <div className="stage">
+        <main className="main" aria-label="检索">
           <div
             ref={scrollRef}
-            class={`scr flow ${isActive ? 'tall' : ''}`}
+            className={`scr flow${isActive ? ' tall' : ''}`}
             tabIndex={0}
             aria-label="结果"
             onScroll={(e) => saveScroll('search:res', e.currentTarget.scrollTop)}
           >
             {!isActive ? (
-              <div class="land">
-                <section>
-                  <h2>最近</h2>
-                  {recentList.length === 0 ? (
-                    <p class="meta" style={{ padding: '8px 10px' }}>
-                      暂无最近检索
-                    </p>
-                  ) : (
-                    recentList.slice(0, 8).map((r, i) => (
-                      <button
-                        key={i}
-                        type="button"
-                        class="fopt"
-                        onClick={() => {
-                          setQInput(r.q || '');
-                          setDebouncedQ(r.q || '');
-                          setRoom(r.filters?.room || null);
-                          setSender(r.filters?.sender || null);
-                          setKind(r.filters?.kind || null);
-                          setTag(r.filters?.tag || null);
-                          setMonth(r.filters?.month || null);
-                          setHasImage(Boolean(r.filters?.has_image));
-                        }}
-                      >
-                        <span class="truncate">
-                          {r.q || (r.filters?.tag ? `#${r.filters.tag}` : '筛选检索')}
-                        </span>
-                      </button>
-                    ))
-                  )}
-                </section>
-
-                <section>
-                  <h2>已保存</h2>
-                  {!savedSearches || savedSearches.length === 0 ? (
-                    <p class="meta" style={{ padding: '8px 10px' }}>
-                      暂无已保存检索
-                    </p>
-                  ) : (
-                    savedSearches.map((s) => (
-                      <div key={s.id} class="row svd" style={{ gap: 0 }}>
-                        <button
-                          type="button"
-                          class="fopt"
-                          onClick={() => {
-                            const toDateStr = (unixSec: number) => {
-                              const d = new Date(unixSec * 1000);
-                              return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-                            };
-                            setQInput(s.q || '');
-                            setDebouncedQ(s.q || '');
-                            setRoom(s.filters?.room || null);
-                            setSender(s.filters?.sender || null);
-                            setKind(s.filters?.kind || null);
-                            setTag(s.filters?.tag || null);
-                            setMonth(null);
-                            setFromDate(s.filters?.after ? toDateStr(s.filters.after) : '');
-                            setToDate(
-                              s.filters?.before ? toDateStr(s.filters.before - 86400) : ''
-                            );
-                            setHasImage(Boolean(s.filters?.has_image));
-                            setSelected(null);
-                            setPreviewClosed(false);
-                            void apiJson(`/api/saved-searches/${s.id}`, {
-                              method: 'PATCH',
-                              body: { last_seen_ts: Math.floor(Date.now() / 1000) },
-                            })
-                              .then(() => queryClient.invalidate('/api/saved-searches'))
-                              .catch(() => {});
-                          }}
-                        >
-                          <span class="truncate">{s.name}</span>
-                          {s.new_count && s.new_count > 0 ? (
-                            <span class="chip">新增 {s.new_count}</span>
-                          ) : null}
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn"
-                          aria-label={`删除 ${s.name}`}
-                          onClick={() => void handleDeleteSaved(s.id)}
-                        >
-                          <X size={14} strokeWidth={1.6} aria-hidden="true" />
-                        </button>
-                      </div>
-                    ))
-                  )}
-                </section>
-
-                <section>
-                  <h2>标签</h2>
-                  {!allTags || allTags.length === 0 ? (
-                    <p class="meta" style={{ padding: '8px 10px' }}>
-                      暂无标签
-                    </p>
-                  ) : (
-                    <div class="row" style={{ flexWrap: 'wrap', padding: '4px 8px' }}>
-                      {allTags.map((t) => (
-                        <button
-                          key={t.tag}
-                          type="button"
-                          class="tok"
-                          style={{ paddingRight: '13px' }}
-                          onClick={() => {
-                            setTag(t.tag);
-                            setSelected(null);
-                            setPreviewClosed(false);
-                          }}
-                        >
-                          #{t.tag}
-                          <span class="mono" style={{ opacity: 0.8, fontSize: '12px' }}>
-                            {t.count}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              </div>
-            ) : (
-              <div class="res">
-                <div class="mb">
-                  <MonthBars
-                    months={monthBarsData}
-                    active={month}
-                    onPick={(ym) => {
-                      setMonth((prev) => (prev === ym ? null : ym));
-                      setFromDate('');
-                      setToDate('');
-                      setSelected(null);
-                    }}
-                    unit="条"
-                  />
+              showLandingSkeleton ? (
+                <div className="res">
+                  <Skeleton kind="land" />
                 </div>
-
-                {overviewLoading && !overview ? (
-                  <LoadingState text="正在检索…" />
-                ) : totalAll === 0 ? (
-                  <div class="empty">
-                    <p>没有结果</p>
-                    <button type="button" class="btn btn-secondary" onClick={clearAll}>
-                      清空条件
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    {/* Contacts & Rooms */}
-                    {(peopleList.length > 0 || roomsList.length > 0) && (
-                      <>
-                        {effectiveScope === 'all' && <h2 class="sec">会话与联系人</h2>}
-                        {peopleList.map((p) => {
-                          const navId = `p:${p.handle}`;
-                          const t: PreviewTarget = { kind: 'person', id: navId, person: p };
-                          return (
-                            <div
-                              key={navId}
-                              data-nav-id={navId}
-                              class={`row prow ${isSelected(navId) ? 'on' : ''}`}
-                            >
-                              <button
-                                type="button"
-                                class="hit"
-                                style={{ alignItems: 'center' }}
-                                onClick={() => {
-                                  setSelected(t);
-                                  setPreviewClosed(false);
-                                }}
-                                onDblClick={() => openTargetPage(t)}
-                              >
-                                <Avatar
-                                  id={p.handle}
-                                  name={p.display_name}
-                                  sha256={p.avatar_sha256}
-                                  size={44}
-                                />
-                                <span style={{ minWidth: 0 }}>
-                                  <b
-                                    class="truncate"
-                                    style={{
-                                      display: 'block',
-                                      fontWeight: 600,
-                                      color: 'var(--ink)',
-                                      lineHeight: 1.4,
-                                    }}
-                                  >
-                                    {p.display_name}
-                                  </b>
-                                  <span class="meta">
-                                    {p.matched?.text && p.matched.text !== p.display_name
-                                      ? p.matched.text
-                                      : '联系人'}
-                                  </span>
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                class="txb"
-                                style={{ flex: 'none' }}
-                                onClick={() => {
-                                  facetTitleCacheRef.current[p.handle] = p.display_name;
-                                  setSender(p.handle);
-                                  setQInput('');
-                                  setDebouncedQ('');
-                                  setScope('all');
-                                  setSelected(null);
-                                }}
-                              >
-                                只搜 TA
-                              </button>
-                            </div>
-                          );
-                        })}
-                        {roomsList.map((r) => {
-                          const navId = `r:${r.room_id}`;
-                          const t: PreviewTarget = { kind: 'room', id: navId, room: r };
-                          const memberCount = getRoomMemberCount(r);
-                          return (
-                            <div
-                              key={navId}
-                              data-nav-id={navId}
-                              class={`row prow ${isSelected(navId) ? 'on' : ''}`}
-                            >
-                              <button
-                                type="button"
-                                class="hit"
-                                style={{ alignItems: 'center' }}
-                                onClick={() => {
-                                  setSelected(t);
-                                  setPreviewClosed(false);
-                                }}
-                                onDblClick={() => openTargetPage(t)}
-                              >
-                                <Avatar
-                                  id={r.room_id}
-                                  name={r.title}
-                                  sha256={r.avatar_sha256}
-                                  size={44}
-                                />
-                                <span style={{ minWidth: 0 }}>
-                                  <b
-                                    class="truncate"
-                                    style={{
-                                      display: 'block',
-                                      fontWeight: 600,
-                                      color: 'var(--ink)',
-                                      lineHeight: 1.4,
-                                    }}
-                                  >
-                                    {r.title}
-                                  </b>
-                                  <span class="meta">
-                                    {r.kind === 'group'
-                                      ? memberCount > 0
-                                        ? `${memberCount} 人`
-                                        : '群聊'
-                                      : r.kind === 'biz'
-                                        ? '公众号'
-                                        : '会话'}
-                                  </span>
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                class="txb"
-                                style={{ flex: 'none' }}
-                                onClick={() => {
-                                  facetTitleCacheRef.current[r.room_id] = r.title;
-                                  setRoom(r.room_id);
-                                  setQInput('');
-                                  setDebouncedQ('');
-                                  setScope('all');
-                                  setSelected(null);
-                                }}
-                              >
-                                只搜这里
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </>
-                    )}
-
-                    {/* Messages */}
-                    {msgHits.length > 0 && (
-                      <>
-                        <h2 class="sec">
-                          <span>{effectiveScope === 'all' ? '消息' : ''}</span>
-                          <span>
-                            <button
-                              type="button"
-                              class={`txb ${relevance ? '' : 'on'}`}
-                              onClick={() => setRelevance(false)}
-                            >
-                              最新
-                            </button>
-                            <button
-                              type="button"
-                              class={`txb ${relevance ? 'on' : ''}`}
-                              onClick={() => setRelevance(true)}
-                            >
-                              最相关
-                            </button>
+              ) : (
+                <div className="land">
+                  <section>
+                    <h2>最近</h2>
+                    {recentList.length === 0 ? (
+                      <p className="meta" style={{ padding: '8px 10px' }}>
+                        暂无最近检索
+                      </p>
+                    ) : (
+                      recentList.slice(0, 5).map((r, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          className="fopt"
+                          onClick={() => {
+                            setQInput(r.q || '');
+                            setDebouncedQ(r.q || '');
+                            setRoom(r.filters?.room || null);
+                            setSender(r.filters?.sender || null);
+                            setKind(r.filters?.kind || null);
+                            setTag(r.filters?.tag || null);
+                            setMonth(r.filters?.month || null);
+                            setFromDate(r.filters?.from || '');
+                            setToDate(r.filters?.to || '');
+                            setHasImage(Boolean(r.filters?.has_image));
+                            setScope((r.filters?.scope as SearchScope) || 'all');
+                            setSelected(null);
+                            setPreviewClosed(false);
+                          }}
+                        >
+                          <span className="truncate">
+                            {r.q || (r.filters?.tag ? `#${r.filters.tag}` : '筛选检索')}
                           </span>
-                        </h2>
-                        {msgHits.map((h) => {
-                          const navId = `m:${h.id}`;
-                          const t: PreviewTarget = { kind: 'msg', id: navId, hit: h };
-                          const snip = h.snippets?.[0];
-                          return (
-                            <button
-                              key={navId}
-                              type="button"
-                              data-nav-id={navId}
-                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
-                              onClick={() => {
-                                setSelected(t);
-                                setPreviewClosed(false);
-                              }}
-                              onDblClick={() => openTargetPage(t)}
-                            >
-                              <Avatar
-                                id={h.sender}
-                                name={h.sender_name}
-                                sha256={h.sender_avatar}
-                                size={44}
-                              />
-                              <span style={{ minWidth: 0 }}>
-                                <span class="row">
-                                  <b
-                                    style={{
-                                      fontWeight: 600,
-                                      fontSize: '13.5px',
-                                      color: 'var(--ink)',
-                                      flex: 'none',
-                                    }}
-                                  >
-                                    {h.sender_name}
-                                  </b>
-                                  {h.room_title && h.room_title !== h.sender_name && (
-                                    <span class="meta truncate">{h.room_title}</span>
-                                  )}
-                                  {snip && <KindChip kind={snip.kind} />}
-                                  <span class="mono micro" style={{ marginLeft: 'auto', flex: 'none' }}>
-                                    {fmtDate(h.sent_ts)}
-                                  </span>
-                                </span>
-                                <span class="ln t2">
-                                  <HighlightText
-                                    text={snip?.text || h.forward_title || '[消息]'}
-                                    byteSpans={snip?.spans}
-                                    query={parsed.q}
-                                  />
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {effectiveScope === 'all' && (counts.messages || 0) > msgHits.length && (
+                        </button>
+                      ))
+                    )}
+                  </section>
+
+                  <section>
+                    <h2>已保存</h2>
+                    {!savedSearches || savedSearches.length === 0 ? (
+                      <p className="meta" style={{ padding: '8px 10px' }}>
+                        暂无已保存检索
+                      </p>
+                    ) : (
+                      savedSearches.map((s) => (
+                        <div key={s.id} className="row svd">
                           <button
                             type="button"
-                            class="txb go more"
+                            className="fopt"
                             onClick={() => {
-                              setScope('messages');
+                              const toDateStr = (unixSec: number) => {
+                                const d = new Date(unixSec * 1000);
+                                return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                              };
+                              const savedScopes = readSavedScopeMap();
+                              setQInput(s.q || '');
+                              setDebouncedQ(s.q || '');
+                              setRoom(s.filters?.room || null);
+                              setSender(s.filters?.sender || null);
+                              setKind(s.filters?.kind || null);
+                              setTag(s.filters?.tag || null);
+                              setMonth(null);
+                              setFromDate(s.filters?.after ? toDateStr(s.filters.after) : '');
+                              setToDate(
+                                s.filters?.before ? toDateStr(s.filters.before - 86400) : ''
+                              );
+                              setHasImage(Boolean(s.filters?.has_image));
+                              setScope(savedScopes[String(s.id)] || 'all');
+                              setSelected(null);
+                              setPreviewClosed(false);
+                              void apiJson(`/api/saved-searches/${s.id}`, {
+                                method: 'PATCH',
+                                body: { last_seen_ts: Math.floor(Date.now() / 1000) },
+                              })
+                                .then(() => queryClient.invalidate('/api/saved-searches'))
+                                .catch(() => {});
+                            }}
+                          >
+                            <span className="truncate">{s.name}</span>
+                            {(s.new_count || 0) > 0 && (
+                              <span className="chip">新增 {s.new_count}</span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label={`删除 ${s.name}`}
+                            onClick={() => void handleDeleteSaved(s.id)}
+                          >
+                            <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="m6 6 12 12M18 6 6 18" />
+                            </svg>
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </section>
+
+                  <section>
+                    <h2>标签</h2>
+                    {!allTags || allTags.length === 0 ? (
+                      <p className="meta" style={{ padding: '8px 10px' }}>
+                        暂无标签
+                      </p>
+                    ) : (
+                      <div className="tags">
+                        {allTags.map((t) => (
+                          <button
+                            key={t.tag}
+                            type="button"
+                            className="tok"
+                            onClick={() => {
+                              setTag(t.tag);
+                              setSelected(null);
+                              setPreviewClosed(false);
+                            }}
+                          >
+                            #{t.tag}
+                            <span className="mono micro">{t.count}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )
+            ) : showActiveMiss ? (
+              <Status kind="miss" onRetry={onRetryLink} />
+            ) : showActiveSkeleton ? (
+              <div className="res">
+                <Skeleton kind="hits" />
+              </div>
+            ) : (
+              <div className="res">
+                {effectiveScope !== 'contacts' && hasBars && (
+                  <div className="mb">
+                    <MonthBars
+                      months={monthBarsData}
+                      active={month}
+                      onPick={(ym) => {
+                        setMonth((prev) => (prev === ym ? null : ym));
+                        setFromDate('');
+                        setToDate('');
+                        setSelected(null);
+                      }}
+                      unit="条"
+                    />
+                  </div>
+                )}
+
+                {showEmptyResults && (
+                  <div className="empty">
+                    <p>没有结果</p>
+                    <Button size="md" text="清空条件" onPress={clearAll} />
+                  </div>
+                )}
+
+                {/* Contacts & Rooms */}
+                {(peopleList.length > 0 || roomsList.length > 0) && (
+                  <>
+                    {isAll && <h2 className="sec">联系人与群</h2>}
+                    {peopleList.map((p) => {
+                      const target: PreviewTarget = { kind: 'person', id: `p:${p.handle}`, person: p };
+                      const sub = p.matched?.text || '联系人';
+                      return (
+                        <div
+                          key={target.id}
+                          data-nav-id={target.id}
+                          className={`row prow${isSelected(target.id) ? ' on' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="hit"
+                            onClick={() => selectAndOpen(target)}
+                            onDoubleClick={() => openTargetPage(target)}
+                          >
+                            <Avatar id={p.handle} name={p.display_name} sha256={p.avatar_sha256} size={44} />
+                            <span className="grow">
+                              <b className="truncate">{p.display_name}</b>
+                              <span className="meta truncate">{sub}</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="txb"
+                            onClick={() => {
+                              facetTitleCacheRef.current[p.handle] = p.display_name;
+                              setSender(p.handle);
+                              setQInput('');
+                              setDebouncedQ('');
+                              setScope('all');
                               setSelected(null);
                             }}
                           >
-                            全部 {(counts.messages || 0).toLocaleString('en-US')} 条
+                            只搜 TA
                           </button>
-                        )}
-                        {effectiveScope === 'messages' && (
-                          <InfiniteScrollFooter
-                            hasMore={msgInfinite.hasMore}
-                            loading={msgInfinite.loadingMore}
-                            error={Boolean(msgInfinite.moreError)}
-                            cursor={msgInfinite.nextCursor}
-                            onLoadMore={() => void msgInfinite.loadMore()}
-                          />
-                        )}
-                      </>
-                    )}
-
-                    {/* Images */}
-                    {imgHits.length > 0 && (
-                      <>
-                        {effectiveScope === 'all' && <h2 class="sec">图片</h2>}
-                        <div class="igrid">
-                          {imgHits.map((h) => {
-                            const sha = h.attachment?.blob_sha256 || h.attachment?.thumb_sha256;
-                            if (!sha) return null;
-                            const navId = `i:${h.id}:${sha}`;
-                            const t: PreviewTarget = { kind: 'img', id: navId, hit: h, sha };
-                            return (
-                              <button
-                                key={navId}
-                                type="button"
-                                data-nav-id={navId}
-                                class={`pic ${isSelected(navId) ? 'on' : ''}`}
-                                aria-label={`${h.room_title} ${fmtDate(h.sent_ts)}`}
-                                onClick={() => {
-                                  setSelected(t);
-                                  setPreviewClosed(false);
-                                }}
-                                onDblClick={() => openTargetPage(t)}
-                              >
-                                <img
-                                  src={blobUrl(h.attachment?.thumb_sha256 || sha, { thumb: 480 })}
-                                  alt=""
-                                  loading="lazy"
-                                />
-                              </button>
-                            );
-                          })}
                         </div>
-                        {effectiveScope === 'images' && (
-                          <InfiniteScrollFooter
-                            hasMore={msgInfinite.hasMore}
-                            loading={msgInfinite.loadingMore}
-                            error={Boolean(msgInfinite.moreError)}
-                            cursor={msgInfinite.nextCursor}
-                            onLoadMore={() => void msgInfinite.loadMore()}
+                      );
+                    })}
+                    {roomsList.map((r) => {
+                      const target: PreviewTarget = { kind: 'room', id: `r:${r.room_id}`, room: r };
+                      const mc = getRoomMemberCount(r);
+                      const sub =
+                        r.kind === 'group' ? (mc > 0 ? `${mc} 人` : '群聊') : r.kind === 'biz' ? '公众号' : '会话';
+                      return (
+                        <div
+                          key={target.id}
+                          data-nav-id={target.id}
+                          className={`row prow${isSelected(target.id) ? ' on' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="hit"
+                            onClick={() => selectAndOpen(target)}
+                            onDoubleClick={() => openTargetPage(target)}
+                          >
+                            <Avatar id={r.room_id} name={r.title} sha256={r.avatar_sha256} size={44} />
+                            <span className="grow">
+                              <b className="truncate">{r.title}</b>
+                              <span className="meta truncate">{sub}</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="txb"
+                            onClick={() => {
+                              facetTitleCacheRef.current[r.room_id] = r.title;
+                              setRoom(r.room_id);
+                              setQInput('');
+                              setDebouncedQ('');
+                              setScope('all');
+                              setSelected(null);
+                            }}
+                          >
+                            只搜这里
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
+
+                {/* Messages */}
+                {msgHits.length > 0 && (
+                  <>
+                    {(isAll || Boolean(parsed.q)) && (
+                      <h2 className="sec">
+                        <span>{isAll ? '消息' : ''}</span>
+                        {parsed.q && (
+                          <Tabs
+                            items={[
+                              { v: 'new', n: '最新' },
+                              { v: 'rel', n: '最相关' },
+                            ]}
+                            value={relevance ? 'rel' : 'new'}
+                            onPick={(v) => setRelevance(v === 'rel')}
+                            label="排序"
+                            inline
+                            small
                           />
                         )}
-                      </>
+                      </h2>
                     )}
-
-                    {/* Files */}
-                    {fileHits.length > 0 && (
-                      <>
-                        {effectiveScope === 'all' && <h2 class="sec">文件</h2>}
-                        {fileHits.map((h) => {
-                          const navId = `f:${h.id}`;
-                          const t: PreviewTarget = { kind: 'msg', id: navId, hit: h };
-                          const fname = h.attachment?.filename || h.snippets?.[0]?.text || '文件';
-                          const ext = fname.includes('.')
-                            ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
-                            : 'FILE';
-                          const subtitle = [
-                            h.sender_name,
-                            h.room_title,
-                            h.attachment?.size_bytes != null
-                              ? fmtBytes(h.attachment.size_bytes)
-                              : '',
-                          ]
-                            .filter(Boolean)
-                            .join('，');
-                          return (
-                            <button
-                              key={navId}
-                              type="button"
-                              data-nav-id={navId}
-                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
-                              onClick={() => {
-                                setSelected(t);
-                                setPreviewClosed(false);
-                              }}
-                              onDblClick={() => openTargetPage(t)}
-                            >
-                              <span class="rm-file-badge">{ext}</span>
-                              <span style={{ minWidth: 0 }}>
-                                <span class="row">
-                                  <b
-                                    class="truncate grow"
-                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
-                                  >
-                                    {fname}
-                                  </b>
-                                  <span class="mono micro" style={{ flex: 'none' }}>
-                                    {fmtDate(h.sent_ts)}
-                                  </span>
-                                </span>
-                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
-                                  {subtitle}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {effectiveScope === 'files' && (
-                          <InfiniteScrollFooter
-                            hasMore={msgInfinite.hasMore}
-                            loading={msgInfinite.loadingMore}
-                            error={Boolean(msgInfinite.moreError)}
-                            cursor={msgInfinite.nextCursor}
-                            onLoadMore={() => void msgInfinite.loadMore()}
+                    {msgHits.map((h) => {
+                      const target: PreviewTarget = { kind: 'msg', id: `m:${h.id}`, hit: h };
+                      const sn = h.snippets?.[0];
+                      const showRoom = h.room_title && h.room_title !== h.sender_name;
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          data-nav-id={target.id}
+                          className={`hit${isSelected(target.id) ? ' on' : ''}`}
+                          onClick={() => selectAndOpen(target)}
+                          onDoubleClick={() => openTargetPage(target)}
+                        >
+                          <Avatar
+                            id={h.sender}
+                            name={h.sender_name || h.sender}
+                            sha256={h.sender_avatar}
+                            size={44}
                           />
-                        )}
-                      </>
-                    )}
-
-                    {/* Articles */}
-                    {artHits.length > 0 && (
-                      <>
-                        {effectiveScope === 'all' && <h2 class="sec">文章</h2>}
-                        {artHits.map((a) => {
-                          const navId = `a:${a.id}`;
-                          const t: PreviewTarget = { kind: 'art', id: navId, art: a };
-                          return (
-                            <button
-                              key={navId}
-                              type="button"
-                              data-nav-id={navId}
-                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
-                              onClick={() => {
-                                setSelected(t);
-                                setPreviewClosed(false);
-                              }}
-                              onDblClick={() => openTargetPage(t)}
-                            >
-                              {a.cover_sha256 ? (
-                                <img
-                                  class="thumb"
-                                  src={blobUrl(a.cover_sha256, { thumb: 240 })}
-                                  alt=""
-                                  loading="lazy"
-                                />
-                              ) : (
-                                <Avatar
-                                  id={a.publisher_id}
-                                  name={a.publisher_name || a.title || '文'}
-                                  size={44}
-                                />
-                              )}
-                              <span style={{ minWidth: 0 }}>
-                                <span class="row">
-                                  <b
-                                    class="truncate grow"
-                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
-                                  >
-                                    {a.title || '未命名文章'}
-                                  </b>
-                                  {a.published_ts && (
-                                    <span class="mono micro" style={{ flex: 'none' }}>
-                                      {fmtDate(a.published_ts)}
-                                    </span>
-                                  )}
-                                </span>
-                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
-                                  {a.publisher_name || a.publisher_id}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {effectiveScope === 'articles' && (
-                          <InfiniteScrollFooter
-                            hasMore={articlesInfinite.hasMore}
-                            loading={articlesInfinite.loadingMore}
-                            error={Boolean(articlesInfinite.moreError)}
-                            cursor={articlesInfinite.nextCursor}
-                            onLoadMore={() => void articlesInfinite.loadMore()}
-                          />
-                        )}
-                      </>
-                    )}
-
-                    {/* Moments */}
-                    {momHits.length > 0 && (
-                      <>
-                        {effectiveScope === 'all' && <h2 class="sec">朋友圈</h2>}
-                        {momHits.map((m) => {
-                          const navId = `o:${m.id}`;
-                          const t: PreviewTarget = { kind: 'mom', id: navId, moment: m };
-                          return (
-                            <button
-                              key={navId}
-                              type="button"
-                              data-nav-id={navId}
-                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
-                              onClick={() => {
-                                setSelected(t);
-                                setPreviewClosed(false);
-                              }}
-                              onDblClick={() => openTargetPage(t)}
-                            >
-                              <Avatar
-                                id={m.author}
-                                name={m.author_name}
-                                sha256={m.author_avatar}
-                                size={44}
+                          <span className="grow">
+                            <span className="row">
+                              <b>{h.sender_name || h.sender}</b>
+                              {showRoom && <span className="meta truncate">{h.room_title}</span>}
+                              <KindChip kind={sn?.kind} />
+                              <span className="mono micro when">{fmtDate(h.sent_ts)}</span>
+                            </span>
+                            <span className="ln t2">
+                              <HighlightText
+                                text={sn?.text || h.forward_title || ''}
+                                byteSpans={sn?.spans}
+                                query={parsed.q}
+                                windowLateHit
                               />
-                              <span style={{ minWidth: 0 }}>
-                                <span class="row">
-                                  <b
-                                    class="truncate grow"
-                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
-                                  >
-                                    {m.text || m.link_title || '[图片动态]'}
-                                  </b>
-                                  <span class="mono micro" style={{ flex: 'none' }}>
-                                    {fmtDate(m.posted_ts)}
-                                  </span>
-                                </span>
-                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
-                                  {m.author_name}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {effectiveScope === 'moments' && (
-                          <InfiniteScrollFooter
-                            hasMore={momentsInfinite.hasMore}
-                            loading={momentsInfinite.loadingMore}
-                            error={Boolean(momentsInfinite.moreError)}
-                            cursor={momentsInfinite.nextCursor}
-                            onLoadMore={() => void momentsInfinite.loadMore()}
-                          />
-                        )}
-                      </>
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {isAll && (counts.messages || 0) > 6 && (
+                      <button
+                        type="button"
+                        className="txb go more"
+                        onClick={() => setScope('messages')}
+                      >
+                        全部 {counts.messages} 条
+                      </button>
                     )}
+                    {effectiveScope === 'messages' && (
+                      <InfiniteSentinel
+                        hasMore={msgInfinite.hasMore}
+                        loading={msgInfinite.loadingMore}
+                        error={Boolean(msgInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={msgInfinite.nextCursor}
+                        onLoadMore={() => void msgInfinite.loadMore()}
+                      />
+                    )}
+                  </>
+                )}
 
-                    {/* Ledger (entries + transfers) */}
-                    {(ledgerEntryHits.length > 0 || transferHits.length > 0) && (
-                      <>
-                        {effectiveScope === 'all' && <h2 class="sec">账单</h2>}
-                        {ledgerEntryHits.map((e) => {
-                          const navId = `e:${e.id}`;
-                          const t: PreviewTarget = { kind: 'entry', id: navId, entry: e };
-                          const sign = e.tx_kind === 'expense' ? '−' : '+';
-                          return (
-                            <button
-                              key={navId}
-                              type="button"
-                              data-nav-id={navId}
-                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
-                              onClick={() => {
-                                setSelected(t);
-                                setPreviewClosed(false);
-                              }}
-                              onDblClick={() => openTargetPage(t)}
-                            >
-                              <span class="avatar s40">
-                                <ReceiptText size={18} strokeWidth={1.6} aria-hidden="true" />
-                              </span>
-                              <span style={{ minWidth: 0 }}>
-                                <span class="row">
-                                  <b
-                                    class="truncate grow"
-                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
-                                  >
-                                    {e.counterparty || '账单记录'}
-                                  </b>
-                                  <span class="mono micro" style={{ flex: 'none' }}>
-                                    {sign}
-                                    {fmtLedgerAmount(e)}
-                                  </span>
-                                </span>
-                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
-                                  {fmtDate(e.occurred_at)} {e.category || ''}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {transferHits.map((tr) => {
-                          const navId = `t:${tr.transfer_id}`;
-                          const t: PreviewTarget = { kind: 'transfer', id: navId, transfer: tr };
-                          return (
-                            <button
-                              key={navId}
-                              type="button"
-                              data-nav-id={navId}
-                              class={`hit ${isSelected(navId) ? 'on' : ''}`}
-                              onClick={() => {
-                                setSelected(t);
-                                setPreviewClosed(false);
-                              }}
-                              onDblClick={() => openTargetPage(t)}
-                            >
-                              <span class="avatar s40">
-                                <ReceiptText size={18} strokeWidth={1.6} aria-hidden="true" />
-                              </span>
-                              <span style={{ minWidth: 0 }}>
-                                <span class="row">
-                                  <b
-                                    class="truncate grow"
-                                    style={{ fontWeight: 600, fontSize: '14.5px', color: 'var(--ink)' }}
-                                  >
-                                    {tr.counterpart_name || tr.memo || '转账'}
-                                  </b>
-                                  <span class="mono micro" style={{ flex: 'none' }}>
-                                    {tr.amount || tr.status_text || ''}
-                                  </span>
-                                </span>
-                                <span class="meta truncate" style={{ display: 'block', marginTop: '2px' }}>
-                                  {fmtDate(tr.begin_ts)} {tr.room_title || ''}
-                                </span>
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </>
+                {/* Images */}
+                {imgHits.length > 0 && (
+                  <>
+                    {isAll && <h2 className="sec">图片</h2>}
+                    <div className="igrid">
+                      {imgHits.map((h) => {
+                        const sha = h.attachment?.blob_sha256 || h.attachment?.thumb_sha256 || '';
+                        if (!sha) return null;
+                        const target: PreviewTarget = {
+                          kind: 'img',
+                          id: `i:${h.id}:${sha}`,
+                          hit: h,
+                          sha,
+                        };
+                        return (
+                          <button
+                            key={target.id}
+                            type="button"
+                            data-nav-id={target.id}
+                            className={`pic${isSelected(target.id) ? ' on' : ''}`}
+                            aria-label={`${h.room_title || ''} ${fmtDate(h.sent_ts)}`}
+                            onClick={() => selectAndOpen(target)}
+                            onDoubleClick={() => openTargetPage(target)}
+                          >
+                            <img
+                              src={blobUrl(h.attachment?.thumb_sha256 || sha, { thumb: 240 })}
+                              alt=""
+                              loading="lazy"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {effectiveScope === 'images' && (
+                      <InfiniteSentinel
+                        hasMore={msgInfinite.hasMore}
+                        loading={msgInfinite.loadingMore}
+                        error={Boolean(msgInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={msgInfinite.nextCursor}
+                        onLoadMore={() => void msgInfinite.loadMore()}
+                      />
                     )}
+                  </>
+                )}
+
+                {/* Files */}
+                {fileHits.length > 0 && (
+                  <>
+                    {isAll && <h2 className="sec">文件</h2>}
+                    {fileHits.map((h) => {
+                      const target: PreviewTarget = { kind: 'msg', id: `f:${h.id}`, hit: h };
+                      const fname = h.attachment?.filename || h.snippets?.[0]?.text || '文件';
+                      const ext = fname.includes('.')
+                        ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
+                        : 'FILE';
+                      const sub = [
+                        h.sender_name,
+                        h.room_title,
+                        h.attachment?.size_bytes != null ? fmtBytes(h.attachment.size_bytes) : '',
+                      ]
+                        .filter(Boolean)
+                        .join('，');
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          data-nav-id={target.id}
+                          className={`hit${isSelected(target.id) ? ' on' : ''}`}
+                          onClick={() => selectAndOpen(target)}
+                          onDoubleClick={() => openTargetPage(target)}
+                        >
+                          <span className="rm-file-badge">{ext}</span>
+                          <span className="grow">
+                            <span className="row">
+                              <b className="truncate">{fname}</b>
+                              <span className="mono micro when">{fmtDate(h.sent_ts)}</span>
+                            </span>
+                            <span className="meta truncate">{sub}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {effectiveScope === 'files' && (
+                      <InfiniteSentinel
+                        hasMore={msgInfinite.hasMore}
+                        loading={msgInfinite.loadingMore}
+                        error={Boolean(msgInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={msgInfinite.nextCursor}
+                        onLoadMore={() => void msgInfinite.loadMore()}
+                      />
+                    )}
+                  </>
+                )}
+
+                {/* Articles */}
+                {artHits.length > 0 && (
+                  <>
+                    {isAll && <h2 className="sec">文章</h2>}
+                    {artHits.map((a) => {
+                      const target: PreviewTarget = { kind: 'art', id: `a:${a.id}`, art: a };
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          data-nav-id={target.id}
+                          className={`hit${isSelected(target.id) ? ' on' : ''}`}
+                          onClick={() => selectAndOpen(target)}
+                          onDoubleClick={() => openTargetPage(target)}
+                        >
+                          {a.cover_sha256 ? (
+                            <img
+                              className="thumb"
+                              src={blobUrl(a.cover_sha256, { thumb: 240 })}
+                              alt=""
+                              loading="lazy"
+                            />
+                          ) : (
+                            <span className="avatar s44" aria-hidden="true">
+                              文
+                            </span>
+                          )}
+                          <span className="grow">
+                            <span className="row">
+                              <b className="truncate">{a.title || '未命名文章'}</b>
+                              <span className="mono micro when">
+                                {a.published_ts ? fmtDate(a.published_ts) : ''}
+                              </span>
+                            </span>
+                            <span className="meta truncate">{a.publisher_name || ''}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {effectiveScope === 'articles' && (
+                      <InfiniteSentinel
+                        hasMore={articlesInfinite.hasMore}
+                        loading={articlesInfinite.loadingMore}
+                        error={Boolean(articlesInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={articlesInfinite.nextCursor}
+                        onLoadMore={() => void articlesInfinite.loadMore()}
+                      />
+                    )}
+                  </>
+                )}
+
+                {/* Moments */}
+                {momHits.length > 0 && (
+                  <>
+                    {isAll && <h2 className="sec">朋友圈</h2>}
+                    {momHits.map((m) => {
+                      const target: PreviewTarget = { kind: 'mom', id: `o:${m.id}`, moment: m };
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          data-nav-id={target.id}
+                          className={`hit${isSelected(target.id) ? ' on' : ''}`}
+                          onClick={() => selectAndOpen(target)}
+                          onDoubleClick={() => openTargetPage(target)}
+                        >
+                          <Avatar
+                            id={m.author}
+                            name={m.author_name || m.author}
+                            sha256={m.author_avatar}
+                            size={44}
+                          />
+                          <span className="grow">
+                            <span className="row">
+                              <b className="truncate">{m.text || m.link_title || '[朋友圈]'}</b>
+                              <span className="mono micro when">{fmtDate(m.posted_ts)}</span>
+                            </span>
+                            <span className="meta truncate">{m.author_name || m.author}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {effectiveScope === 'moments' && (
+                      <InfiniteSentinel
+                        hasMore={momentsInfinite.hasMore}
+                        loading={momentsInfinite.loadingMore}
+                        error={Boolean(momentsInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={momentsInfinite.nextCursor}
+                        onLoadMore={() => void momentsInfinite.loadMore()}
+                      />
+                    )}
+                  </>
+                )}
+
+                {/* Ledger */}
+                {hasLedgerHits && (
+                  <>
+                    {isAll && <h2 className="sec">账单</h2>}
+                    {ledgerEntryHits.map((e) => {
+                      const target: PreviewTarget = { kind: 'entry', id: `e:${e.id}`, entry: e };
+                      const sign = e.tx_kind === 'expense' ? '−' : '+';
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          data-nav-id={target.id}
+                          className={`hit${isSelected(target.id) ? ' on' : ''}`}
+                          onClick={() => selectAndOpen(target)}
+                          onDoubleClick={() => openTargetPage(target)}
+                        >
+                          <span className="avatar s44">
+                            <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="M6 3.500h12V21l-2-1.400-2 1.400-2-1.400L10 21l-2-1.400L6 21ZM9 8.500h6M9 12.500h6" />
+                            </svg>
+                          </span>
+                          <span className="grow">
+                            <span className="row">
+                              <b className="truncate">{e.counterparty || '账单记录'}</b>
+                              <span className="mono micro when">
+                                {sign}
+                                {fmtLedgerAmount(e)}
+                              </span>
+                            </span>
+                            <span className="meta truncate">
+                              {fmtDate(e.occurred_at)} {e.category || ''}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {transferHits.map((t) => {
+                      const target: PreviewTarget = {
+                        kind: 'transfer',
+                        id: `t:${t.transfer_id}`,
+                        transfer: t,
+                      };
+                      return (
+                        <button
+                          key={target.id}
+                          type="button"
+                          data-nav-id={target.id}
+                          className={`hit${isSelected(target.id) ? ' on' : ''}`}
+                          onClick={() => selectAndOpen(target)}
+                          onDoubleClick={() => openTargetPage(target)}
+                        >
+                          <span className="avatar s44">
+                            <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
+                              <path d="M6 3.500h12V21l-2-1.400-2 1.400-2-1.400L10 21l-2-1.400L6 21ZM9 8.500h6M9 12.500h6" />
+                            </svg>
+                          </span>
+                          <span className="grow">
+                            <span className="row">
+                              <b className="truncate">
+                                {t.counterpart_name || t.room_title || '转账'}
+                              </b>
+                              <span className="mono micro when">{t.amount || t.status_text || ''}</span>
+                            </span>
+                            <span className="meta truncate">
+                              {fmtDate(t.begin_ts)} {t.memo || ''}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
                   </>
                 )}
               </div>
             )}
           </div>
 
-          {/* Floating Search Input + Scope Tabs + Filter Popover */}
-          <div class="fh wrap2" style={filterOpen && isActive ? { zIndex: 45 } : undefined}>
-            <div class="cap gl sf">
-              <Search size={20} strokeWidth={1.6} aria-hidden="true" style={{ flex: 'none' }} />
-              {tokens.map((tok) => (
-                <button
-                  key={tok.key}
-                  type="button"
-                  class="tok pop-in"
-                  aria-label={`移除 ${tok.label}`}
-                  onClick={() => {
-                    tok.remove();
-                    setSelected(null);
-                  }}
-                >
-                  <span>{tok.label}</span>
-                  <X size={12} strokeWidth={1.6} aria-hidden="true" />
-                </button>
-              ))}
-              <input
-                ref={inputRef}
-                type="text"
-                value={qInput}
-                placeholder={
-                  tokens.length > 0 ? '输入关键词' : '消息、图片文字、语音、文件、文章、账单'
-                }
-                aria-label="检索"
-                onInput={(e) => {
-                  setQInput(e.currentTarget.value);
-                  setSelected(null);
-                  setPreviewClosed(false);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Backspace' && !qInput && tokens.length > 0) {
-                    tokens[tokens.length - 1].remove();
-                    setSelected(null);
-                  }
-                }}
-              />
-
-              {isActive && (
-                <>
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    aria-label="清空"
-                    title="清空"
-                    onClick={clearAll}
-                  >
-                    <X size={16} strokeWidth={1.6} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn hm"
-                    aria-label="保存检索"
-                    title="保存检索"
-                    onClick={() => void handleSaveSearch()}
-                  >
-                    <Bookmark size={17} strokeWidth={1.6} aria-hidden="true" />
-                  </button>
-                  <button
-                    ref={filterBtnRef}
-                    type="button"
-                    class={`btn ${filterOpen ? 'btn-jade' : 'btn-ghost'}`}
-                    aria-expanded={filterOpen}
-                    onClick={() => {
-                      if (filterOpen) closeFilter(true);
-                      else setFilterOpen(true);
-                    }}
-                  >
-                    <ListFilter size={15} strokeWidth={1.6} aria-hidden="true" />
-                    <span>筛选</span>
-                  </button>
-                </>
-              )}
-            </div>
-
-            {isActive && (
-              <div class="cap gl scp">
-                <div class="segscroll">
-                  <SegmentedControl
-                    items={scopeItems}
-                    value={effectiveScope}
+          <span className={`fade${isActive ? ' tall' : ''}`} aria-hidden="true" />
+          <div className="fh">
+            <div className="sbar">
+              <div className="row">
+                <div className="grow">
+                  <Field
+                    value={qInput}
                     onChange={(v) => {
-                      setScope(v);
+                      setQInput(v);
                       setSelected(null);
                       setPreviewClosed(false);
-                      if (scrollRef.current) scrollRef.current.scrollTop = 0;
                     }}
-                    ariaLabel="检索范围"
+                    onClear={clearAll}
+                    onKeyDown={handleFieldKeyDown}
+                    placeholder={placeholder}
+                    label="检索"
+                    focus={inputRef}
+                    className="grow"
+                  >
+                    {tokens.map((t) => (
+                      <button
+                        key={t.key}
+                        type="button"
+                        className="tok"
+                        aria-label={`移除 ${t.label}`}
+                        onClick={t.remove}
+                      >
+                        {t.label}
+                        <svg className="i xs" viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="m7 7 10 10M17 7 7 17" />
+                        </svg>
+                      </button>
+                    ))}
+                  </Field>
+                </div>
+
+                {isActive && (
+                  <Toolbar
+                    items={toolbarItems}
+                    label="筛选"
+                    width={780}
+                    open={filterOpen}
+                    onOpen={setFilterOpen}
+                  >
+                    <div className="fcols">
+                      <section className="kind">
+                        <h3>类型</h3>
+                        {kindFacetList.map((f) => {
+                          const on = kind === f.key;
+                          return (
+                            <button
+                              key={f.key}
+                              type="button"
+                              className={`fopt${on ? ' on' : ''}${f.count || on ? '' : ' nil'}`}
+                              aria-pressed={on}
+                              onClick={() => {
+                                setKind(on ? null : f.key);
+                                setSelected(null);
+                              }}
+                            >
+                              <span className="truncate">{f.label}</span>
+                              <em>{f.count}</em>
+                            </button>
+                          );
+                        })}
+                      </section>
+
+                      <section className="room">
+                        <h3>会话</h3>
+                        {roomFacetList.map((f) => {
+                          const on = room === f.key;
+                          return (
+                            <button
+                              key={f.key}
+                              type="button"
+                              className={`fopt${on ? ' on' : ''}${f.count || on ? '' : ' nil'}`}
+                              aria-pressed={on}
+                              onClick={() => {
+                                setRoom(on ? null : f.key);
+                                setSelected(null);
+                              }}
+                            >
+                              <span className="truncate">{f.label}</span>
+                              <em>{f.count}</em>
+                            </button>
+                          );
+                        })}
+                      </section>
+
+                      <section className="sender">
+                        <h3>发送人</h3>
+                        {senderFacetList.map((f) => {
+                          const on = sender === f.key;
+                          return (
+                            <button
+                              key={f.key}
+                              type="button"
+                              className={`fopt${on ? ' on' : ''}${f.count || on ? '' : ' nil'}`}
+                              aria-pressed={on}
+                              onClick={() => {
+                                setSender(on ? null : f.key);
+                                setSelected(null);
+                              }}
+                            >
+                              <span className="truncate">{f.label}</span>
+                              <em>{f.count}</em>
+                            </button>
+                          );
+                        })}
+                      </section>
+
+                      <section className="dcol">
+                        <div className="row">
+                          <h3 className="grow">{rangeLabel}</h3>
+                          {fromDate && (
+                            <button
+                              type="button"
+                              className="txb go"
+                              onClick={() => {
+                                setFromDate('');
+                                setToDate('');
+                              }}
+                            >
+                              清除
+                            </button>
+                          )}
+                        </div>
+                        <Calendar
+                          months={calendarMonths}
+                          from={fromDate}
+                          to={toDate}
+                          onRange={(r) => {
+                            setFromDate(r.from);
+                            setToDate(r.to);
+                            setMonth(null);
+                            setSelected(null);
+                          }}
+                        />
+                      </section>
+                    </div>
+                  </Toolbar>
+                )}
+              </div>
+
+              {isActive && (
+                <div className="scp">
+                  <Tabs
+                    items={scopeItems}
+                    value={effectiveScope}
+                    onPick={(v) => {
+                      setScope(v as SearchScope);
+                      setSelected(null);
+                      setPreviewClosed(false);
+                    }}
+                    label="检索范围"
+                    fill={!slim}
+                    small={low}
                   />
                 </div>
-              </div>
-            )}
-
-            {filterOpen && isActive && (
-              <div
-                class="popover pop-in fpanel"
-                role="dialog"
-                aria-label="筛选"
-                style={{ transformOrigin: 'right top' }}
-              >
-                <div class="fcols">
-                  <section>
-                    <h3>类型</h3>
-                    {kindFacetList.length === 0 ? (
-                      <p class="micro" style={{ padding: '6px 10px' }}>
-                        暂无类型
-                      </p>
-                    ) : (
-                      kindFacetList.map((it) => {
-                        const on = kind === it.key;
-                        const nil = it.count === 0 && !on;
-                        return (
-                          <button
-                            key={it.key}
-                            type="button"
-                            class={`fopt ${on ? 'on' : ''} ${nil ? 'nil' : ''}`.trim()}
-                            aria-pressed={on}
-                            onClick={() => {
-                              setKind(on ? null : it.key);
-                              setSelected(null);
-                            }}
-                          >
-                            <span class="truncate">{it.label}</span>
-                            <em>{it.count}</em>
-                          </button>
-                        );
-                      })
-                    )}
-                  </section>
-
-                  <section>
-                    <h3>会话</h3>
-                    {roomFacetList.length === 0 ? (
-                      <p class="micro" style={{ padding: '6px 10px' }}>
-                        暂无会话
-                      </p>
-                    ) : (
-                      roomFacetList.map((it) => {
-                        const on = room === it.key;
-                        const nil = it.count === 0 && !on;
-                        return (
-                          <button
-                            key={it.key}
-                            type="button"
-                            class={`fopt ${on ? 'on' : ''} ${nil ? 'nil' : ''}`.trim()}
-                            aria-pressed={on}
-                            onClick={() => {
-                              setRoom(on ? null : it.key);
-                              setSelected(null);
-                            }}
-                          >
-                            <span class="truncate">{it.label}</span>
-                            <em>{it.count}</em>
-                          </button>
-                        );
-                      })
-                    )}
-                  </section>
-
-                  <section>
-                    <h3>发送人</h3>
-                    {senderFacetList.length === 0 ? (
-                      <p class="micro" style={{ padding: '6px 10px' }}>
-                        暂无发送人
-                      </p>
-                    ) : (
-                      senderFacetList.map((it) => {
-                        const on = sender === it.key;
-                        const nil = it.count === 0 && !on;
-                        return (
-                          <button
-                            key={it.key}
-                            type="button"
-                            class={`fopt ${on ? 'on' : ''} ${nil ? 'nil' : ''}`.trim()}
-                            aria-pressed={on}
-                            onClick={() => {
-                              setSender(on ? null : it.key);
-                              setSelected(null);
-                            }}
-                          >
-                            <span class="truncate">{it.label}</span>
-                            <em>{it.count}</em>
-                          </button>
-                        );
-                      })
-                    )}
-                  </section>
-
-                  <section>
-                    <h3>日期</h3>
-                    <label style={{ display: 'block', padding: '2px 10px' }}>
-                      <span class="micro" style={{ display: 'block', marginBottom: '3px' }}>
-                        从
-                      </span>
-                      <input
-                        class="fld"
-                        type="date"
-                        value={fromDate}
-                        style={{
-                          padding: '7px 10px',
-                          color: fromDate ? 'var(--ink)' : 'var(--faint)',
-                        }}
-                        onInput={(e) => {
-                          setFromDate(e.currentTarget.value);
-                          setMonth(null);
-                          setSelected(null);
-                        }}
-                      />
-                    </label>
-                    <label style={{ display: 'block', padding: '8px 10px 2px' }}>
-                      <span class="micro" style={{ display: 'block', marginBottom: '3px' }}>
-                        到
-                      </span>
-                      <input
-                        class="fld"
-                        type="date"
-                        value={toDate}
-                        style={{
-                          padding: '7px 10px',
-                          color: toDate ? 'var(--ink)' : 'var(--faint)',
-                        }}
-                        onInput={(e) => {
-                          setToDate(e.currentTarget.value);
-                          setMonth(null);
-                          setSelected(null);
-                        }}
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      class="row bare"
-                      role="switch"
-                      aria-checked={hasImage}
-                      style={{
-                        width: '100%',
-                        justifyContent: 'space-between',
-                        marginTop: '10px',
-                        padding: '8px 10px',
-                      }}
-                      onClick={() => {
-                        setHasImage((v) => !v);
-                        setSelected(null);
-                      }}
-                    >
-                      <span style={{ fontSize: '13.5px', color: 'var(--ink)' }}>仅含图片</span>
-                      <span class="switch-pill" aria-checked={hasImage} />
-                    </button>
-                  </section>
-                </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </main>
 
         <SearchPreviewPane
           target={effectivePreview}
+          nar={nar}
+          onClose={() => setPreviewClosed(true)}
+          onOpenViewer={onOpenViewer}
           roomAvatars={roomAvatars}
-          onClose={() => {
-            setPreviewClosed(true);
-            setSelected(null);
-          }}
-          onOpenLightbox={onOpenLightbox}
         />
-
-        {filterOpen && isActive && (
-          <div class="veil" style={{ zIndex: 42 }} onClick={() => closeFilter(true)} />
-        )}
       </div>
-    </div>
+    </Page>
   );
 }

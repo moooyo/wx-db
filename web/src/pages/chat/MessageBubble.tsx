@@ -1,34 +1,35 @@
-import { useRef } from 'preact/hooks';
-import { MoreHorizontal } from 'lucide-preact';
+import { useMemo, useRef, type PointerEvent } from 'react';
+import { MoreButton, type At } from '../../glass/ui';
 import { fmtTime, parseJsonSafe } from '../../lib/api';
 import type {
-  AnchorRect,
   AttachmentRow,
   ForwardItem,
   LightboxMedia,
   WebMessageRow,
 } from '../../lib/ui-types';
-import { Avatar } from '../../components/Motion';
+import { Avatar } from '../../components/Common';
 import { RichMessageBody } from '../../components/RichMessages';
 
 export interface MessageBubbleProps {
   message: WebMessageRow;
   roomId: string;
   roomKind: string;
-  /** True when this message starts a new sender burst (shows avatar/name in groups). */
+  hasSenderFilter: boolean;
   isFirstInGroup: boolean;
   isFlashing: boolean;
   isOcrOpen: boolean;
   onToggleOcr: (key: string) => void;
-  onOpenLightbox: (media: LightboxMedia) => void;
-  onOpenProfile: (handle: string, rect: AnchorRect) => void;
-  onOpenRoomProfile?: (rect: AnchorRect) => void;
-  onOpenMenu: (msg: WebMessageRow, rect: AnchorRect) => void;
-  onOpenDetail: (msg: WebMessageRow, rect: AnchorRect) => void;
+  onOpenViewer: (media: LightboxMedia) => void;
+  onOpenProfile: (handle: string, anchor: At) => void;
+  onOpenRoomProfile?: (anchor: At) => void;
+  onOpenMenu: (msg: WebMessageRow, anchor: At) => void;
+  onCopy: (msg: WebMessageRow) => void;
+  onOpenNote: (msg: WebMessageRow, anchor: At) => void;
+  onOnlySender: (msg: WebMessageRow) => void;
   onOpenForward: (
     title: string,
     items: ForwardItem[],
-    rect: AnchorRect,
+    anchor: At,
     attachments: AttachmentRow[],
     messageId: number
   ) => void;
@@ -39,19 +40,22 @@ export function MessageBubble({
   message: m,
   roomId,
   roomKind,
+  hasSenderFilter,
   isFirstInGroup,
   isFlashing,
   isOcrOpen,
   onToggleOcr,
-  onOpenLightbox,
+  onOpenViewer,
   onOpenProfile,
   onOpenRoomProfile,
   onOpenMenu,
-  onOpenDetail,
+  onCopy,
+  onOpenNote,
+  onOnlySender,
   onOpenForward,
   onJumpToMessage,
 }: MessageBubbleProps) {
-  const tags = parseJsonSafe<string[]>(m.tags_json, []);
+  const tags = useMemo(() => parseJsonSafe<string[]>(m.tags_json, []), [m.tags_json]);
   const hasAnnotations = Boolean(m.note || tags.length > 0);
   const lastAnnoRef = useRef<{ note: string | null; tags: string[] }>({
     note: m.note,
@@ -61,12 +65,43 @@ export function MessageBubble({
     lastAnnoRef.current = { note: m.note, tags };
   }
 
+  // Long-press touch opens the context menu (spec/01-chat.md)
+  const lpTimerRef = useRef<number | null>(null);
+  const lpOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const clearLongPress = () => {
+    if (lpTimerRef.current !== null) {
+      window.clearTimeout(lpTimerRef.current);
+      lpTimerRef.current = null;
+    }
+    lpOriginRef.current = null;
+  };
+
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') return;
+    const x = e.clientX;
+    const y = e.clientY;
+    lpOriginRef.current = { x, y };
+    lpTimerRef.current = window.setTimeout(() => {
+      lpTimerRef.current = null;
+      onOpenMenu(m, { x, y });
+    }, 520);
+  };
+
+  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const o = lpOriginRef.current;
+    if (!o) return;
+    if (Math.hypot(e.clientX - o.x, e.clientY - o.y) > 8) {
+      clearLongPress();
+    }
+  };
+
   // System messages
   if (m.msg_type === 10000 || m.msg_type === 10002 || m.rich?.kind === 'system') {
     const sysText = (m.rich?.kind === 'system' ? m.rich.text : m.text) || '';
     if (!sysText) return null;
     return (
-      <p class="sys" data-msg-id={m.id}>
+      <p className="sys" data-msg-id={m.id}>
         {sysText}
       </p>
     );
@@ -78,36 +113,44 @@ export function MessageBubble({
   const showAvatar = showFaces && !m.outgoing && isFirstInGroup;
   const showGap = showFaces && !m.outgoing && !isFirstInGroup;
   const showSenderName = isGroup && !m.outgoing && isFirstInGroup;
-
   const displayAnno = hasAnnotations ? { note: m.note, tags } : lastAnnoRef.current;
+
+  const moreItems: Array<{ n: string; go: (at: At) => void }> = [
+    { n: '复制', go: () => onCopy(m) },
+    { n: '备注与标签', go: (anchor) => onOpenNote(m, anchor) },
+  ];
+  if (isGroup && !m.outgoing && !hasSenderFilter) {
+    moreItems.push({
+      n: `只看${m.sender_name || m.sender}`,
+      go: () => onOnlySender(m),
+    });
+  }
 
   return (
     <div
       data-msg-id={m.id}
-      class={`msg-row ${m.outgoing ? 'outgoing' : 'incoming'} ${isFirstInGroup ? 'f' : ''} ${
-        m.recalled ? 'recalled' : ''
-      } ${isFlashing ? 'flash' : ''}`}
+      className={`msg-row ${m.outgoing ? 'outgoing' : 'incoming'}${isFirstInGroup ? ' f' : ''}${
+        m.recalled ? ' recalled' : ''
+      }${isFlashing ? ' flash' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
-        onOpenMenu(m, {
-          top: e.clientY,
-          bottom: e.clientY,
-          left: e.clientX,
-          right: e.clientX,
-          width: 0,
-          height: 0,
-        });
+        onOpenMenu(m, { x: e.clientX, y: e.clientY });
       }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={clearLongPress}
+      onPointerCancel={clearLongPress}
     >
       {showAvatar && (
         <button
           type="button"
-          class="msg-avatar-btn"
-          aria-label={`查看 ${m.sender_name || m.sender} 的资料`}
+          className="msg-avatar-btn"
+          aria-label={`查看${m.sender_name || m.sender}的资料`}
           onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (isBiz && onOpenRoomProfile) onOpenRoomProfile(rect);
-            else onOpenProfile(m.sender, rect);
+            const r = e.currentTarget.getBoundingClientRect();
+            const anchor = { x: r.left, y: r.top, w: r.width, h: r.height };
+            if (isBiz && onOpenRoomProfile) onOpenRoomProfile(anchor);
+            else onOpenProfile(m.sender, anchor);
           }}
         >
           <Avatar
@@ -118,13 +161,11 @@ export function MessageBubble({
           />
         </button>
       )}
-      {showGap && <span class="msg-gap" aria-hidden="true" />}
+      {showGap && <span className="msg-gap" aria-hidden="true" />}
 
-      <div class="msg-body">
+      <div className="msg-body">
         {showSenderName && (
-          <div class="msg-head">
-            <span class="msg-sender">{m.sender_name || m.sender}</span>
-          </div>
+          <span className="msg-sender">{m.sender_name || m.sender}</span>
         )}
 
         <RichMessageBody
@@ -132,46 +173,39 @@ export function MessageBubble({
           roomId={roomId}
           isOcrOpen={isOcrOpen}
           onToggleOcr={onToggleOcr}
-          onOpenLightbox={onOpenLightbox}
+          onOpenViewer={onOpenViewer}
           onOpenForward={onOpenForward}
           onOpenProfile={onOpenProfile}
           onJumpToMessage={onJumpToMessage}
         />
 
-        <div class={`exp ${hasAnnotations ? 'on' : ''}`}>
+        <div className={`exp${hasAnnotations ? ' on' : ''}`}>
           <div>
             {(displayAnno.note || displayAnno.tags.length > 0) && (
-              <div class="msg-annotations">
-                <button
-                  type="button"
-                  class="msg-note-btn"
-                  aria-label="编辑备注与标签"
-                  onClick={(e) => onOpenDetail(m, e.currentTarget.getBoundingClientRect())}
-                >
-                  {displayAnno.note && <span class="chip">{displayAnno.note}</span>}
-                  {displayAnno.tags.map((t) => (
-                    <span key={t} class="chip jade">
-                      #{t}
-                    </span>
-                  ))}
-                </button>
-              </div>
+              <button
+                type="button"
+                className="bare row anno"
+                aria-label="编辑备注与标签"
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  onOpenNote(m, { x: r.left, y: r.top, w: r.width, h: r.height });
+                }}
+              >
+                {displayAnno.note && <span className="chip">{displayAnno.note}</span>}
+                {displayAnno.tags.map((t) => (
+                  <span key={t} className="chip tag">
+                    #{t}
+                  </span>
+                ))}
+              </button>
             )}
           </div>
         </div>
       </div>
 
-      <div class="msg-tools">
-        <span class="micro">{fmtTime(m.sent_ts)}</span>
-        <button
-          type="button"
-          class="icon-btn"
-          aria-label="更多"
-          title="更多"
-          onClick={(e) => onOpenMenu(m, e.currentTarget.getBoundingClientRect())}
-        >
-          <MoreHorizontal size={16} aria-hidden="true" />
-        </button>
+      <div className="msg-tools">
+        <span className="micro mono">{fmtTime(m.sent_ts)}</span>
+        <MoreButton label="更多" items={moreItems} />
       </div>
     </div>
   );

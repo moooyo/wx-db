@@ -1,4 +1,3 @@
-import { Music2 } from 'lucide-preact';
 import {
   blobUrl,
   extractUrlHost,
@@ -7,7 +6,7 @@ import {
   stripLinkCardPrefix,
 } from '../../lib/api';
 import type { MessageArticleRef, WebMessageRow } from '../../lib/ui-types';
-import { ARTICLE_STATE_CHIP } from '../Motion';
+import { ARTICLE_STATE_CHIP } from '../Common';
 
 export function MusicCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
@@ -17,100 +16,61 @@ export function MusicCard({ message: m }: { message: WebMessageRow }) {
 
   const inner = (
     <>
-      <span class="rm-vinyl-disc" aria-hidden="true">
-        <Music2 size={18} />
-      </span>
-      <span class="grow">
-        <b class="truncate" style={{ display: 'block', fontWeight: 600, color: 'var(--ink)' }}>
-          {title}
-        </b>
-        <span class="meta truncate" style={{ display: 'block' }}>
-          {artist}
-        </span>
+      <span className="rm-vinyl-disc" aria-hidden="true" />
+      <span className="grow">
+        <b className="truncate">{title}</b>
+        <span className="meta truncate">{artist}</span>
       </span>
     </>
   );
 
   if (musicUrl) {
     return (
-      <a href={musicUrl} target="_blank" rel="noopener noreferrer" class="rm-vinyl">
+      <a href={musicUrl} target="_blank" rel="noopener noreferrer" className="rm rm-vinyl">
         {inner}
       </a>
     );
   }
-  return (
-    <div class="rm-vinyl" style={{ cursor: 'default' }}>
-      {inner}
-    </div>
-  );
+  return <div className="rm rm-vinyl">{inner}</div>;
 }
 
 export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
   const arts: MessageArticleRef[] = m.articles || [];
+
   if (arts.length > 1) {
     const hero = arts[0];
     const rest = arts.slice(1);
-    const heroSt = ARTICLE_STATE_CHIP[hero.capture_state] || null;
     return (
-      <div class="rm-digest">
+      <div className="rm rm-digest">
         <button
           type="button"
-          class="rm-digest-hero"
+          className="bare"
           onClick={() => navigate(`/articles/${hero.article_id}`)}
         >
           {hero.cover_sha256 && (
-            <img
-              class="rm-digest-cover"
-              src={blobUrl(hero.cover_sha256, { thumb: 480 })}
-              alt=""
-              loading="lazy"
-            />
+            <img src={blobUrl(hero.cover_sha256, { thumb: 480 })} alt="" loading="lazy" />
           )}
-          <div class="rm-digest-hero-body">
-            {(!hero.cover_sha256 || heroSt) && (
-              <div class="row" style={{ justifyContent: 'space-between' }}>
-                {!hero.cover_sha256 && (
-                  <span class="rm-digest-pub">
-                    {hero.publisher_name || '公众号'} · {arts.length} 篇
-                  </span>
-                )}
-                {heroSt && <span class={heroSt.cls}>{heroSt.label}</span>}
-              </div>
-            )}
-            <span class="rm-digest-title">{hero.title || '头条文章'}</span>
-          </div>
+          <b>{hero.title || '头条文章'}</b>
         </button>
-        <div class="rm-digest-list">
-          {rest.map((art) => {
-            const st = ARTICLE_STATE_CHIP[art.capture_state] || null;
-            return (
-              <button
-                key={`${art.article_id}-${art.item_index}`}
-                type="button"
-                class="rm-digest-item"
-                onClick={() => navigate(`/articles/${art.article_id}`)}
-              >
-                <span class="rm-digest-item-title">
-                  {art.title || art.canonical_url}
-                  {st && (
-                    <span class={st.cls} style={{ marginLeft: '6px', fontSize: '12px' }}>
-                      {st.label}
-                    </span>
-                  )}
-                </span>
-                {art.cover_sha256 && (
-                  <img
-                    class="rm-digest-thumb"
-                    src={blobUrl(art.cover_sha256, { thumb: 240 })}
-                    alt=""
-                    loading="lazy"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
+        {rest.map((art) => (
+          <button
+            key={`${art.article_id}-${art.item_index}`}
+            type="button"
+            className="bare rm-digest-item"
+            onClick={() => navigate(`/articles/${art.article_id}`)}
+          >
+            <span className="grow">{art.title || art.canonical_url}</span>
+            {art.cover_sha256 && (
+              <img
+                className="thumb"
+                src={blobUrl(art.cover_sha256, { thumb: 240 })}
+                alt=""
+                loading="lazy"
+              />
+            )}
+          </button>
+        ))}
       </div>
     );
   }
@@ -129,39 +89,26 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
 
   const body = (
     <>
-      <span class="row" style={{ alignItems: 'flex-start', gap: '12px' }}>
-        <span class="grow" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-          <b class="t2" style={{ fontWeight: 600, lineHeight: 1.45, color: 'var(--ink)' }}>
-            {cardTitle}
-          </b>
-          {cardDigest && (
-            <span class="meta t2" style={{ display: '-webkit-box' }}>
-              {cardDigest}
-            </span>
-          )}
+      <span className="row top">
+        <span className="grow">
+          <b className="t2">{cardTitle}</b>
+          {cardDigest && <span className="meta t2">{cardDigest}</span>}
         </span>
         {single?.cover_sha256 && (
           <img
             src={blobUrl(single.cover_sha256, { thumb: 240 })}
             alt=""
             loading="lazy"
-            style={{
-              width: '52px',
-              height: '52px',
-              borderRadius: '6px',
-              objectFit: 'cover',
-              flex: 'none',
-              background: 'var(--fill)',
-            }}
+            className="thumb"
           />
         )}
       </span>
-      <span class="row micro" style={{ justifyContent: 'space-between' }}>
-        <span class="truncate">{cardSource}</span>
+      <span className="row micro ends">
+        <span className="truncate">{cardSource}</span>
         {st ? (
-          <span class={st.cls}>{st.label}</span>
+          <span className={st.cls}>{st.label}</span>
         ) : single && single.capture_state === 'complete' ? (
-          <span class="chip">已离线</span>
+          <span>已保存</span>
         ) : null}
       </span>
     </>
@@ -171,7 +118,7 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
     return (
       <button
         type="button"
-        class="rm-article"
+        className="rm rm-article"
         onClick={() => navigate(`/articles/${single.article_id}`)}
       >
         {body}
@@ -180,14 +127,10 @@ export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
   }
   if (externalUrl) {
     return (
-      <a href={externalUrl} target="_blank" rel="noopener noreferrer" class="rm-article">
+      <a href={externalUrl} target="_blank" rel="noopener noreferrer" className="rm rm-article">
         {body}
       </a>
     );
   }
-  return (
-    <div class="rm-article" style={{ cursor: 'default' }}>
-      {body}
-    </div>
-  );
+  return <div className="rm rm-article">{body}</div>;
 }

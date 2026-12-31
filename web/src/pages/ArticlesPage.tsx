@@ -1,7 +1,20 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ChevronLeft, Download, Tag } from 'lucide-preact';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  apiFetch,
+  Action,
+  Button,
+  Dialog,
+  Page,
+  Popup,
+  Tabs,
+  Toolbar,
+  at,
+  fail,
+  say,
+  type At,
+  type Tool,
+} from '../glass/ui';
+import {
+  ApiError,
   apiJson,
   apiPost,
   blobUrl,
@@ -18,27 +31,21 @@ import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/
 import { queryClient, useQuery } from '../lib/query';
 import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
-  AnchorRect,
   ArticleDetailResponse,
   ArticleHit,
   ArticleImportResponse,
   ArticleSearchResponse,
-  ShowToastFn,
 } from '../lib/ui-types';
-import {
-  ARTICLE_STATE_CHIP,
-  Avatar,
-  InfiniteScrollFooter,
-  LoadingState,
-  SegmentedControl,
-} from '../components/Motion';
-import { MessageDetailPopover } from '../components/overlays/MessageDetailPopover';
-import { Popover } from '../components/overlays/Primitives';
+import { ARTICLE_STATE_CHIP, Avatar, InfiniteSentinel } from '../components/Common';
+import { Note } from '../components/Note';
+import { Skeleton } from '../components/Skeleton';
+import { Status } from '../components/Status';
 
 export interface ArticlesPageProps {
   articleId: number | null;
   stateParam: string | null;
-  showToast: ShowToastFn;
+  onRetryLink: () => void;
+  isOffline: boolean;
 }
 
 type ArticleFilter = 'all' | 'ok' | 'todo' | 'del';
@@ -77,7 +84,8 @@ function estimateReadMinutes(html: string | null | undefined): number {
 export function ArticlesPage({
   articleId,
   stateParam,
-  showToast,
+  onRetryLink,
+  isOffline,
 }: ArticlesPageProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -85,26 +93,29 @@ export function ArticlesPage({
   const ringRef = useRef<SVGCircleElement>(null);
   const minsRef = useRef<HTMLSpanElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const xhrRef = useRef<XMLHttpRequest | null>(null);
 
   const mem =
     !articleId && !stateParam ? getPageState<ArticlesMemState>('articles:state') : undefined;
 
-  const initialFilter: ArticleFilter = parseStateParam(stateParam) ?? mem?.filter ?? 'all';
-
-  const [filter, setFilter] = useState<ArticleFilter>(initialFilter);
+  const [filter, setFilter] = useState<ArticleFilter>(
+    parseStateParam(stateParam) ?? mem?.filter ?? 'all'
+  );
   const [selectedId, setSelectedId] = useState<number | null>(
     articleId ?? mem?.selectedId ?? null
   );
   const [mobileReading, setMobileReading] = useState<boolean>(Boolean(articleId));
   const [past, setPast] = useState(false);
 
-  const [annAnchor, setAnnAnchor] = useState<AnchorRect | null>(null);
+  const [notePop, setNotePop] = useState<{ at: At; align: 'start' | 'end' } | null>(null);
 
   const [queuedMap, setQueuedMap] = useState<Record<number, boolean>>({});
+  const [justQueuedId, setJustQueuedId] = useState<number | null>(null);
   const [impOpen, setImpOpen] = useState(false);
   const [impBusy, setImpBusy] = useState(false);
-  const [impFileName, setImpFileName] = useState<string>('');
-  const [impPct, setImpPct] = useState<number>(0);
+  const [impFileName, setImpFileName] = useState('');
+  const [impPct, setImpPct] = useState(0);
+  const [impErr, setImpErr] = useState('');
 
   const isPhone = useCallback(() => {
     const w =
@@ -117,12 +128,17 @@ export function ArticlesPage({
   const filterRef = useRef(filter);
   filterRef.current = filter;
 
-  // Sync restored pageMemory filter to URL on mount if needed.
   useEffect(() => {
     if (!articleId && !stateParam && mem?.filter && mem.filter !== 'all') {
       navigate(buildArticlesUrl(null, mem.filter), { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      xhrRef.current?.abort();
+    };
   }, []);
 
   const prevStateParamRef = useRef<string | null>(stateParam);
@@ -158,9 +174,7 @@ export function ArticlesPage({
     savePageState<ArticlesMemState>('articles:state', { filter, selectedId });
   }, [filter, selectedId]);
 
-  // Article list via `/api/articles/search` (supports `state=complete|todo|deleted`)
   const stateQuery = filterToStateParam(filter);
-
   const listKey = `/api/articles/search${qs({ state: stateQuery, limit: 60 })}`;
   const articlesFeed = useInfiniteQuery<ArticleSearchResponse, ArticleHit, string>({
     key: listKey,
@@ -207,19 +221,22 @@ export function ArticlesPage({
         navigate(buildArticlesUrl(nextId, filter), { replace: true });
       }
     } else if (!phone && articleId == null) {
-      // Desktop restored selectedId while URL is `/articles` — keep URL in sync.
       selfNavRef.current = selectedId;
       navigate(buildArticlesUrl(selectedId, filter), { replace: true });
     }
   }, [articlesFeed.loading, articles, selectedId, filter, mobileReading, articleId, isPhone]);
 
   const detailUrl = selectedId != null ? `/api/articles/${selectedId}` : null;
-  const { data: rawDetail, loading: detailLoading } = useQuery<ArticleDetailResponse>(
+  const {
+    data: rawDetail,
+    loading: detailLoading,
+    error: detailError,
+  } = useQuery<ArticleDetailResponse>(
     detailUrl,
     (signal) => apiJson<ArticleDetailResponse>(detailUrl!, { signal }),
     { staleTimeMs: 30_000, keepPreviousData: true }
   );
-  const detail = selectedId != null ? rawDetail : undefined;
+  const detail = selectedId != null && rawDetail?.id === selectedId ? rawDetail : undefined;
 
   const noteText = detail?.note || '';
   const tagList = useMemo(
@@ -227,11 +244,9 @@ export function ArticlesPage({
     [detail?.tags_json]
   );
 
-  const closeAnn = useCallback(() => setAnnAnchor(null), []);
-
   const detailId = detail?.id ?? null;
-  const handleAnnSaved = useCallback(
-    ({ note, tags }: { note: string | null; tags: string[] }) => {
+  const handleNoteSaved = useCallback(
+    (note: string | null, tags: string[]) => {
       if (detailId == null) return;
       const tagsJson = tags.length ? JSON.stringify(tags) : null;
       const key = `/api/articles/${detailId}`;
@@ -254,11 +269,8 @@ export function ArticlesPage({
     for (const a of articles) {
       const label = a.published_ts ? fmtMonthLabel(fmtMonthKey(a.published_ts)) : '未注明日期';
       const last = out[out.length - 1];
-      if (!last || last.label !== label) {
-        out.push({ label, items: [a] });
-      } else {
-        last.items.push(a);
-      }
+      if (!last || last.label !== label) out.push({ label, items: [a] });
+      else last.items.push(a);
     }
     return out;
   }, [articles]);
@@ -273,10 +285,12 @@ export function ArticlesPage({
     if (ry > 0 && scrRef.current) scrRef.current.scrollTop = ry;
   }, []);
 
-  const totalMins = useMemo(
-    () => estimateReadMinutes(detail?.safe_html),
-    [detail?.safe_html]
-  );
+  const hasBody =
+    Boolean(detail?.safe_html?.trim()) &&
+    detail?.capture_state !== 'pending' &&
+    detail?.capture_state !== 'blocked' &&
+    detail?.capture_state !== 'failed';
+  const totalMins = useMemo(() => estimateReadMinutes(detail?.safe_html), [detail?.safe_html]);
 
   const prevSelectedIdRef = useRef<number | null>(selectedId);
   useEffect(() => {
@@ -285,6 +299,7 @@ export function ArticlesPage({
     prevSelectedIdRef.current = selectedId;
     if (switched) {
       setPast(false);
+      setJustQueuedId(null);
       if (scrRef.current) scrRef.current.scrollTop = 0;
       if (ringRef.current) ringRef.current.style.strokeDashoffset = '56.5';
     }
@@ -308,61 +323,116 @@ export function ArticlesPage({
     }
   };
 
-  const openArticle = (id: number, enterMobile = true) => {
-    explicitUrlIdRef.current = id;
-    setSelectedId(id);
-    setAnnAnchor(null);
-    if (enterMobile) setMobileReading(true);
-    selfNavRef.current = enterMobile ? null : id;
-    navigate(buildArticlesUrl(id, filter), { replace: true });
-  };
+  const openArticle = useCallback(
+    (id: number, enterMobile = true) => {
+      explicitUrlIdRef.current = id;
+      setSelectedId(id);
+      setNotePop(null);
+      setJustQueuedId(null);
+      if (enterMobile) setMobileReading(true);
+      selfNavRef.current = enterMobile ? null : id;
+      navigate(buildArticlesUrl(id, filter), { replace: true });
+    },
+    [filter]
+  );
 
-  const handleRetry = async () => {
+  // Per spec/04-articles.md: partial uses fetch-articles?partial_id={id}&async=1, blocked/failed uses /refetch
+  const handleRefetch = useCallback(async () => {
     if (!detail) return;
-    try {
-      await apiPost(`/api/articles/${detail.id}/refetch`);
-      setQueuedMap((prev) => ({ ...prev, [detail.id]: true }));
-      showToast('已加入抓取队列');
-    } catch {
-      showToast('重试失败', 'error');
+    const id = detail.id;
+    if (detail.capture_state === 'partial') {
+      try {
+        await apiPost(`/api/admin/maintenance/fetch-articles?partial_id=${id}&async=1`);
+        setQueuedMap((prev) => ({ ...prev, [id]: true }));
+        setJustQueuedId(id);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          fail('正在补其他文章的图', () => void handleRefetch());
+        } else {
+          fail('没有加入队列', () => void handleRefetch());
+        }
+        throw err;
+      }
+      return;
     }
-  };
-
-  const uploadMhtmlFile = async (file: File) => {
-    if (impBusy) return;
-    setImpBusy(true);
-    setImpFileName(file.name);
-    setImpPct(20);
-    const tick = window.setInterval(() => {
-      setImpPct((p) => (p < 88 ? p + 12 : p));
-    }, 180);
     try {
-      const res = await apiFetch('/api/articles/import-mhtml', {
-        method: 'POST',
-        headers: { 'Content-Type': 'message/rfc822' },
-        body: file,
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const imported = (await res.json()) as ArticleImportResponse;
-      setImpPct(100);
-      queryClient.invalidate('/api/articles');
-      if (detail?.id) queryClient.invalidate(`/api/articles/${detail.id}`);
-      if (imported.article_id) openArticle(imported.article_id, true);
-      setImpOpen(false);
-      showToast('已导入');
-    } catch {
-      showToast('导入失败', 'error');
-    } finally {
-      window.clearInterval(tick);
-      setImpBusy(false);
-      setImpPct(0);
+      await apiPost(`/api/articles/${id}/refetch`);
+      setQueuedMap((prev) => ({ ...prev, [id]: true }));
+      setJustQueuedId(id);
+    } catch (err) {
+      fail('没有加入队列', () => void handleRefetch());
+      throw err;
     }
-  };
+  }, [detail]);
 
+  // Real upload progress via XMLHttpRequest per spec/04-articles.md
+  const uploadMhtmlFile = useCallback(
+    (file: File) => {
+      if (impBusy) return;
+      setImpBusy(true);
+      setImpErr('');
+      setImpFileName(file.name);
+      setImpPct(4);
+
+      const xhr = new XMLHttpRequest();
+      xhrRef.current = xhr;
+      xhr.open('POST', '/api/articles/import-mhtml', true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', 'message/rfc822');
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          setImpPct(Math.max(4, Math.min(95, Math.round((ev.loaded / ev.total) * 95))));
+        }
+      };
+
+      xhr.onload = () => {
+        xhrRef.current = null;
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const imported = JSON.parse(xhr.responseText) as ArticleImportResponse;
+            setImpPct(100);
+            setImpBusy(false);
+            setImpOpen(false);
+            queryClient.invalidate('/api/articles');
+            if (detail?.id) queryClient.invalidate(`/api/articles/${detail.id}`);
+            if (imported.article_id) openArticle(imported.article_id, true);
+            say('已导入');
+          } catch {
+            setImpBusy(false);
+            setImpPct(0);
+            setImpErr('返回内容格式异常，请重试');
+          }
+        } else {
+          setImpBusy(false);
+          setImpPct(0);
+          setImpErr((xhr.responseText || '').trim() || `导入失败（HTTP ${xhr.status}）`);
+        }
+      };
+
+      xhr.onerror = () => {
+        xhrRef.current = null;
+        setImpBusy(false);
+        setImpPct(0);
+        setImpErr('连不上服务器，请稍后重试');
+      };
+
+      xhr.onabort = () => {
+        xhrRef.current = null;
+        setImpBusy(false);
+        setImpPct(0);
+      };
+
+      xhr.send(file);
+    },
+    [impBusy, detail?.id, openArticle]
+  );
+
+  // Per spec/04-articles.md exact status banner copy & actions
   const notice = useMemo(() => {
     if (!detail) return null;
     const s = detail.capture_state;
-    const queued = Boolean(queuedMap[detail.id]);
+    const queued = Boolean(queuedMap[detail.id]) && justQueuedId !== detail.id;
     const missing = detail.missing_images || 0;
     if (s === 'blocked') {
       return {
@@ -374,14 +444,19 @@ export function ArticlesPage({
     }
     if (s === 'failed') {
       return {
-        text: detail.failure_reason || '未能抓取正文，可重试或导入离线网页',
+        text: detail.failure_reason || '未能抓取正文',
         canRetry: true,
         canImport: true,
         queued,
       };
     }
     if (s === 'pending') {
-      return { text: '等待抓取', canRetry: true, canImport: false, queued };
+      return {
+        text: '已在抓取队列，稍后自动保存',
+        canRetry: false,
+        canImport: false,
+        queued: false,
+      };
     }
     if (s === 'partial') {
       return {
@@ -392,70 +467,81 @@ export function ArticlesPage({
       };
     }
     if (s === 'deleted') {
-      const hasOfflineCopy = Boolean(detail.safe_html?.trim());
       return {
-        text: hasOfflineCopy
-          ? '原文已被发布者删除，这里是离线副本'
-          : '原文已被发布者删除，未保存离线副本',
+        text: hasBody
+          ? '原文已被发布者删除，这里是保存下来的副本'
+          : '原文已被发布者删除，没有保存下来',
         canRetry: false,
-        canImport: !hasOfflineCopy,
+        canImport: !hasBody,
         queued: false,
       };
     }
     return null;
-  }, [detail, queuedMap]);
+  }, [detail, queuedMap, justQueuedId, hasBody]);
 
-  const hasBody = Boolean(
-    detail &&
-      !['pending', 'blocked', 'failed'].includes(detail.capture_state) &&
-      detail.safe_html?.trim()
-  );
   const pubRoomRef = detail?.refs?.find((r) => r.room_id === detail.publisher_id);
   const shareRefs = (detail?.refs || []).filter((r) => r.room_id !== detail?.publisher_id);
   const safeCanonicalUrl = safeHttpUrl(detail?.canonical_url);
 
+  const tools: Tool[] = useMemo(() => {
+    const out: Tool[] = [];
+    if (safeCanonicalUrl) {
+      out.push({
+        text: '原文',
+        label: '查看原文',
+        onPress: () => window.open(safeCanonicalUrl, '_blank', 'noopener,noreferrer'),
+      });
+    }
+    out.push({
+      icon: 'tag',
+      label: '备注与标签',
+      onPress: (e) => setNotePop({ at: at(e), align: 'end' }),
+    });
+    return out;
+  }, [safeCanonicalUrl]);
+
+  const openImportDialog = () => {
+    setNotePop(null);
+    setImpErr('');
+    setImpOpen(true);
+  };
+
   return (
-    <div
+    <Page
       ref={rootRef}
-      class={`wx ${mobileReading ? 'in' : ''}`}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          setImpOpen(false);
-          setAnnAnchor(null);
-        } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          navigate('/search');
-        }
-      }}
+      className={mobileReading ? 'in' : undefined}
       onDragOver={(e) => {
         if (!e.dataTransfer?.types?.includes('Files')) return;
         e.preventDefault();
-        if (!impOpen) setImpOpen(true);
+        if (!impOpen) openImportDialog();
       }}
       onDrop={(e) => {
         if (!e.dataTransfer?.types?.includes('Files')) return;
         e.preventDefault();
         const file = e.dataTransfer?.files?.[0];
-        if (file) void uploadMhtmlFile(file);
+        if (file) {
+          setImpOpen(true);
+          uploadMhtmlFile(file);
+        }
       }}
     >
-      <div class="stage">
-        <aside class="list w" aria-label="文章列表">
+      <div className="stage">
+        <aside className="list w" aria-label="文章列表">
           <div
             ref={listRef}
-            class="scr lscr"
+            className="scr lscr"
+            tabIndex={0}
+            aria-label="文章列表"
             onScroll={(e) => saveScroll('articles:list', e.currentTarget.scrollTop)}
           >
             {articlesFeed.loading && articles.length === 0 ? (
-              <LoadingState text="载入文章…" />
+              <Skeleton kind="items" />
             ) : groups.length === 0 ? (
-              <p class="empty">没有符合条件的文章</p>
+              <p className="empty">没有符合条件的文章</p>
             ) : (
               groups.map((g) => (
                 <div key={g.label}>
-                  <p class="micro" style={{ padding: '12px 12px 6px' }}>
-                    {g.label}
-                  </p>
+                  <p className="micro gh">{g.label}</p>
                   {g.items.map((a) => {
                     const chip = ARTICLE_STATE_CHIP[a.capture_state];
                     const isCur = a.id === selectedId;
@@ -463,24 +549,15 @@ export function ArticlesPage({
                       <button
                         key={a.id}
                         type="button"
-                        class={`aitem ${isCur ? 'on' : ''} ${a.cover_sha256 ? '' : 'nocover'}`}
+                        className={`aitem${isCur ? ' on' : ''}${a.cover_sha256 ? '' : ' nocover'}`}
                         aria-current={isCur ? 'true' : undefined}
                         onClick={() => openArticle(a.id, true)}
                       >
-                        <span style={{ minWidth: 0 }}>
-                          <b
-                            class="t2"
-                            style={{ fontWeight: 500, lineHeight: 1.45, fontSize: '14.5px' }}
-                          >
-                            {a.title || '未命名文章'}
-                          </b>
-                          <span class="row micro" style={{ marginTop: '5px' }}>
-                            <span class="truncate">{a.publisher_name || a.publisher_id}</span>
-                            {chip && (
-                              <span class={chip.cls} style={{ fontSize: '12px', flex: 'none' }}>
-                                {chip.label}
-                              </span>
-                            )}
+                        <span className="grow">
+                          <b className="t2">{a.title || '未命名文章'}</b>
+                          <span className="row micro">
+                            <span className="truncate">{a.publisher_name || a.publisher_id}</span>
+                            {chip && <span className={chip.cls}>{chip.label}</span>}
                           </span>
                         </span>
                         {a.cover_sha256 && (
@@ -496,69 +573,70 @@ export function ArticlesPage({
                 </div>
               ))
             )}
-            <InfiniteScrollFooter
+            <InfiniteSentinel
               hasMore={articlesFeed.hasMore}
               loading={articlesFeed.loadingMore}
               error={Boolean(articlesFeed.moreError)}
+              offline={isOffline}
               cursor={articlesFeed.nextCursor}
               onLoadMore={() => void articlesFeed.loadMore()}
             />
           </div>
 
-          <div class="dock">
-            <div class="segw">
-              <SegmentedControl
+          <span className="fade" aria-hidden="true" />
+          <div className="dock">
+            <div className="grow">
+              <Tabs
                 items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'ok', label: '已离线' },
-                  { value: 'todo', label: '待处理' },
-                  { value: 'del', label: '已删除' },
+                  { v: 'all', n: '全部' },
+                  { v: 'ok', n: '已保存' },
+                  { v: 'todo', n: '待处理' },
+                  { v: 'del', n: '已删除' },
                 ]}
                 value={filter}
-                onChange={(v) => {
+                onPick={(v) => {
+                  const next = v as ArticleFilter;
                   explicitUrlIdRef.current = null;
-                  setAnnAnchor(null);
-                  setFilter(v);
+                  setNotePop(null);
+                  setFilter(next);
                   if (listRef.current) listRef.current.scrollTop = 0;
                   const nextId = isPhone() && !mobileReading ? null : selectedId;
                   if (nextId != null) selfNavRef.current = nextId;
-                  navigate(buildArticlesUrl(nextId, v), { replace: true });
+                  navigate(buildArticlesUrl(nextId, next), { replace: true });
                 }}
-                ariaLabel="状态"
+                label="状态"
+                fill
+                className="grow"
               />
             </div>
-            <button
-              type="button"
-              class="round gl"
-              aria-label="导入 .mhtml"
-              title="导入 .mhtml"
-              onClick={() => setImpOpen(true)}
-            >
-              <Download size={19} strokeWidth={1.7} aria-hidden="true" />
-            </button>
+            <Button icon="import" label="导入 .mhtml" onPress={openImportDialog} />
           </div>
         </aside>
 
-        <main class="main" aria-label="阅读">
-          <div class="paper">
+        <main className="main" aria-label="阅读">
+          {detailError && !detail ? (
+            <Status kind="miss" onRetry={onRetryLink} />
+          ) : detailLoading && !detail ? (
+            <div className="flow paper">
+              <Skeleton kind="paper" />
+            </div>
+          ) : (
             <div
               ref={scrRef}
-              class="scr"
+              className="scr flow paper"
               tabIndex={0}
               aria-label="正文"
               onScroll={handleReadScroll}
             >
-              {detailLoading && !detail ? (
-                <LoadingState text="载入文章…" />
-              ) : !detail ? (
-                <p class="empty">选择一篇文章开始阅读</p>
+              {!detail ? (
+                <p className="empty">选择一篇文章开始阅读</p>
               ) : (
-                <article key={detail.id} class="read">
+                <article key={detail.id} className="read">
                   <h1>{detail.title || '未命名文章'}</h1>
-                  <p class="by">
+                  <p className="by">
                     <button
                       type="button"
-                      class="bare"
+                      className="bare"
                       title="打开会话"
                       onClick={() => {
                         if (pubRoomRef) {
@@ -577,15 +655,12 @@ export function ArticlesPage({
 
                   <button
                     type="button"
-                    class={`an ${noteText || tagList.length ? '' : 'nil'}`}
+                    className={`an${noteText || tagList.length ? '' : ' nil'}`}
                     aria-label="编辑备注与标签"
-                    onClick={(e) => {
-                      const r = e.currentTarget.getBoundingClientRect();
-                      setAnnAnchor((prev) => (prev ? null : r));
-                    }}
+                    onClick={(e) => setNotePop({ at: at(e), align: 'start' })}
                   >
                     {(noteText || tagList.length === 0) && (
-                      <span class="truncate">{noteText || '添加备注与标签'}</span>
+                      <span className="truncate">{noteText || '添加备注与标签'}</span>
                     )}
                     {tagList.map((t) => (
                       <em key={t}>#{t}</em>
@@ -593,47 +668,46 @@ export function ArticlesPage({
                   </button>
 
                   {notice && (
-                    <div class="notice">
-                      <span class="grow" style={{ minWidth: '180px' }}>
-                        {notice.text}
-                      </span>
-                      {notice.canRetry && (
-                        <button
-                          type="button"
-                          class="btn btn-secondary"
-                          style={{ minWidth: '106px' }}
-                          onClick={() => void handleRetry()}
-                        >
-                          {notice.queued ? '已加入队列' : '重新抓取'}
-                        </button>
-                      )}
+                    <div className="notice">
+                      <span className="grow">{notice.text}</span>
+                      {notice.canRetry &&
+                        (notice.queued ? (
+                          <span className="meta">已加入队列</span>
+                        ) : (
+                          <Action
+                            text="重新抓取"
+                            pending="正在加入队列"
+                            done="已加入队列"
+                            onAct={handleRefetch}
+                            resetKey={String(detail.id)}
+                          />
+                        ))}
                       {notice.canImport && (
-                        <button
-                          type="button"
-                          class="btn btn-primary"
-                          onClick={() => setImpOpen(true)}
-                        >
-                          导入 .mhtml
-                        </button>
+                        <Button
+                          size="md"
+                          text="导入 .mhtml"
+                          main
+                          onPress={openImportDialog}
+                        />
                       )}
                     </div>
                   )}
 
                   {hasBody && detail.safe_html && (
                     <div
-                      class="article-html"
+                      className="read-html"
                       dangerouslySetInnerHTML={{ __html: detail.safe_html }}
                     />
                   )}
 
                   {shareRefs.length > 0 && (
-                    <section class="refs">
+                    <section className="refs">
                       <h3>分享过这篇的会话</h3>
                       {shareRefs.map((r) => (
                         <button
                           key={`${r.room_id}-${r.message_id}`}
                           type="button"
-                          class="pr"
+                          className="pr"
                           onClick={() =>
                             navigate(
                               `/chat/${encodeURIComponent(r.room_id)}?around=${r.message_id}`
@@ -646,10 +720,8 @@ export function ArticlesPage({
                             sha256={r.room_avatar}
                             size={36}
                           />
-                          <span class="grow truncate" style={{ color: 'var(--ink)' }}>
-                            {r.room_title || r.room_id}
-                          </span>
-                          <span class="meta">{fmtDate(r.sent_ts)}</span>
+                          <span className="grow truncate">{r.room_title || r.room_id}</span>
+                          <span className="meta">{fmtDate(r.sent_ts)}</span>
                         </button>
                       ))}
                     </section>
@@ -657,170 +729,144 @@ export function ArticlesPage({
                 </article>
               )}
             </div>
-          </div>
+          )}
 
-          <div class="fh">
-            <button
-              type="button"
-              class="cap gl icon-btn sm"
-              aria-label="返回列表"
-              style={{ width: '46px', justifyContent: 'center', border: 0 }}
-              onClick={() => {
-                setMobileReading(false);
-                setAnnAnchor(null);
-                navigate(buildArticlesUrl(null, filter), { replace: true });
-              }}
-            >
-              <ChevronLeft size={20} aria-hidden="true" />
-            </button>
+          <span className="fade" aria-hidden="true" />
+          <div className="fh">
+            <div className="sm">
+              <Button
+                icon="back"
+                label="返回列表"
+                onPress={() => {
+                  setMobileReading(false);
+                  setNotePop(null);
+                  navigate(buildArticlesUrl(null, filter), { replace: true });
+                }}
+              />
+            </div>
 
             {past && detail && (
-              <button
-                type="button"
-                class="cap gl pop-in"
-                title="回到开头"
-                style={{
-                  border: 0,
-                  padding: '0 20px',
-                  minWidth: 0,
-                  cursor: 'pointer',
-                }}
-                onClick={() =>
+              <Button
+                text={detail.title || '未命名文章'}
+                label="回到开头"
+                onPress={() =>
                   scrRef.current?.scrollTo({
                     top: 0,
                     behavior: prefersReducedMotion() ? 'auto' : 'smooth',
                   })
                 }
-              >
-                <b class="truncate" style={{ fontSize: '15px', fontWeight: 600, color: 'var(--ink)' }}>
-                  {detail.title || '未命名文章'}
-                </b>
-              </button>
+              />
             )}
 
-            <span class="grow" />
+            <span className="grow" />
 
             {detail && (
-              <div class="cap gl" style={{ flex: 'none' }}>
-                {hasBody && (
-                  <span class="row micro" style={{ padding: '0 8px 0 9px', color: 'var(--ink-2)' }}>
-                    <svg class="ring" viewBox="0 0 22 22" aria-hidden="true">
-                      <circle cx="11" cy="11" r="9" />
-                      <circle ref={ringRef} cx="11" cy="11" r="9" />
-                    </svg>
-                    <span ref={minsRef} class="hm mins">
-                      剩 {totalMins} 分钟
+              <Toolbar
+                items={tools}
+                label="阅读工具"
+                lead={
+                  hasBody ? (
+                    <span className="prog">
+                      <svg className="dial" viewBox="0 0 22 22" aria-hidden="true">
+                        <circle
+                          cx="11"
+                          cy="11"
+                          r="9"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="3"
+                          strokeOpacity=".2"
+                        />
+                        <circle
+                          ref={ringRef}
+                          cx="11"
+                          cy="11"
+                          r="9"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                          strokeDasharray="56.5"
+                          strokeDashoffset="56.5"
+                        />
+                      </svg>
+                      <span ref={minsRef} className="hm mins">
+                        剩 {totalMins} 分钟
+                      </span>
                     </span>
-                  </span>
-                )}
-                {safeCanonicalUrl && (
-                  <button
-                    type="button"
-                    class="btn btn-ghost"
-                    onClick={() =>
-                      window.open(safeCanonicalUrl, '_blank', 'noopener,noreferrer')
-                    }
-                  >
-                    原文
-                  </button>
-                )}
-                <button
-                  type="button"
-                  class={`icon-btn ${annAnchor ? 'active' : ''}`}
-                  aria-expanded={Boolean(annAnchor)}
-                  aria-label="备注与标签"
-                  title="备注与标签"
-                  onClick={(e) => {
-                    const r =
-                      e.currentTarget.closest('.cap')?.getBoundingClientRect() ??
-                      e.currentTarget.getBoundingClientRect();
-                    setAnnAnchor((prev) => (prev ? null : r));
-                  }}
-                >
-                  <Tag size={17} strokeWidth={1.7} aria-hidden="true" />
-                </button>
-              </div>
+                  ) : undefined
+                }
+              />
             )}
           </div>
         </main>
       </div>
 
-      {annAnchor && detail && (
-        <MessageDetailPopover
-          article={{
-            id: detail.id,
-            note: detail.note ?? null,
-            tags_json: detail.tags_json ?? null,
-          }}
-          anchorRect={annAnchor}
-          placement="below"
-          onClose={closeAnn}
-          onSaved={handleAnnSaved}
-        />
-      )}
-
-      {impOpen && (
-        <Popover
-          anchorRect={null}
-          onClose={() => {
-            if (!impBusy) setImpOpen(false);
-          }}
-          placement="center"
-          dimBackdrop
-          width={420}
-          className="imp-pop"
-          ariaLabel="导入 .mhtml"
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".mhtml,.mht"
-            hidden
-            onChange={(e) => {
-              const file = e.currentTarget.files?.[0];
-              if (file) void uploadMhtmlFile(file);
-              e.currentTarget.value = '';
-            }}
+      <Popup
+        at={notePop ? notePop.at : null}
+        side="bottom"
+        align={notePop?.align || 'start'}
+        label="备注与标签"
+        onClose={() => setNotePop(null)}
+      >
+        {detail && (
+          <Note
+            kind="article"
+            id={detail.id}
+            note={detail.note}
+            tags={tagList}
+            onSaved={handleNoteSaved}
           />
-          <button
-            type="button"
-            class="ldz-zone"
-            style={{
-              width: '100%',
-              minHeight: '180px',
-              margin: 0,
-              flexDirection: 'column',
-              justifyContent: 'center',
-              textAlign: 'center',
-              borderRadius: '14px',
-            }}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <span class="ldz-ico" style={{ width: '40px', height: '40px' }}>
-              <Download size={24} strokeWidth={1.6} aria-hidden="true" />
-            </span>
-            <span style={{ maxWidth: '100%' }}>
-              <b class="ldz-title" style={{ display: 'block', fontSize: '16px' }}>
-                {impBusy ? '正在提取正文与图片' : '拖放文件，或点击选取'}
-              </b>
-              <span class="meta truncate" style={{ display: 'block' }}>
-                {impBusy ? impFileName : '.mhtml / .mht'}
+        )}
+      </Popup>
+
+      <Dialog
+        open={impOpen}
+        title="导入 .mhtml"
+        onClose={() => {
+          if (impBusy) xhrRef.current?.abort();
+          setImpOpen(false);
+          setImpErr('');
+        }}
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".mhtml,.mht"
+          hidden
+          onChange={(e) => {
+            const file = e.currentTarget.files?.[0];
+            if (file) uploadMhtmlFile(file);
+            e.currentTarget.value = '';
+          }}
+        />
+        <button
+          type="button"
+          className="drop"
+          onClick={() => {
+            if (!impBusy) fileInputRef.current?.click();
+          }}
+        >
+          <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 14.5V18a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 18v-3.5" />
+          </svg>
+          <span>
+            <b>{impBusy ? '正在提取正文与图片' : '选取或拖入文件'}</b>
+            {impBusy ? (
+              <span className="meta">{impFileName}</span>
+            ) : impErr ? (
+              <span className="meta" style={{ color: 'var(--danger)' }}>
+                {impErr}
               </span>
-            </span>
-            <span
-              class="meter"
-              aria-hidden={!impBusy}
-              style={{
-                width: '220px',
-                marginTop: '4px',
-                visibility: impBusy ? 'visible' : 'hidden',
-              }}
-            >
+            ) : null}
+          </span>
+          {impBusy && (
+            <span className="meter">
               <i style={{ width: `${impPct}%` }} />
             </span>
-          </button>
-        </Popover>
-      )}
-    </div>
+          )}
+        </button>
+      </Dialog>
+    </Page>
   );
 }

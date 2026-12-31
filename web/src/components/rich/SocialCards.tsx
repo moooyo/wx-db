@@ -1,13 +1,12 @@
-import { Gift, MapPin, Megaphone, Phone, Radio, Video } from 'lucide-preact';
+import type { At } from '../../glass/ui';
 import { blobUrl } from '../../lib/api';
 import type {
-  AnchorRect,
   AttachmentRow,
   ForwardItem,
   ReplyPreview,
   WebMessageRow,
 } from '../../lib/ui-types';
-import { Avatar } from '../Motion';
+import { Avatar } from '../Common';
 
 export interface ParsedSolitaire {
   title: string;
@@ -41,7 +40,9 @@ export function parseSolitaireText(raw: string | null | undefined): ParsedSolita
   };
 }
 
-export function findCardCoverAttachment(attachments: AttachmentRow[] | undefined): AttachmentRow | null {
+export function findCardCoverAttachment(
+  attachments: AttachmentRow[] | undefined
+): AttachmentRow | null {
   if (!attachments || attachments.length === 0) return null;
   return (
     attachments.find(
@@ -54,20 +55,16 @@ export function findCardCoverAttachment(attachments: AttachmentRow[] | undefined
 
 export function SolitaireCard({ title, rows }: { title: string; rows: string[] }) {
   return (
-    <div class="rm-article" style={{ cursor: 'default', width: '280px' }}>
-      <span class="row">
-        <b class="grow" style={{ fontWeight: 600, color: 'var(--ink)' }}>
-          {title}
-        </b>
-        <span class="chip">{rows.length} 人</span>
+    <div className="rm rm-sol">
+      <span className="row">
+        <b className="grow">{title}</b>
+        <span className="chip">{rows.length} 人</span>
       </span>
       <ol>
         {rows.map((item, i) => (
-          <li key={i} class="row" style={{ padding: '3px 0', fontSize: '13.5px' }}>
-            <span class="mono micro" style={{ width: '16px', flexShrink: 0 }}>
-              {i + 1}
-            </span>
-            <span class="grow">{item}</span>
+          <li key={i} className="row">
+            <span className="mono micro">{i + 1}</span>
+            <span className="grow">{item}</span>
           </li>
         ))}
       </ol>
@@ -86,21 +83,21 @@ export function QuoteReplyCard({
     return (
       <button
         type="button"
-        class="rm-quote rm-quote-link"
+        className="rm-quote"
         title="跳转到原消息"
         onClick={() => {
           if (reply.msg_id) onJumpToMessage(reply.msg_id);
         }}
       >
-        <b class="rm-quote-who">{reply.sender_name}</b>
-        <span class="truncate">{reply.text}</span>
+        <b>{reply.sender_name}</b>
+        <span className="truncate">{reply.text}</span>
       </button>
     );
   }
   return (
-    <div class="rm-quote">
-      <b class="rm-quote-who">{reply.sender_name}</b>
-      <span class="truncate">{reply.text}</span>
+    <div className="rm-quote" style={{ cursor: 'default' }}>
+      <b>{reply.sender_name}</b>
+      <span className="truncate">{reply.text}</span>
     </div>
   );
 }
@@ -115,7 +112,7 @@ export function ForwardedRecordCard({
   onOpenForward: (
     title: string,
     items: ForwardItem[],
-    rect: AnchorRect,
+    anchor: At,
     attachments: AttachmentRow[],
     messageId: number
   ) => void;
@@ -130,34 +127,31 @@ export function ForwardedRecordCard({
     return body;
   };
   return (
-    <div class="rm-stack-wrap">
-      <button
-        type="button"
-        class="rm-stack-front"
-        onClick={(e) =>
-          onOpenForward(
-            title,
-            items,
-            e.currentTarget.getBoundingClientRect(),
-            m.attachments || [],
-            m.id
-          )
-        }
-      >
-        <span class="row">
-          <b class="grow truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>
-            {title}
-          </b>
-          <span class="chip mono">{items.length} 条</span>
+    <button
+      type="button"
+      className="rm rm-stack"
+      onClick={(e) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        onOpenForward(
+          title,
+          items,
+          { x: r.left, y: r.top, w: r.width, h: r.height },
+          m.attachments || [],
+          m.id
+        );
+      }}
+    >
+      <span className="row">
+        <b className="grow truncate">{title}</b>
+        <span className="chip mono">{items.length} 条</span>
+      </span>
+      {items.slice(0, 3).map((fi, i) => (
+        <span key={i} className="meta truncate">
+          {fi.sender ? `${fi.sender}：` : ''}
+          {fmtPreview(fi)}
         </span>
-        {items.slice(0, 3).map((fi, i) => (
-          <span key={i} class="meta truncate" style={{ display: 'block' }}>
-            {fi.sender ? `${fi.sender}：` : ''}
-            {fmtPreview(fi)}
-          </span>
-        ))}
-      </button>
-    </div>
+      ))}
+    </button>
   );
 }
 
@@ -169,30 +163,36 @@ export function LocationCard({ message: m }: { message: WebMessageRow }) {
   const addr =
     locRich?.poi && locRich?.label && locRich.label !== locRich.poi ? locRich.label : '';
   return (
-    <div class="rm-map">
-      <div class="rm-map-canvas">
-        <svg class="rm-map-svg" viewBox="0 0 270 112" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <div className="rm rm-map">
+      <div className="rm-map-canvas">
+        <svg viewBox="0 0 270 112" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
           <rect width="270" height="112" fill="#ECEEE6" />
           <path d="M-8 18 L78 -4 L112 52 L16 86 Z" fill="#D5E7CE" />
           <path d="M188 54 L278 24 L278 118 L174 118 Z" fill="#D5E7CE" />
-          <path d="M0 92 Q 74 74 134 94 T 274 72" fill="none" stroke="#B6D7F2" stroke-width="11" stroke-linecap="round" />
+          <path
+            d="M0 92 Q 74 74 134 94 T 274 72"
+            fill="none"
+            stroke="#B6D7F2"
+            strokeWidth="11"
+            strokeLinecap="round"
+          />
           <rect x="114" y="14" width="38" height="22" rx="3" fill="#E1E2DC" />
           <rect x="160" y="10" width="46" height="26" rx="3" fill="#E1E2DC" />
           <rect x="34" y="54" width="34" height="18" rx="3" fill="#E1E2DC" />
-          <path d="M-6 46 L276 34" fill="none" stroke="#FFFFFF" stroke-width="6" />
-          <path d="M98 -6 L142 118" fill="none" stroke="#FFFFFF" stroke-width="5.5" />
-          <path d="M196 -6 L168 118" fill="none" stroke="#FFFFFF" stroke-width="4" />
-          <path d="M-6 78 L276 16" fill="none" stroke="#F4CF87" stroke-width="5" />
+          <path d="M-6 46 L276 34" fill="none" stroke="#FFFFFF" strokeWidth="6" />
+          <path d="M98 -6 L142 118" fill="none" stroke="#FFFFFF" strokeWidth="5.5" />
+          <path d="M196 -6 L168 118" fill="none" stroke="#FFFFFF" strokeWidth="4" />
+          <path d="M-6 78 L276 16" fill="none" stroke="#F4CF87" strokeWidth="5" />
         </svg>
-        <span class={`rm-map-pin ${isLive ? 'live' : ''}`}>
-          {isLive ? <Radio size={15} aria-hidden="true" /> : <MapPin size={15} aria-hidden="true" />}
+        <span className={`rm-map-pin${isLive ? ' live' : ''}`}>
+          <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 21s-6.500-5.800-6.500-11a6.500 6.500 0 0 1 13 0c0 5.200-6.500 11-6.500 11ZM12 12a2.200 2.200 0 1 0 0-4.400 2.200 2.200 0 0 0 0 4.400Z" />
+          </svg>
         </span>
       </div>
-      <div class="rm-map-info">
-        <b class="truncate" style={{ fontWeight: 600, color: 'var(--ink)' }}>
-          {poi}
-        </b>
-        {addr && <span class="meta truncate">{addr}</span>}
+      <div className="rm-map-info">
+        <b className="truncate">{poi}</b>
+        {addr && <span className="meta truncate">{addr}</span>}
       </div>
     </div>
   );
@@ -203,7 +203,7 @@ export function ContactCard({
   onOpenProfile,
 }: {
   message: WebMessageRow;
-  onOpenProfile?: (handle: string, rect: AnchorRect) => void;
+  onOpenProfile?: (handle: string, anchor: At) => void;
 }) {
   const rich = m.rich || null;
   const isWecom = m.msg_type === 66 || m.msg_type === 67;
@@ -219,20 +219,14 @@ export function ContactCard({
 
   const inner = (
     <>
-      <span class="rm-contact-top">
+      <span className="row">
         <Avatar id={username || cleanName} name={cleanName} size={44} />
-        <span class="grow" style={{ minWidth: 0 }}>
-          <b class="truncate" style={{ display: 'block', fontWeight: 600, color: 'var(--ink)' }}>
-            {cleanName}
-          </b>
-          {alias && (
-            <span class="meta truncate" style={{ display: 'block' }}>
-              {alias}
-            </span>
-          )}
+        <span className="grow">
+          <b className="truncate">{cleanName}</b>
+          {alias && <span className="meta truncate">{alias}</span>}
         </span>
       </span>
-      <span class="rm-contact-foot">{isWecom ? '企业微信名片' : '个人名片'}</span>
+      <span className="rm-foot">{isWecom ? '企业微信名片' : '个人名片'}</span>
     </>
   );
 
@@ -240,14 +234,17 @@ export function ContactCard({
     return (
       <button
         type="button"
-        class="rm-contact"
-        onClick={(e) => onOpenProfile(username, e.currentTarget.getBoundingClientRect())}
+        className="rm rm-contact"
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          onOpenProfile(username, { x: r.left, y: r.top, w: r.width, h: r.height });
+        }}
       >
         {inner}
       </button>
     );
   }
-  return <div class="rm-contact" style={{ cursor: 'default' }}>{inner}</div>;
+  return <div className="rm rm-contact">{inner}</div>;
 }
 
 export function VoipCallPill({ message: m }: { message: WebMessageRow }) {
@@ -255,10 +252,14 @@ export function VoipCallPill({ message: m }: { message: WebMessageRow }) {
   const isVideo = rich?.kind === 'voip_call' && rich.media_type === 'video';
   const label = (rich?.kind === 'voip_call' && rich.text) || m.text || '语音/视频通话';
   return (
-    <div class="rm-call-pill">
-      <span class="rm-call-icon">
-        {isVideo ? <Video size={15} aria-hidden="true" /> : <Phone size={15} aria-hidden="true" />}
-      </span>
+    <div className="rm rm-call-pill">
+      <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
+        {isVideo ? (
+          <path d="M4 7.5A1.5 1.5 0 0 1 5.5 6h9A1.5 1.5 0 0 1 16 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 16.5ZM16 10.5l4-2.5v8l-4-2.5" />
+        ) : (
+          <path d="M6.5 4h3l1.5 4-2 1.500a11 11 0 0 0 5.500 5.500l1.500-2 4 1.500v3a2 2 0 0 1-2 2A15.500 15.500 0 0 1 4.500 6a2 2 0 0 1 2-2Z" />
+        )}
+      </svg>
       <span>{label}</span>
     </div>
   );
@@ -282,26 +283,13 @@ export function ChannelsCard({
       ? coverSha
       : fallbackCover?.thumb_sha256 || fallbackCover?.blob_sha256 || null;
   return (
-    <div class="rm-miniapp" style={{ cursor: 'default' }}>
-      {author && <span class="micro">{author}</span>}
-      <b class="t2" style={{ fontWeight: 600, color: 'var(--ink)', lineHeight: 1.45 }}>
-        {title}
-      </b>
+    <div className="rm rm-miniapp">
+      {author && <span className="micro">{author}</span>}
+      <b className="t2">{title}</b>
       {resolvedCover && (
-        <img
-          src={blobUrl(resolvedCover, { thumb: 480 })}
-          alt=""
-          loading="lazy"
-          style={{
-            width: '100%',
-            height: '128px',
-            objectFit: 'cover',
-            borderRadius: '8px',
-            background: 'var(--fill)',
-          }}
-        />
+        <img src={blobUrl(resolvedCover, { thumb: 480 })} alt="" loading="lazy" />
       )}
-      <span class="micro">{isLive ? '视频号直播' : '视频号'}</span>
+      <span className="micro">{isLive ? '视频号直播' : '视频号'}</span>
     </div>
   );
 }
@@ -322,26 +310,13 @@ export function MiniProgramCard({
       ? coverSha
       : fallbackCover?.thumb_sha256 || fallbackCover?.blob_sha256 || null;
   return (
-    <div class="rm-miniapp" style={{ cursor: 'default' }}>
-      {appName && <span class="micro">{appName}</span>}
-      <b class="t2" style={{ fontWeight: 600, color: 'var(--ink)', lineHeight: 1.45 }}>
-        {desc || appName || '小程序'}
-      </b>
+    <div className="rm rm-miniapp">
+      {appName && <span className="micro">{appName}</span>}
+      <b className="t2">{desc || appName || '小程序'}</b>
       {resolvedCover && (
-        <img
-          src={blobUrl(resolvedCover, { thumb: 480 })}
-          alt=""
-          loading="lazy"
-          style={{
-            width: '100%',
-            height: '128px',
-            objectFit: 'cover',
-            borderRadius: '8px',
-            background: 'var(--fill)',
-          }}
-        />
+        <img src={blobUrl(resolvedCover, { thumb: 480 })} alt="" loading="lazy" />
       )}
-      <span class="micro">小程序</span>
+      <span className="micro">小程序</span>
     </div>
   );
 }
@@ -350,14 +325,14 @@ export function GroupNoticeCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
   const clean = (rich?.kind === 'announcement' ? rich.text : m.text) || '';
   return (
-    <div class="rm-announce">
-      <span class="row" style={{ gap: '6px', fontSize: '12.5px', color: 'var(--subtle)' }}>
-        <Megaphone size={14} aria-hidden="true" />
+    <div className="rm rm-announce">
+      <span className="chip">
+        <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 10v4h3l7 4V6L7 10ZM18 9.5a4 4 0 0 1 0 5" />
+        </svg>
         群公告
       </span>
-      <p style={{ fontSize: '15px', lineHeight: 1.65, color: 'var(--ink)', whiteSpace: 'pre-wrap' }}>
-        {clean}
-      </p>
+      <p style={{ whiteSpace: 'pre-wrap' }}>{clean}</p>
     </div>
   );
 }
@@ -366,22 +341,22 @@ export function GiftCard({ message: m }: { message: WebMessageRow }) {
   const rich = m.rich || null;
   const clean = (rich?.kind === 'gift' && rich.title) || m.text || '微信礼物';
   return (
-    <div class="rm-transfer rm-transfer-other">
-      <span class="rm-transfer-top">
-        <span class="rm-transfer-orb">
-          <Gift size={17} aria-hidden="true" />
+    <button type="button" className="rm rm-transfer" disabled>
+      <span className="row">
+        <span className="rm-transfer-orb">
+          <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9h16v4H4ZM5.5 13v7h13v-7M12 9v11M12 9c-2 0-4.5-.8-4.5-2.7C7.5 4 10.5 4 12 9c1.5-5 4.5-5 4.5-2.7C16.500 8.200 14 9 12 9Z" />
+          </svg>
         </span>
-        <span class="grow">
-          <b class="mny g">{clean}</b>
-          <span class="meta truncate" style={{ display: 'block' }}>
-            微信礼物
-          </span>
+        <span className="grow">
+          <b className="mny g">{clean}</b>
+          <span className="meta truncate">微信礼物</span>
         </span>
       </span>
-      <span class="rm-transfer-flow">
+      <span className="rm-foot">
         <span>{m.outgoing ? '送出' : '收到'}</span>
-        <span class="chip">已收下</span>
+        <span className="chip">已收下</span>
       </span>
-    </div>
+    </button>
   );
 }

@@ -1,10 +1,10 @@
-import type { JSX } from 'preact';
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { fmtMonthLabel, prefersReducedMotion } from '../lib/api';
 
 export interface MonthBarEntry {
   key: string; // "YYYY-MM"
   value: number;
+  off?: boolean;
 }
 
 export interface MonthBarsProps {
@@ -13,6 +13,8 @@ export interface MonthBarsProps {
   onPick: (ym: string) => void;
   unit?: string;
   formatValue?: (val: number) => string;
+  /** When true, zero-count months remain clickable unless `m.off` is explicitly set. */
+  any?: boolean;
 }
 
 /** Build 12 months (`01`..`12`) for a specific year from a `YYYY-MM -> number` map. */
@@ -50,7 +52,7 @@ export function buildRecent12Months(
   for (let i = 11; i >= 0; i--) {
     const total = y * 12 + (m - 1) - i;
     const yy = Math.floor(total / 12);
-    const mm = ((total % 12) + 12) % 12 + 1;
+    const mm = (((total % 12) + 12) % 12) + 1;
     const key = `${yy}-${String(mm).padStart(2, '0')}`;
     out.push({ key, value: counts[key] ?? 0 });
   }
@@ -81,7 +83,7 @@ export function buildMonthRange(
   for (let i = span - 1; i >= 0; i--) {
     const total = endTotal - i;
     const yy = Math.floor(total / 12);
-    const mm = ((total % 12) + 12) % 12 + 1;
+    const mm = (((total % 12) + 12) % 12) + 1;
     const key = `${yy}-${String(mm).padStart(2, '0')}`;
     out.push({ key, value: counts[key] ?? 0 });
   }
@@ -96,8 +98,7 @@ export function yearsGridCols(count: number): number {
 
 /**
  * Shared MonthBars histogram (Chat calendar, Search, Moments, Ledger).
- * Hover pill and readout capsule center on the hovered column using
- * `getBoundingClientRect()` (never `offsetLeft`), with spring motion k=620, c=46.
+ * Mirrors `design/MonthBars.dc.html` and `spec/00-shared.md`.
  */
 export function MonthBars({
   months,
@@ -105,6 +106,7 @@ export function MonthBars({
   onPick,
   unit = '条',
   formatValue,
+  any = false,
 }: MonthBarsProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const barsRef = useRef<HTMLDivElement>(null);
@@ -119,7 +121,8 @@ export function MonthBars({
   const rafRef = useRef<number | null>(null);
 
   const fmt = formatValue || ((n: number) => `${n.toLocaleString('en-US')} ${unit}`);
-  const hovered = hoverIdx >= 0 && months[hoverIdx] && months[hoverIdx].value > 0 ? months[hoverIdx] : null;
+  const hovered =
+    hoverIdx >= 0 && months[hoverIdx] && months[hoverIdx].value > 0 ? months[hoverIdx] : null;
   if (hovered) {
     lastReadoutRef.current = { m: fmtMonthLabel(hovered.key), n: fmt(hovered.value) };
   }
@@ -182,7 +185,7 @@ export function MonthBars({
     const p = physRef.current;
     p.t = (b.left + b.width / 2 - r.left) * scale;
     p.w = Math.min(40, b.width * scale + 5);
-    p.tw = Math.ceil(tip.getBoundingClientRect().width * scale);
+    p.tw = tip.offsetWidth;
     p.sw = stage.offsetWidth;
     pill.style.width = `${p.w}px`;
 
@@ -206,7 +209,7 @@ export function MonthBars({
   const maxVal = Math.max(1, ...months.map((m) => m.value));
   const n = months.length;
 
-  const handleMove = (e: JSX.TargetedPointerEvent<HTMLDivElement>) => {
+  const handleMove = (e: PointerEvent<HTMLDivElement>) => {
     const bars = barsRef.current;
     if (!bars || n === 0) return;
     const cols = bars.querySelectorAll<HTMLButtonElement>('.glb-col');
@@ -220,7 +223,10 @@ export function MonthBars({
     if (stride <= 0) return;
     const idx = Math.max(
       0,
-      Math.min(cols.length - 1, Math.floor((e.clientX - first.left + (stride - first.width) / 2) / stride))
+      Math.min(
+        cols.length - 1,
+        Math.floor((e.clientX - first.left + (stride - first.width) / 2) / stride)
+      )
     );
     const next = months[idx]?.value > 0 ? idx : -1;
     setHoverIdx((prev) => (prev === next ? prev : next));
@@ -231,17 +237,18 @@ export function MonthBars({
   };
 
   return (
-    <div ref={stageRef} class="glb-stage">
-      <span ref={pillRef} class={`glb-pill ${hovered ? 'show' : ''}`} aria-hidden="true" />
+    <div ref={stageRef} className="glb-stage">
+      <span ref={pillRef} className={`glb-pill${hovered ? ' show' : ''}`} aria-hidden="true" />
       <div
         ref={barsRef}
-        class="glb-bars"
+        className="glb-bars"
         style={{ gridTemplateColumns: `repeat(${Math.max(1, n)}, minmax(0, 1fr))` }}
         onPointerMove={handleMove}
         onPointerLeave={handleLeave}
       >
         {months.map((m, i) => {
           const isZero = m.value <= 0;
+          const isDisabled = any ? Boolean(m.off) : isZero;
           const isActive = active === m.key;
           const isHot = Boolean(hovered) && hoverIdx === i;
           const barH = isZero ? 3 : Math.max(8, Math.round((m.value / maxVal) * 42));
@@ -250,8 +257,8 @@ export function MonthBars({
             <button
               key={m.key}
               type="button"
-              class={`glb-col ${isActive ? 'active' : ''} ${isHot ? 'hot' : ''}`}
-              disabled={isZero}
+              className={`glb-col${isActive ? ' active' : ''}${isHot ? ' hot' : ''}`}
+              disabled={isDisabled}
               aria-label={`${fmtMonthLabel(m.key)}，${fmt(m.value)}`}
               aria-pressed={isActive}
               onClick={() => onPick(m.key)}
@@ -260,13 +267,13 @@ export function MonthBars({
               }}
               onBlur={handleLeave}
             >
-              <span class="glb-bar" style={{ height: `${barH}px` }} />
-              <span class="glb-label">{monthNum}</span>
+              <span className="glb-bar" style={{ height: `${barH}px` }} />
+              <span className="glb-label">{monthNum}</span>
             </button>
           );
         })}
       </div>
-      <div ref={tipRef} class={`glb-readout ${hovered ? 'show' : ''}`} aria-hidden="true">
+      <div ref={tipRef} className={`glb-readout${hovered ? ' show' : ''}`} aria-hidden="true">
         <span>{lastReadoutRef.current.m}</span>
         <b>{lastReadoutRef.current.n}</b>
       </div>

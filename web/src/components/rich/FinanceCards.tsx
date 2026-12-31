@@ -1,4 +1,4 @@
-import { navigate } from '../../lib/api';
+import { fmtMonthKey, navigate, qs } from '../../lib/api';
 import type { WebMessageRow } from '../../lib/ui-types';
 
 export function TransferCard({ message: m }: { message: WebMessageRow }) {
@@ -12,32 +12,31 @@ export function TransferCard({ message: m }: { message: WebMessageRow }) {
   const kindLabel = dir === 'in' ? '收到转账' : dir === 'out' ? '转出' : '群内转账';
   const statusCls = statusText === '待收款' ? 'chip warn' : 'chip';
 
-  const body = (
-    <>
-      <span class="rm-transfer-top">
-        <span class="rm-transfer-orb">¥</span>
-        <span class="grow">
-          <b class="mny" style={isOther ? { color: 'var(--subtle)' } : undefined}>
+  const dest = `/ledger/transfers${qs({
+    month: fmtMonthKey(m.sent_ts),
+    highlight: `msg:${m.id}`,
+  })}`;
+
+  return (
+    <button
+      type="button"
+      className="rm rm-transfer"
+      disabled={isOther}
+      onClick={() => navigate(dest)}
+    >
+      <span className="row">
+        <span className="rm-transfer-orb">¥</span>
+        <span className="grow">
+          <b className="mny" style={isOther ? { color: 'var(--subtle)' } : undefined}>
             {amount}
           </b>
-          <span class="meta truncate" style={{ display: 'block' }}>
-            {memo || '微信转账'}
-          </span>
+          <span className="meta truncate">{memo || '微信转账'}</span>
         </span>
       </span>
-      <span class="rm-transfer-flow">
+      <span className="rm-foot">
         <span>{kindLabel}</span>
-        {statusText && <span class={statusCls}>{statusText}</span>}
+        {statusText && <span className={statusCls}>{statusText}</span>}
       </span>
-    </>
-  );
-
-  if (isOther) {
-    return <div class="rm-transfer rm-transfer-other">{body}</div>;
-  }
-  return (
-    <button type="button" class="rm-transfer" onClick={() => navigate('/ledger/transfers')}>
-      {body}
     </button>
   );
 }
@@ -58,22 +57,22 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
           ? '已发起'
           : '查看';
     const statusCls = statusText === '待收款' ? 'chip warn' : 'chip';
+    const dest = `/ledger/transfers${qs({
+      month: fmtMonthKey(m.sent_ts),
+      highlight: `msg:${m.id}`,
+    })}`;
     return (
-      <button type="button" class="rm-transfer" onClick={() => navigate('/ledger/transfers')}>
-        <span class="rm-transfer-top">
-          <span class="rm-transfer-orb">¥</span>
-          <span class="grow">
-            <b class="mny g truncate" style={{ display: 'block' }}>
-              {wish}
-            </b>
-            <span class="meta truncate" style={{ display: 'block' }}>
-              {wish !== '群收款' ? '群收款' : '微信群收款'}
-            </span>
+      <button type="button" className="rm rm-transfer" onClick={() => navigate(dest)}>
+        <span className="row">
+          <span className="rm-transfer-orb">¥</span>
+          <span className="grow">
+            <b className="mny g truncate">{wish}</b>
+            <span className="meta truncate">{wish !== '群收款' ? '群收款' : '微信群收款'}</span>
           </span>
         </span>
-        <span class="rm-transfer-flow">
+        <span className="rm-foot">
           <span>群收款</span>
-          {statusText && <span class={statusCls}>{statusText}</span>}
+          {statusText && <span className={statusCls}>{statusText}</span>}
         </span>
       </button>
     );
@@ -85,31 +84,22 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
         ? '已发出'
         : '查看'
       : m.transfer_status;
+  const dest = `/ledger/red-packets${qs({
+    month: fmtMonthKey(m.sent_ts),
+    highlight: `msg:${m.id}`,
+  })}`;
 
   return (
-    <button type="button" class="rm-redpacket" onClick={() => navigate('/ledger/red-packets')}>
-      <span class="rm-redpacket-body">
-        <span class="rm-redpacket-seal" aria-hidden="true">
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M7.5 3.5h9a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1Z" />
-            <path d="M6.5 8c1.5 1.3 2.8 2 3.6 2.3M17.5 8c-1.5 1.3-2.8 2-3.6 2.3" />
-            <circle cx="12" cy="11" r="2" />
+    <button type="button" className="rm rm-redpacket" onClick={() => navigate(dest)}>
+      <span className="row">
+        <span className="rm-redpacket-seal" aria-hidden="true">
+          <svg className="i" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7.5 3.5h9a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1ZM6.5 8c1.5 1.3 2.8 2 3.6 2.3M17.5 8c-1.5 1.3-2.8 2-3.6 2.3M12 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z" />
           </svg>
         </span>
-        <b class="t2" style={{ fontWeight: 600, fontSize: '15px', lineHeight: 1.4, flex: 1 }}>
-          {wish}
-        </b>
+        <b className="t2">{wish}</b>
       </span>
-      <span class="rm-redpacket-foot">
+      <span className="rm-foot">
         <span>微信红包</span>
         <span>{footStatus}</span>
       </span>

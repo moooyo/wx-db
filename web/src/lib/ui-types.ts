@@ -169,8 +169,11 @@ export interface RecentSearchFilters {
   room?: string;
   sender?: string;
   month?: string;
+  from?: string;
+  to?: string;
   kind?: string;
   tag?: string;
+  scope?: string;
   has_image?: boolean;
 }
 
@@ -299,6 +302,7 @@ export interface LedgerSummaryCounts {
 }
 
 export interface LedgerSummaryResponse {
+  enabled?: boolean;
   currency?: string;
   month?: string | null;
   months?: string[];

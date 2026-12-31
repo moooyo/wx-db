@@ -1,0 +1,191 @@
+diff -u a/engine.ts b/engine.ts
+--- a/engine.ts
++++ b/engine.ts
+@@ -1904,7 +1904,7 @@
+     float d = dist / uCssPx;
+     if (d < 2.5 && uFaceLight.z > 0.0) {
+       float e = 0.5 * uCssPx;
+-      vec2 n = normalize(vec2(shape(local + vec2(e, 0.0)) - dist, shape(local + vec2(0.0, e)) - dist) + 1e-6);
++      vec2 n = normalize(vec2(shape(local + vec2(e, 0.0)) - shape(local - vec2(e, 0.0)), shape(local + vec2(0.0, e)) - shape(local - vec2(0.0, e))) + 1e-6);
+       shade += (1.0 - shade) * faceHairline(backdrop(toUv(uCenter + local), 0.0), n, d, uDevicePx / uCssPx, uFaceLight.zw);
+     }
+     outsideCol = mix(outsideCol, vec4(0.0, 0.0, 0.0, shade), uFaceMore.x);
+@@ -2041,7 +2041,7 @@
+   vec3 normal = normalize(vec3(-grad * 42.0 * scale, 1.0));
+   float depth = clamp(1.0 - h, 0.0, 1.0);
+   float edge = 1.0 - smoothstep(0.0, bevel * edgeBand, -dist);
+-  vec2 dir = normalize(vec2(shape(local + vec2(e, 0.0)) - dist, shape(local + vec2(0.0, e)) - dist) + 1e-6);
++  vec2 dir = normalize(vec2(shape(local + vec2(e, 0.0)) - shape(local - vec2(e, 0.0)), shape(local + vec2(0.0, e)) - shape(local - vec2(0.0, e))) + 1e-6);
+ 
+   vec3 glass;
+ #ifdef FACE
+@@ -2060,7 +2060,7 @@
+   // The way in from the rim turns smoothly round each corner: that of a shape whose corners
+   // are at least as round as the bevel is wide (the field; see uFieldRadius).
+   `    float fd = field(local);
+-    vec2 way = normalize(vec2(field(local + vec2(e, 0.0)) - fd, field(local + vec2(0.0, e)) - fd) + 1e-6);
++    vec2 way = normalize(vec2(field(local + vec2(e, 0.0)) - field(local - vec2(e, 0.0)), field(local + vec2(0.0, e)) - field(local - vec2(0.0, e))) + 1e-6);
+     float x = clamp(-dist / uBezel.x, 0.0, 1.0);
+     float pull = uBezel.y * (1.0 - sqrt((2.0 - x) * x));
+     vec2 middle = uCenter + vec2(uBodyX, 0.0);
+@@ -2134,7 +2134,7 @@
+     vec2 bendDir = dir;
+     if (uBand > 0.0) {
+       float fd = field(local);
+-      bendDir = normalize(vec2(field(local + vec2(e, 0.0)) - fd, field(local + vec2(0.0, e)) - fd) + 1e-6);
++      bendDir = normalize(vec2(field(local + vec2(e, 0.0)) - field(local - vec2(e, 0.0)), field(local + vec2(0.0, e)) - field(local - vec2(0.0, e))) + 1e-6);
+       bendEdge = 1.0 - smoothstep(0.0, uBand, -fd);
+     }
+     vec2 magnified = local / (uMag * h + 1.0);
+@@ -2319,7 +2319,9 @@
+   `  float glassL = max(dot(glass, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+   float glowHere = glowAt * mix(uGlowBlob, 1.0, lit);
+   if (uNearCount > 0.0) glowHere = glowHere * ownLight + glowNear;
+-  glass *= pow(glassL, 1.0 / (1.0 + glowHere)) / glassL;
++  float glowTarget = pow(glassL, 1.0 / (1.0 + glowHere));
++  float glowMix = clamp((glowTarget - glassL) / max(1.0 - glassL, 1e-4), 0.0, 1.0);
++  glass = mix(glass, vec3(1.0), glowMix);
+ 
+ ` +
+   // Pointer light (LIGHT): white laid over the glass, strongest where the press landed and falling
+@@ -5122,6 +5124,7 @@
+     pulls.clear()
+     startCoast()
+     engine = after
++    window.dispatchEvent(new Event('glass-lost'))
+   }
+   glCanvas.addEventListener('webglcontextlost', () => giveUp(undefined))
+ 
+@@ -5244,6 +5247,7 @@
+ /** The shared engine (created on first use, client only). `null` = no WebGL2: use the CSS look. */
+ export function getGlassEngine(): GlassEngine | null {
+   if (typeof window === 'undefined') return null
+-  if (engine === undefined) engine = createEngine()
++  // Respect prefers-reduced-transparency: skip WebGL glass so style.css renders solid fills
++  if (engine === undefined) engine = matchMedia('(prefers-reduced-transparency: reduce)').matches ? null : createEngine()
+   return engine
+ }
+diff -u a/glass-action-button.tsx b/glass-action-button.tsx
+--- a/glass-action-button.tsx
++++ b/glass-action-button.tsx
+@@ -146,10 +146,10 @@
+ // On a success the glass stays swollen until the label and the check are in, and this much longer (seconds).
+ const SUCCESS_WAIT = 0.6
+ const LETTERS_CSS = `
+-@keyframes glass-letter{from{opacity:0;filter:blur(10px) brightness(0)}}
+-[data-glass-letter]{animation:glass-letter var(--glass-letter-time,.4s) var(--glass-letter-ease,ease-out) both;animation-delay:calc(var(--glass-c,0) * .01s)}
++@keyframes glass-letter{from{opacity:0;filter:blur(10px) brightness(0)}to{opacity:1;filter:blur(0px) brightness(1)}}
++[data-glass-letter]{display:inline-block;animation:glass-letter var(--glass-letter-time,.4s) var(--glass-letter-ease,ease-out) backwards;animation-delay:calc(var(--glass-c,0) * .01s)}
+ @keyframes glass-fade{from{opacity:0}}
+-@media (prefers-reduced-motion:reduce){[data-glass-letter]{animation:glass-fade .15s ease-out both}}
++@media (prefers-reduced-motion:reduce){[data-glass-letter]{animation:glass-fade .15s ease-out backwards}}
+ `
+ 
+ // The label's box fades out at its edges instead of cutting what is in it (a letter's blur).
+@@ -342,7 +342,7 @@
+       </style>
+       {/* The label's box is 16px larger than the text on every side and fades out over its outer
+           8px: a letter's blur has room, and is never cut off at a hard edge. */}
+-      <span aria-hidden className={`relative -m-4 box-content inline-flex overflow-hidden p-4 transition-[width] ${ease}`} style={{ width: labelWidth, ...LABEL_MASK, ...BEND }}>
++      <span aria-hidden className={`relative z-10 -m-4 box-content inline-flex overflow-hidden p-4 transition-[width] ${ease}`} style={{ width: labelWidth, ...LABEL_MASK, ...BEND }}>
+         <span ref={sizer} className="invisible absolute">
+           {label}
+         </span>
+@@ -365,7 +365,7 @@
+       {state === 'idle' && (
+         <span aria-hidden data-glass-fallback="" className="pointer-events-none absolute inset-y-2 w-px bg-current opacity-20" style={{ right: s.cap }} />
+       )}
+-      <span aria-hidden data-glass-drop="" className={`pointer-events-none absolute top-0 right-0 flex items-center justify-center transition-[translate] [&_svg]:shrink-0 ${ease} ${s.drop}`} style={{ ...BEND, translate: state === 'idle' ? undefined : `${-MERGED_SHIFT}px` }}>
++      <span aria-hidden data-glass-drop="" className={`pointer-events-none absolute top-0 right-0 z-10 flex items-center justify-center transition-[translate] [&_svg]:shrink-0 ${ease} ${s.drop}`} style={{ ...BEND, translate: state === 'idle' ? undefined : `${-MERGED_SHIFT}px` }}>
+         <span key={state} className="flex" {...swap}>
+           {state === 'pending' ? <Spinner /> : state === 'success' ? <Check /> : (icon ?? <Arrow />)}
+         </span>
+diff -u a/glass-layer.tsx b/glass-layer.tsx
+--- a/glass-layer.tsx
++++ b/glass-layer.tsx
+@@ -339,11 +339,11 @@
+ @keyframes glass-marquee{to{transform:translateX(-50%)}}
+ [data-glass-marquee]{animation:glass-marquee var(--glass-marquee-duration,5s) linear infinite}
+ /* Swapped labels and icons rise from a soft blur; a check draws itself in. */
+-@keyframes glass-in{from{opacity:0;filter:blur(3px);transform:translateY(4px)}}
+-[data-glass-in]{animation:glass-in var(--glass-swap-time,.38s) var(--glass-swap-ease,cubic-bezier(.2,.8,.2,1)) both}
++@keyframes glass-in{from{opacity:0;filter:blur(3px);transform:translateY(4px)}to{opacity:1;filter:blur(0px);transform:none}}
++[data-glass-in]{animation:glass-in var(--glass-swap-time,.38s) var(--glass-swap-ease,cubic-bezier(.2,.8,.2,1)) backwards}
+ /* What a button says changes letter by letter, each letter out of a blur and the dark (GlassSwap). */
+-@keyframes glass-letter{from{opacity:0;filter:blur(10px) brightness(0)}}
+-[data-glass-letter]{animation:glass-letter var(--glass-letter-time,.4s) var(--glass-letter-ease,ease-out) both;animation-delay:calc(var(--glass-c,0) * .01s)}
++@keyframes glass-letter{from{opacity:0;filter:blur(10px) brightness(0)}to{opacity:1;filter:blur(0px) brightness(1)}}
++[data-glass-letter]{display:inline-block;animation:glass-letter var(--glass-letter-time,.4s) var(--glass-letter-ease,ease-out) backwards;animation-delay:calc(var(--glass-c,0) * .01s)}
+ @keyframes glass-draw{from{stroke-dashoffset:25}}
+ [data-glass-draw]{stroke-dasharray:25;animation:glass-draw .42s cubic-bezier(.65,0,.35,1) .12s both}
+ @keyframes glass-spin{to{transform:rotate(1turn)}}
+@@ -419,7 +419,7 @@
+     )
+   }
+   return (
+-    <span key={shown.turn} data-glass-in="" style={{ display: 'inline-flex' }}>
++    <span key={shown.turn} data-glass-in="" style={{ position: 'relative', zIndex: 10, display: 'inline-flex' }}>
+       {children}
+     </span>
+   )
+@@ -1259,7 +1259,7 @@
+                   // phone. It takes one once the scroll has ended instead, for what the scroll brought in.
+                   // (Glass inside its picture takes the next one where it comes to rest, or at once
+                   // when the colour of the page itself has changed: a theme.)
+-                  const aged = now - page.at > (live ? 12 : 120)
++                  const aged = now - page.at > 12
+                   const carried = rides && byScroll
+                   let same = false
+                   const again = !!page.ctx && (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)))
+diff -u a/glass-popup.tsx b/glass-popup.tsx
+--- a/glass-popup.tsx
++++ b/glass-popup.tsx
+@@ -75,7 +75,7 @@
+  * 11% of the sharp page through and is a little heavier at the rim, what shows through 1.5 times
+  * as vivid, and a bend that stays close to the edge.
+  */
+-const CARD = { tint: 0.6, blur: 10.25, frostMix: 0.89, frostEdge: 1.15, saturation: 1.5, bendCurve: 12, bendDepth: 0.7 }
++const CARD = { tint: 0.8, blur: 14, frostMix: 0.89, frostEdge: 1.15, saturation: 1.5, bendCurve: 12, bendDepth: 0.7 }
+ /** Under a control painted in its own colour, the surface's tint covers this much. */
+ const FILLED = 0.92
+ /** How far a control's face fades out over the surface coming out of it (CSS px). */
+@@ -139,7 +139,7 @@
+ /** A morphing control lights up as it takes its surface back: this much of a press, at its middle. */
+ const SETTLE_GLOW = 0.7
+ /** What a morphing popup's light does to the content on it: how much it brightens it (× the light there), and the soft white bloom it leaves around it (px, alpha). */
+-const CONTENT_GLOW = { lift: 0.55, bloom: 7, alpha: 0.65 }
++const CONTENT_GLOW = { lift: 0.12, bloom: 5, alpha: 0.35 }
+ /** Each letter of it: how long it takes (seconds), how long after the one before it starts, how soft it starts (CSS px). */
+ const LETTER = { duration: 0.4, gap: 0.01, blur: 10 }
+ /** A morphing surface's content follows each side of the glass, at most this much (×) off its even size: past it, text would look stretched. */
+@@ -196,7 +196,7 @@
+ [data-glass-card-shadow]{position:absolute;inset:0;z-index:-2;border-radius:inherit;pointer-events:none;opacity:0;box-shadow:0 20px 48px oklch(0 0 0 / .105),0 3px 10px oklch(0 0 0 / .045)}
+ [data-glass-popup][data-glass-tone=dark]>[data-glass-card-shadow]{box-shadow:0 22px 55px oklch(0 0 0 / .34)}
+ [data-glass-popup][data-glass-off]>[data-glass-card-shadow]{opacity:1!important}
+-[data-glass-anchor][data-glass-label=in] :is([data-glass-char],svg){animation:glass-char var(--glass-letter-time,${LETTER.duration}s) var(--glass-letter-ease,ease-out) both;animation-delay:calc(var(--glass-at,0s) + var(--glass-c,0) * ${LETTER.gap}s)}
++[data-glass-anchor][data-glass-label=in] :is([data-glass-char],svg){animation:glass-char var(--glass-letter-time,${LETTER.duration}s) var(--glass-letter-ease,ease-out) backwards;animation-delay:calc(var(--glass-at,0s) + var(--glass-c,0) * ${LETTER.gap}s)}
+ [data-glass-anchor][data-glass-morphing] :is([data-glass-char],svg){opacity:0}
+ @keyframes glass-char{from{opacity:0;filter:blur(${LETTER.blur}px) brightness(0)}to{opacity:1;filter:blur(0) brightness(1)}}
+ @keyframes glass-char-fade{from{opacity:0}}
+@@ -661,7 +661,8 @@
+       const cx = lerp(body.cx, c.left + c.width / 2, tall ? follow : lead)
+       // It comes out of the control where the throw has taken it, and opens towards its own middle.
+       // As it grows it is carried MORPH.drop px above its place (below it, coming from below), and comes into it on a soft spring of its own.
+-      const cy = lerp(body.cy, c.top + c.height / 2, tall ? lead : follow) - way * MORPH.drop * (clamp(lead) - Math.min(drop.x, clamp(lead)))
++      const rawCy = lerp(body.cy, c.top + c.height / 2, tall ? lead : follow) - way * MORPH.drop * (clamp(lead) - Math.min(drop.x, clamp(lead)))
++      const cy = c.top >= 0 ? Math.max(hy + Math.min(4, c.top), rawCy) : rawCy
+       // Round all the way while it grows; the surface's own corners as it settles.
+       const r = Math.min(lerp(Math.min(hx, hy), panelRadius, smooth(Math.min(MORPH.cornersFrom, 0.99), 1, clamp(calm.x))), hx, hy)
+       const list = listOf()
+diff -u a/glass-toast.tsx b/glass-toast.tsx
+--- a/glass-toast.tsx
++++ b/glass-toast.tsx
+@@ -749,7 +749,7 @@
+ function ToastCorner() {
+   return (
+     <ToastClose
+-      aria-label="Close"
++      aria-label="关闭"
+       className="absolute -top-1.5 -left-1.5 z-[1] grid size-5.5 cursor-pointer place-items-center rounded-full bg-white text-neutral-600 opacity-0 shadow-[0_0_0_0.5px_rgb(0_0_0/0.12),0_2px_6px_rgb(0_0_0/0.12)] outline-none transition-[opacity,scale] duration-150 group-hover/toast:opacity-100 group-focus-visible/toast:opacity-100 group-has-[:focus-visible]/toast:opacity-100 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-[#3291FF] active:scale-[0.92] motion-reduce:active:scale-100 group-[:not([data-front])]/toast:[visibility:var(--glass-toast-behind)] group-data-[ending-style]/toast:invisible! group-data-[glass-tone=dark]/toast:bg-neutral-800 group-data-[glass-tone=dark]/toast:text-neutral-300 group-data-[glass-tone=dark]/toast:shadow-[0_0_0_0.5px_rgb(255_255_255/0.2),0_2px_6px_rgb(0_0_0/0.3)] group-data-[glass-tone=dark]/toast:hover:text-white [@media(hover:none)]:opacity-100"
+     >
+       <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.75} strokeLinecap="round" className="pointer-events-none size-2.5">

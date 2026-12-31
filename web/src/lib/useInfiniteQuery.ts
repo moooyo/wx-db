@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { subscribeReconnect } from './api';
 import { queryClient } from './query';
 
 const DEFAULT_STALE_TIME_MS = 30_000;
@@ -264,8 +265,15 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
       }
     });
 
+    const unsubReconnect = subscribeReconnect(() => {
+      if (stateRef.current.error) {
+        void executeFirstPage(true);
+      }
+    });
+
     return () => {
       unsubscribe();
+      unsubReconnect();
       reqSeqRef.current += 1;
       firstAbortRef.current?.abort();
       firstAbortRef.current = null;

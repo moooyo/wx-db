@@ -1,16 +1,11 @@
-import { lazy, Suspense } from 'preact/compat';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Nav, Page, Toaster, place as placeToaster, type Item } from './glass/ui';
+import { useLink } from './hooks/useLink';
 import { navigate, setUnauthorizedHandler, useLocation } from './lib/api';
-import type {
-  AppRoute,
-  AuthStatusResponse,
-  LightboxMedia,
-  ToastItem,
-  ToastTone,
-} from './lib/ui-types';
-import { LoadingState } from './components/Motion';
-import { Lightbox, Rail } from './components/Overlays';
-import { ToastDeck } from './components/ToastDeck';
+import type { AppRoute, LightboxMedia } from './lib/ui-types';
+import { Skeleton } from './components/Skeleton';
+import { Status } from './components/Status';
+import { Viewer } from './components/Viewer';
 
 const loadLogin = () => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage }));
 const loadChat = () => import('./pages/ChatPage').then((m) => ({ default: m.ChatPage }));
@@ -28,6 +23,15 @@ const MomentsPage = lazy(loadMoments);
 const ArticlesPage = lazy(loadArticles);
 const LedgerPage = lazy(loadLedger);
 const ArchivePage = lazy(loadArchive);
+
+const BASE_NAV: Item[] = [
+  { v: 'chat', n: '聊天', icon: 'chat' },
+  { v: 'search', n: '检索', icon: 'search' },
+  { v: 'moments', n: '朋友圈', icon: 'moments' },
+  { v: 'articles', n: '文章', icon: 'articles' },
+  { v: 'ledger', n: '账单', icon: 'ledger' },
+  { v: 'archive', n: '档案', icon: 'archive' },
+];
 
 function safeDecodeURIComponent(segment: string): string {
   try {
@@ -62,75 +66,37 @@ export function App() {
   const loc = useLocation();
   const route = parseRoute(loc.pathname);
   const returnToRef = useRef('/chat');
-  const [authReady, setAuthReady] = useState(route.page === 'login');
-  const [lightbox, setLightbox] = useState<LightboxMedia | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const toastSeqRef = useRef(1);
-  const toastPausedRef = useRef(false);
+  const [viewer, setViewer] = useState<LightboxMedia | null>(null);
+  const [chatToastLift, setChatToastLift] = useState(0);
 
-  const showToast = useCallback((msg: string, tone?: ToastTone) => {
-    const text = String(msg || '');
-    const inferred: ToastTone =
-      tone ||
-      (/失败|错误|无法/.test(text)
-        ? 'error'
-        : /已保存|已导入|已加入|已复制|已导出|已开始|已置顶|已取消/.test(text)
-          ? 'success'
-          : 'default');
-    const id = toastSeqRef.current++;
-    setToasts([{ id, message: text, tone: inferred }]);
-    const scheduleRemove = () => {
-      setTimeout(() => {
-        if (toastPausedRef.current) {
-          scheduleRemove();
-          return;
-        }
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 2100);
-    };
-    scheduleRemove();
+  const handleUnauthorized = useCallback(() => {
+    const cur = window.location.pathname + window.location.search;
+    if (cur !== '/login') returnToRef.current = cur || '/chat';
+    setViewer(null);
+    navigate('/login', { replace: true });
   }, []);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      const cur = window.location.pathname + window.location.search;
-      if (cur !== '/login') returnToRef.current = cur || '/chat';
-      setAuthReady(true);
-      navigate('/login', { replace: true });
-    });
-  }, []);
+    setUnauthorizedHandler(handleUnauthorized);
+    return () => setUnauthorizedHandler(null);
+  }, [handleUnauthorized]);
 
-  useEffect(() => {
-    if (route.page === 'login') {
-      setAuthReady(true);
-      return;
-    }
-    if (authReady) return;
-    let alive = true;
-    fetch('/api/auth/status', { credentials: 'same-origin' })
-      .then((r): Promise<AuthStatusResponse> => (r.ok ? r.json() : Promise.resolve({ authenticated: true })))
-      .then((st) => {
-        if (!alive) return;
-        if (st && st.auth_enabled && !st.authenticated) {
-          const cur = window.location.pathname + window.location.search;
-          if (cur !== '/login') returnToRef.current = cur || '/chat';
-          setAuthReady(true);
-          navigate('/login', { replace: true });
-        } else {
-          setAuthReady(true);
-        }
-      })
-      .catch(() => {
-        if (alive) setAuthReady(true);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [route.page, authReady]);
+  const whereKey = `${loc.pathname}${loc.search}`;
+  const linkState = useLink({
+    enabled: route.page !== 'login',
+    where: whereKey,
+    onUnauthorized: handleUnauthorized,
+  });
 
-  // Preload all lazy page chunks on idle after first paint so tab transitions never flash
+  // Reset chat-specific toast lift when navigating away from Chat.
   useEffect(() => {
-    if (!authReady || route.page === 'login') return;
+    if (route.page !== 'chat') setChatToastLift(0);
+    placeToaster();
+  }, [route.page, loc.pathname]);
+
+  // Preload lazy page chunks during idle after boot completes.
+  useEffect(() => {
+    if (route.page === 'login' || linkState.phase === 'boot') return;
     const warm = () => {
       void Promise.all([
         loadChat(),
@@ -151,14 +117,17 @@ export function App() {
     }
     const timer = window.setTimeout(warm, 600);
     return () => window.clearTimeout(timer);
-  }, [authReady, route.page]);
+  }, [route.page, linkState.phase]);
 
-  // Global Cmd/Ctrl+K shortcut to jump to Search from any page
+  // Global Cmd/Ctrl+K shortcut: go to Search, or focus its input if already on Search.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        if (window.location.pathname !== '/search' && window.location.pathname !== '/login') {
-          e.preventDefault();
+        if (window.location.pathname === '/login') return;
+        e.preventDefault();
+        if (window.location.pathname === '/search') {
+          window.dispatchEvent(new Event('wx-focus-search'));
+        } else {
           navigate('/search');
         }
       }
@@ -167,45 +136,111 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const navItems = useMemo(
+    () =>
+      BASE_NAV.map((item) =>
+        item.v === 'archive' && linkState.stale
+          ? { ...item, dot: '同步已超过 72 小时' }
+          : item
+      ),
+    [linkState.stale]
+  );
+
+  const handleNav = useCallback((page: string) => {
+    setViewer(null);
+    const dest =
+      page === 'chat'
+        ? '/chat'
+        : page === 'search'
+          ? '/search'
+          : page === 'moments'
+            ? '/moments'
+            : page === 'articles'
+              ? '/articles'
+              : page === 'ledger'
+                ? '/ledger'
+                : '/archive';
+    navigate(dest);
+  }, []);
+
   if (route.page === 'login') {
     return (
-      <Suspense fallback={<LoadingState />}>
+      <Suspense fallback={<Page className="login" />}>
         <LoginPage
           onSuccess={() => {
-            setAuthReady(true);
             const dest =
-              returnToRef.current && returnToRef.current !== '/login' ? returnToRef.current : '/chat';
+              returnToRef.current && returnToRef.current !== '/login'
+                ? returnToRef.current
+                : '/chat';
             navigate(dest, { replace: true });
+            linkState.retry();
           }}
         />
       </Suspense>
     );
   }
 
-  if (!authReady) {
-    return <div class="wx host" />;
-  }
+  const hostClass = linkState.phase === 'lost' ? 'host lost' : 'host';
+  const isFullPageBlank =
+    linkState.phase === 'down' || linkState.phase === 'new' || linkState.phase === 'first';
+  const showBootSkeleton = linkState.phase === 'boot' || linkState.retryingCold;
 
-  return (
-    <div class="wx host">
-      <Rail active={route.page} />
-      <Suspense fallback={null}>
+  const renderPage = () => {
+    if (showBootSkeleton) {
+      return (
+        <Page className="solo">
+          <div className="flow">
+            <div className="conv">
+              <Skeleton kind="talk" />
+            </div>
+          </div>
+        </Page>
+      );
+    }
+
+    if (isFullPageBlank) {
+      return (
+        <Page className={route.page === 'archive' ? 'solo gray' : 'solo'}>
+          <Status
+            kind={linkState.phase as 'down' | 'new' | 'first'}
+            counts={linkState.firstCounts}
+            onRetry={linkState.retry}
+            onOpenChat={() => {
+              linkState.finishFirst();
+              navigate('/chat');
+            }}
+          />
+        </Page>
+      );
+    }
+
+    return (
+      <Suspense fallback={<Page className="solo" />}>
         {route.page === 'chat' && (
           <ChatPage
             roomId={route.roomId}
             aroundId={loc.params.get('around')}
-            onOpenLightbox={setLightbox}
-            showToast={showToast}
+            onOpenViewer={setViewer}
+            onToastLiftChange={setChatToastLift}
+            onRetryLink={linkState.retry}
+            isOffline={linkState.isOffline}
           />
         )}
         {route.page === 'search' && (
-          <SearchPage params={loc.params} onOpenLightbox={setLightbox} showToast={showToast} />
+          <SearchPage
+            params={loc.params}
+            onOpenViewer={setViewer}
+            onRetryLink={linkState.retry}
+            isOffline={linkState.isOffline}
+          />
         )}
         {route.page === 'moments' && (
           <MomentsPage
             aroundId={loc.params.get('around')}
             authorParam={loc.params.get('author')}
-            onOpenLightbox={setLightbox}
+            onOpenViewer={setViewer}
+            onRetryLink={linkState.retry}
+            isOffline={linkState.isOffline}
           />
         )}
         {route.page === 'articles' && (
@@ -216,36 +251,49 @@ export function App() {
                 : null
             }
             stateParam={loc.params.get('state')}
-            showToast={showToast}
+            onRetryLink={linkState.retry}
+            isOffline={linkState.isOffline}
           />
         )}
         {route.page === 'ledger' && (
           <LedgerPage
             subroute={route.subroute}
             params={loc.params}
-            showToast={showToast}
+            onRetryLink={linkState.retry}
+            isOffline={linkState.isOffline}
           />
         )}
         {route.page === 'archive' && (
           <ArchivePage
             tabParam={loc.params.get('tab')}
-            showToast={showToast}
+            stale={linkState.stale}
+            onRetryLink={linkState.retry}
+            isOffline={linkState.isOffline}
           />
         )}
       </Suspense>
+    );
+  };
 
-      <Lightbox
-        media={lightbox}
-        onClose={() => setLightbox(null)}
-        onLocate={(rid, mid) => navigate(`/chat/${encodeURIComponent(rid)}?around=${mid}`)}
-      />
-
-      <ToastDeck
-        toasts={toasts}
-        onHoverChange={(paused) => {
-          toastPausedRef.current = paused;
-        }}
-      />
-    </div>
+  return (
+    <Page className={hostClass}>
+      <div className="railw">
+        <Nav items={navItems} value={route.page} onPick={handleNav} />
+      </div>
+      {renderPage()}
+      {viewer && (
+        <div className="over">
+          <Viewer
+            media={viewer}
+            onClose={() => setViewer(null)}
+            onLocate={(rid, mid) => {
+              setViewer(null);
+              navigate(`/chat/${encodeURIComponent(rid)}?around=${mid}`);
+            }}
+          />
+        </div>
+      )}
+      <Toaster lift={viewer ? 44 : chatToastLift} />
+    </Page>
   );
 }
