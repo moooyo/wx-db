@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite';
-import preact from '@preact/preset-vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 function stripLegacyWoff() {
   return {
@@ -20,14 +21,14 @@ function stripLegacyWoff() {
 }
 
 export default defineConfig({
-  plugins: [preact(), stripLegacyWoff()],
+  plugins: [tailwindcss(), react(), stripLegacyWoff()],
   base: '/',
   build: {
     outDir: 'dist',
     emptyOutDir: true,
     assetsDir: 'ui/assets',
     sourcemap: false,
-    target: 'es2020',
+    target: 'es2022',
     assetsInlineLimit: 0,
   },
   server: {

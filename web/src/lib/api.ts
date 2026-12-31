@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useState } from 'react';
 import type { RecentSearchEntry } from './ui-types';
 
 export function prefersReducedMotion(): boolean {
@@ -54,11 +54,34 @@ export function useLocation(): AppLocation {
   return loc;
 }
 
-// ---- Auth-aware API client ----
+// ---- Auth-aware API client & connectivity hooks ----
 
 let onUnauthorized: (() => void) | null = null;
 export function setUnauthorizedHandler(fn: (() => void) | null): void {
   onUnauthorized = fn;
+}
+
+let onNetworkDisconnect: (() => void) | null = null;
+let onNetworkReachable: (() => void) | null = null;
+const reconnectListeners = new Set<() => void>();
+
+export function setConnectivityHandlers(handlers: {
+  onDisconnect: (() => void) | null;
+  onReachable: (() => void) | null;
+}): void {
+  onNetworkDisconnect = handlers.onDisconnect;
+  onNetworkReachable = handlers.onReachable;
+}
+
+export function subscribeReconnect(fn: () => void): () => void {
+  reconnectListeners.add(fn);
+  return () => {
+    reconnectListeners.delete(fn);
+  };
+}
+
+export function emitReconnect(): void {
+  reconnectListeners.forEach((fn) => fn());
 }
 
 export class ApiError extends Error {
@@ -70,11 +93,30 @@ export class ApiError extends Error {
   }
 }
 
+export function isConnectivityError(err: unknown, url = ''): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof ApiError) {
+    if (err.status === 503 && url.startsWith('/api/admin/maintenance/enrich')) {
+      return false;
+    }
+    return err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  return false;
+}
+
 export async function apiFetch(url: string, opts: RequestInit = {}): Promise<Response> {
-  const resp = await fetch(url, {
-    credentials: 'same-origin',
-    ...opts,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      credentials: 'same-origin',
+      ...opts,
+    });
+  } catch (err) {
+    if (err instanceof TypeError && !url.startsWith('/api/auth/')) {
+      onNetworkDisconnect?.();
+    }
+    throw err;
+  }
   if (resp.status === 401) {
     if (onUnauthorized && !url.startsWith('/api/auth/')) {
       onUnauthorized();
@@ -83,7 +125,14 @@ export async function apiFetch(url: string, opts: RequestInit = {}): Promise<Res
   }
   if (!resp.ok) {
     const txt = await resp.text().catch(() => '');
-    throw new ApiError(resp.status, txt || `HTTP ${resp.status}`);
+    const apiErr = new ApiError(resp.status, txt || `HTTP ${resp.status}`);
+    if (!url.startsWith('/api/auth/') && isConnectivityError(apiErr, url)) {
+      onNetworkDisconnect?.();
+    }
+    throw apiErr;
+  }
+  if (!url.startsWith('/api/auth/')) {
+    onNetworkReachable?.();
   }
   return resp;
 }
@@ -244,17 +293,21 @@ export function fmtDate(ts: number | null | undefined): string {
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
 }
 
-/** Today -> `12:15`; this year -> `12月24日`; prior years -> `2025年7月19日` */
+/** Today -> `12:15`; yesterday -> `昨天`; this year -> `12月24日`; prior years -> `2025年7月19日` */
 export function fmtShortDate(ts: number | null | undefined): string {
   if (!ts) return '';
   const d = new Date(ts * 1000);
   const now = new Date();
-  if (
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  ) {
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  if (sameDay(d, now)) {
     return fmtTime(ts);
+  }
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameDay(d, yesterday)) {
+    return '昨天';
   }
   return fmtDate(ts);
 }

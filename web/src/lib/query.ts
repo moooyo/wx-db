@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { subscribeReconnect } from './api';
 
 export interface CacheEntry<T = unknown> {
   data: T;
@@ -270,6 +271,9 @@ export function useQuery<T>(
     };
   });
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   const abortRef = useRef<AbortController | null>(null);
   const versionRef = useRef(0);
 
@@ -352,8 +356,15 @@ export function useQuery<T>(
       }
     });
 
+    const unsubReconnect = subscribeReconnect(() => {
+      if (stateRef.current.error) {
+        void execute(true);
+      }
+    });
+
     return () => {
       unsubscribe();
+      unsubReconnect();
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;

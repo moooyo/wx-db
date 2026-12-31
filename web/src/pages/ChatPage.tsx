@@ -1,105 +1,154 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Button,
+  ContextMenu,
+  Page,
+  Popup,
+  Toolbar,
+  at,
+  fail,
+  say,
+  type Act,
+  type At,
+  type Tool,
+} from '../glass/ui';
+import { useFit } from '../hooks/useFit';
+import { glide } from '../hooks/useGlide';
 import {
   apiJson,
   apiPost,
   dayToLocalUnixStart,
   fmtDateKey,
   fmtFullDate,
+  fmtFullDateTime,
   fmtMonthKey,
   isPlayableVideo,
   navigate,
-  prefersReducedMotion,
+  parseJsonSafe,
   qs,
 } from '../lib/api';
 import { getPageState, savePageState } from '../lib/pageMemory';
 import { queryClient } from '../lib/query';
 import type {
   AnchorRect,
-  ForwardPopoverState,
+  AttachmentRow,
+  ContactProfile,
+  ForwardItem,
   LightboxMedia,
-  MessageDetailPopoverState,
-  ProfilePopoverState,
   RoomMediaPage,
   RoomPinResponse,
   RoomSummary,
   SenderFilterState,
-  ShowToastFn,
   WebMessageRow,
 } from '../lib/ui-types';
-import { EmptyState } from '../components/Motion';
-import {
-  ContextMenu,
-  ForwardPopover,
-  MessageDetailPopover,
-  ProfilePopover,
-} from '../components/Overlays';
-import { ChatHeader, ChatToolbar } from './chat/ChatHeader';
+import { ForwardContent } from '../components/ForwardContent';
+import { Note } from '../components/Note';
+import { Person, type PersonAction } from '../components/Person';
 import { ChatTimeline } from './chat/ChatTimeline';
-import { RoomCalendarPopover } from './chat/RoomCalendarPopover';
+import { RoomCalendar } from './chat/RoomCalendar';
 import { RoomListSidebar } from './chat/RoomListSidebar';
 import { RoomMediaDrawer } from './chat/RoomMediaDrawer';
-import { RoomProfilePopover } from './chat/RoomProfilePopover';
 
 export interface ChatPageProps {
   roomId: string | null;
   aroundId: string | null;
-  onOpenLightbox: (media: LightboxMedia) => void;
-  showToast: ShowToastFn;
+  onOpenViewer: (media: LightboxMedia) => void;
+  onToastLiftChange: (lift: number) => void;
+  onRetryLink: () => void;
+  isOffline: boolean;
 }
 
 const PAGE_LIMIT = 60;
 const FAR_MAX_INT = 9_000_000_000_000;
 
-export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPageProps) {
-  const rootRef = useRef<HTMLDivElement>(null);
+// In-memory cache of last loaded timeline per room so previously visited rooms stay readable offline.
+const roomMessageCache = new Map<string, WebMessageRow[]>();
+
+type ChatPopupState =
+  | {
+      kind: 'person';
+      handle: string;
+      fromHeader: boolean;
+      at: At;
+      side: 'right' | 'bottom';
+    }
+  | {
+      kind: 'room';
+      fromHeader: boolean;
+      at: At;
+      side: 'right' | 'bottom';
+    }
+  | {
+      kind: 'note';
+      message: WebMessageRow;
+      at: At;
+    }
+  | {
+      kind: 'forward';
+      title: string;
+      items: ForwardItem[];
+      attachments: AttachmentRow[];
+      messageId: number;
+      at: At;
+    };
+
+export function ChatPage({
+  roomId,
+  aroundId,
+  onOpenViewer,
+  onToastLiftChange,
+  onRetryLink,
+  isOffline,
+}: ChatPageProps) {
   const timelineRef = useRef<HTMLDivElement>(null);
   const drawerScrRef = useRef<HTMLDivElement>(null);
   const flipPrepRef = useRef<(() => void) | null>(null);
   const confirmedPinsRef = useRef<Set<string>>(new Set());
-  const lightboxSeqRef = useRef(0);
+  const viewerSeqRef = useRef(0);
 
-  const [roomsCache, setRoomsCache] = useState<RoomSummary[]>([]);
-  const [pinOverrides, setPinOverrides] = useState<Record<string, number | null>>({});
-  const [activeRoom, setActiveRoom] = useState<RoomSummary | null>(null);
-  const [messages, setMessages] = useState<WebMessageRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const [loadingNewer, setLoadingNewer] = useState(false);
-  const [hasOlder, setHasOlder] = useState(true);
-  const [hasNewer, setHasNewer] = useState(false);
-  const [awayFromBottom, setAwayFromBottom] = useState(false);
-
-  const [senderFilter, setSenderFilter] = useState<
-    (SenderFilterState & { avatar?: string | null }) | null
-  >(null);
   const [infoOpen, setInfoOpen] = useState<boolean>(() => {
     const saved = getPageState<boolean>('chat:infoOpen');
     if (saved !== undefined) return saved;
     return typeof window !== 'undefined' ? window.innerWidth > 1180 : true;
   });
   const [movedSide, setMovedSide] = useState(false);
+
+  const { nar, pageRef } = useFit((isNar) => {
+    setInfoOpen(!isNar);
+  });
+
+  const [roomsCache, setRoomsCache] = useState<RoomSummary[]>([]);
+  const [pinOverrides, setPinOverrides] = useState<Record<string, number | null>>({});
+  const [activeRoom, setActiveRoom] = useState<RoomSummary | null>(null);
+  const [messages, setMessages] = useState<WebMessageRow[]>(() =>
+    roomId ? roomMessageCache.get(roomId) || [] : []
+  );
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  const [newerError, setNewerError] = useState(false);
+  const [hasOlder, setHasOlder] = useState(true);
+  const [hasNewer, setHasNewer] = useState(false);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
+
+  const [senderFilter, setSenderFilter] = useState<SenderFilterState | null>(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [visibleDay, setVisibleDay] = useState<string | null>(null);
   const [visibleYm, setVisibleYm] = useState<string>(() => fmtMonthKey(Date.now() / 1000));
   const [visibleDateLabel, setVisibleDateLabel] = useState<string>('');
   const [jumpKey, setJumpKey] = useState(0);
   const [jumpDirY, setJumpDirY] = useState('22px');
-
   const [flashMsgId, setFlashMsgId] = useState<number | null>(null);
   const [ocrOpen, setOcrOpen] = useState<Record<string, boolean>>({});
-  const [roomMenu, setRoomMenu] = useState<{ room: RoomSummary; rect: AnchorRect } | null>(null);
-  const [msgMenu, setMsgMenu] = useState<{ message: WebMessageRow; rect: AnchorRect } | null>(null);
-  const [detailPop, setDetailPop] = useState<MessageDetailPopoverState | null>(null);
-  const [profilePop, setProfilePop] = useState<ProfilePopoverState | null>(null);
-  const [roomProfilePop, setRoomProfilePop] = useState<{
-    rect: AnchorRect;
-    placement: 'below' | 'side';
-  } | null>(null);
-  const [forwardPop, setForwardPop] = useState<ForwardPopoverState | null>(null);
+  const [loadedProfile, setLoadedProfile] = useState<ContactProfile | null>(null);
+
+  const [menu, setMenu] = useState<{ at: At; items: Act[] } | null>(null);
+  const [pop, setPop] = useState<ChatPopupState | null>(null);
 
   const reqSeqRef = useRef(0);
   const flashTimerRef = useRef<number | null>(null);
-  const narrowRef = useRef<boolean | undefined>(undefined);
   const pinnedToBottomRef = useRef(true);
   const pendingScrollRef = useRef<
     | { kind: 'bottom' }
@@ -109,28 +158,16 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     | null
   >(null);
 
-  // Sync responsive info drawer state on width crossing 1180px
+  // Report toast lift when "回到最新" pill is visible
+  const showBackToLatest = Boolean(roomId && !loadError && (awayFromBottom || hasNewer));
   useEffect(() => {
-    const el = rootRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      const narrow = el.offsetWidth <= 1180;
-      const first = narrowRef.current === undefined;
-      if (narrow === narrowRef.current) return;
-      narrowRef.current = narrow;
-      if (narrow || !first) {
-        setInfoOpen(!narrow);
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+    onToastLiftChange(showBackToLatest ? 52 : 0);
+  }, [showBackToLatest, onToastLiftChange]);
 
   const handleRegisterFlipPrep = useCallback((fn: () => void) => {
     flipPrepRef.current = fn;
   }, []);
 
-  // Unified pin/unpin handler shared by room right-click menu & RoomProfilePopover
   const handleTogglePin = useCallback(
     async (room: RoomSummary) => {
       const rid = room.room_id;
@@ -141,7 +178,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       confirmedPinsRef.current.delete(rid);
       flipPrepRef.current?.();
       setPinOverrides((prev) => ({ ...prev, [rid]: optimisticTs }));
-      setActiveRoom((prev) => (prev && prev.room_id === rid ? { ...prev, pinned_ts: optimisticTs } : prev));
+      setActiveRoom((prev) =>
+        prev && prev.room_id === rid ? { ...prev, pinned_ts: optimisticTs } : prev
+      );
 
       try {
         const res = await apiPost<RoomPinResponse>(
@@ -154,7 +193,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           prev && prev.room_id === rid ? { ...prev, pinned_ts: res.pinned_ts } : prev
         );
         queryClient.invalidate('/api/rooms');
-        showToast(nextPinned ? '已置顶' : '已取消置顶');
       } catch {
         flipPrepRef.current?.();
         setPinOverrides((prev) => {
@@ -165,13 +203,12 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         setActiveRoom((prev) =>
           prev && prev.room_id === rid ? { ...prev, pinned_ts: prevTs ?? null } : prev
         );
-        showToast('置顶操作失败', 'error');
+        fail('没有置顶', () => void handleTogglePin(room));
       }
     },
-    [pinOverrides, showToast]
+    [pinOverrides]
   );
 
-  // Auto-select first room on desktop when landing at /chat & clean confirmed pinOverrides after reload
   const handleRoomsLoaded = useCallback(
     (list: RoomSummary[], rawItems: RoomSummary[]) => {
       setRoomsCache(list);
@@ -206,7 +243,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     [roomId]
   );
 
-  // Keep activeRoom synced with roomId + roomsCache
   useEffect(() => {
     if (!roomId) {
       setActiveRoom(null);
@@ -232,9 +268,15 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
   }, [roomId, roomsCache]);
 
   const triggerFlash = useCallback((id: number) => {
-    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     setFlashMsgId(id);
     flashTimerRef.current = window.setTimeout(() => setFlashMsgId(null), 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    };
   }, []);
 
   const updateDateFromMessages = useCallback((rows: WebMessageRow[], atBottom: boolean) => {
@@ -245,7 +287,6 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     setVisibleDateLabel(fmtFullDate(pick.sent_ts));
   }, []);
 
-  // Load initial messages (either latest or around anchor)
   const loadRoomWindow = useCallback(
     async (
       targetRoomId: string,
@@ -257,9 +298,22 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       } = {}
     ) => {
       const seq = ++reqSeqRef.current;
-      setLoading(true);
+      const cached = !opts.around && !opts.sender ? roomMessageCache.get(targetRoomId) : undefined;
+      if (cached && cached.length > 0) {
+        setMessages(cached);
+        setLoadError(false);
+        setLoading(false);
+        pendingScrollRef.current = { kind: 'bottom' };
+        updateDateFromMessages(cached, true);
+      } else {
+        setLoading(true);
+        setLoadError(false);
+      }
       setLoadingOlder(false);
+      setOlderError(false);
       setLoadingNewer(false);
+      setNewerError(false);
+
       try {
         const rows = await apiJson<WebMessageRow[]>(
           `/api/rooms/${encodeURIComponent(targetRoomId)}/messages${qs({
@@ -270,6 +324,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         );
         if (seq !== reqSeqRef.current) return;
         const list = Array.isArray(rows) ? rows : [];
+        if (!opts.around && !opts.sender) {
+          roomMessageCache.set(targetRoomId, list);
+        }
         if (opts.around) {
           pendingScrollRef.current = { kind: 'msg', id: opts.around, ratio: 0.34 };
           setHasNewer(true);
@@ -285,10 +342,14 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           setJumpDirY(opts.jumpDir === 'up' ? '-22px' : '22px');
           setJumpKey((k) => k + 1);
         }
+        setLoadError(false);
         setMessages(list);
         updateDateFromMessages(list, !opts.around);
       } catch {
-        if (seq === reqSeqRef.current) setMessages([]);
+        if (seq === reqSeqRef.current && (!cached || cached.length === 0)) {
+          setMessages([]);
+          setLoadError(true);
+        }
       } finally {
         if (seq === reqSeqRef.current) setLoading(false);
       }
@@ -296,17 +357,22 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     [triggerFlash, updateDateFromMessages]
   );
 
-  // Reload whenever roomId, aroundId, or senderFilter changes
+  // Track roomId transitions so senderFilter resets synchronously without stale fetch
+  const prevRoomRef = useRef<string | null>(roomId);
   useEffect(() => {
     setCalendarOpen(false);
-    setRoomMenu(null);
-    setMsgMenu(null);
-    setDetailPop(null);
-    setProfilePop(null);
-    setRoomProfilePop(null);
-    setForwardPop(null);
+    setMenu(null);
+    setPop(null);
+    setLoadedProfile(null);
+    const roomChanged = prevRoomRef.current !== roomId;
+    prevRoomRef.current = roomId;
+    if (roomChanged && senderFilter) {
+      setSenderFilter(null);
+      return;
+    }
     if (!roomId) {
       setMessages([]);
+      setLoadError(false);
       return;
     }
     const anchor = aroundId && /^\d+$/.test(aroundId) ? Number(aroundId) : null;
@@ -317,30 +383,30 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     });
   }, [roomId, aroundId, senderFilter?.handle, loadRoomWindow]);
 
-  // Reset sender filter when changing rooms
+  // Auto-refetch failed room when server reconnects
+  const wasOfflineRef = useRef(isOffline);
   useEffect(() => {
-    setSenderFilter(null);
-  }, [roomId]);
+    if (wasOfflineRef.current && !isOffline && loadError && roomId) {
+      const anchor = aroundId && /^\d+$/.test(aroundId) ? Number(aroundId) : null;
+      void loadRoomWindow(roomId, { around: anchor, sender: senderFilter?.handle ?? null });
+    }
+    wasOfflineRef.current = isOffline;
+  }, [isOffline, loadError, roomId, aroundId, senderFilter?.handle, loadRoomWindow]);
 
-  // Keep latest message fully in view if the timeline resizes while pinned at bottom
+  // Keep latest message pinned at bottom on viewport resize or image load (spec/01-chat.md)
   useEffect(() => {
     const sc = timelineRef.current;
     if (!sc || typeof ResizeObserver === 'undefined') return;
-    let prevW = sc.clientWidth;
-    let prevH = sc.clientHeight;
     const ro = new ResizeObserver(() => {
-      if (sc.clientWidth === prevW && sc.clientHeight === prevH) return;
-      prevW = sc.clientWidth;
-      prevH = sc.clientHeight;
       if (pinnedToBottomRef.current && !pendingScrollRef.current) {
         sc.scrollTop = sc.scrollHeight;
       }
     });
     ro.observe(sc);
+    if (sc.firstElementChild) ro.observe(sc.firstElementChild);
     return () => ro.disconnect();
-  }, [roomId]);
+  }, [roomId, messages.length > 0]);
 
-  // Settle scroll position synchronously after messages render (zero visible jump!)
   useLayoutEffect(() => {
     const sc = timelineRef.current;
     const pend = pendingScrollRef.current;
@@ -357,14 +423,16 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       const el = sc.querySelector<HTMLElement>(`[data-mid="${pend.id}"]`);
       if (el) {
         sc.scrollTop +=
-          el.getBoundingClientRect().top - sc.getBoundingClientRect().top - sc.clientHeight * pend.ratio;
+          el.getBoundingClientRect().top -
+          sc.getBoundingClientRect().top -
+          sc.clientHeight * pend.ratio;
       }
       return;
     }
     if (pend.kind === 'day') {
       const el = sc.querySelector<HTMLElement>(`[data-mid="${pend.id}"]`);
       if (el) {
-        sc.scrollTop += el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 72;
+        sc.scrollTop += el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 68;
       }
       return;
     }
@@ -379,10 +447,11 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     }
   }, [messages]);
 
-  // Jump to a specific calendar day (`YYYY-MM-DD`) using after_ts + older backfill
   const handlePickCalendarDay = useCallback(
-    async (ymd: string) => {
+    async (ym: string, d: number) => {
       if (!roomId) return;
+      const ymd = `${ym}-${String(d).padStart(2, '0')}`;
+      setCalendarOpen(false);
       const dayStart = dayToLocalUnixStart(ymd);
       if (dayStart == null) return;
       const seq = ++reqSeqRef.current;
@@ -401,11 +470,10 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         if (seq !== reqSeqRef.current) return;
         const firstTarget = afterRows[0];
         if (!firstTarget) {
-          showToast('当天没有找到消息');
+          fail('当天没有找到消息');
           setLoading(false);
           return;
         }
-        // Backfill one small page above so the user can scroll up immediately
         const prevRows = await apiJson<WebMessageRow[]>(
           `/api/rooms/${encodeURIComponent(roomId)}/messages${qs({
             before_ts: firstTarget.sent_ts,
@@ -424,22 +492,25 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         setJumpDirY(dir === 'up' ? '-22px' : '22px');
         setJumpKey((k) => k + 1);
         setVisibleDay(ymd);
-        setVisibleYm(ymd.slice(0, 7));
+        setVisibleYm(ym);
         setVisibleDateLabel(fmtFullDate(firstTarget.sent_ts));
+        setLoadError(false);
         setMessages(merged);
+      } catch {
+        if (seq === reqSeqRef.current) fail('没有跳转成功');
       } finally {
         if (seq === reqSeqRef.current) setLoading(false);
       }
     },
-    [roomId, visibleDay, showToast]
+    [roomId, visibleDay]
   );
 
-  // Prepend older messages preserving exact viewport anchor
   const loadOlder = useCallback(async () => {
     if (!roomId || loadingOlder || !hasOlder || messages.length === 0) return;
     const sc = timelineRef.current;
     const first = messages[0];
     setLoadingOlder(true);
+    setOlderError(false);
     const seq = reqSeqRef.current;
     try {
       const older = await apiJson<WebMessageRow[]>(
@@ -472,19 +543,20 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       setHasOlder(older.length >= PAGE_LIMIT);
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
-        const fresh = older.filter((m) => !seen.has(m.id));
-        return [...fresh, ...prev];
+        return [...older.filter((m) => !seen.has(m.id)), ...prev];
       });
+    } catch {
+      if (seq === reqSeqRef.current) setOlderError(true);
     } finally {
-      setLoadingOlder(false);
+      if (seq === reqSeqRef.current) setLoadingOlder(false);
     }
   }, [roomId, loadingOlder, hasOlder, messages, senderFilter?.handle]);
 
-  // Append newer messages when browsing history
   const loadNewer = useCallback(async () => {
     if (!roomId || loadingNewer || !hasNewer || messages.length === 0) return;
     const last = messages[messages.length - 1];
     setLoadingNewer(true);
+    setNewerError(false);
     const seq = reqSeqRef.current;
     try {
       const newer = await apiJson<WebMessageRow[]>(
@@ -504,12 +576,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           return [...prev, ...newer.filter((m) => !seen.has(m.id))];
         });
       }
+    } catch {
+      if (seq === reqSeqRef.current) setNewerError(true);
     } finally {
-      setLoadingNewer(false);
+      if (seq === reqSeqRef.current) setLoadingNewer(false);
     }
   }, [roomId, loadingNewer, hasNewer, messages, senderFilter?.handle]);
 
-  // Track visible message date & edge infinite pagination on scroll
   const handleTimelineScroll = useCallback(() => {
     const sc = timelineRef.current;
     if (!sc || pendingScrollRef.current) return;
@@ -517,7 +590,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     const atBottom = !hasNewer && distBottom <= 48;
     pinnedToBottomRef.current = atBottom;
-    setAwayFromBottom(hasNewer || distBottom > 180);
+    setAwayFromBottom(hasNewer || distBottom > 220);
 
     if (atBottom && messages.length > 0) {
       const latest = messages[messages.length - 1];
@@ -535,7 +608,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       let foundTs = 0;
       for (let i = 0; i < anchors.length; i++) {
         const a = anchors[i];
-        if (a.getBoundingClientRect().top - top <= 140) {
+        if (a.getBoundingClientRect().top - top <= 150) {
           foundDay = a.dataset.day || null;
           foundYm = a.dataset.ym || null;
           foundTs = Number(a.dataset.ts || 0);
@@ -550,9 +623,9 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
       }
     }
 
-    if (sc.scrollTop < 160 && hasOlder && !loadingOlder) {
+    if (!isOffline && !olderError && sc.scrollTop < 160 && hasOlder && !loadingOlder) {
       void loadOlder();
-    } else if (distBottom < 260 && hasNewer && !loadingNewer) {
+    } else if (!isOffline && !newerError && distBottom < 260 && hasNewer && !loadingNewer) {
       void loadNewer();
     }
   }, [
@@ -563,27 +636,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     hasNewer,
     loadingOlder,
     loadingNewer,
+    olderError,
+    newerError,
+    isOffline,
     loadOlder,
     loadNewer,
   ]);
 
-  // Jump to quote / drawer message: smooth scroll if loaded, else load around anchor with fade-in
   const handleJumpToMessage = useCallback(
     (targetId: number) => {
-      if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
-        setInfoOpen(false);
-      }
+      if (nar) setInfoOpen(false);
       const sc = timelineRef.current;
       const existing = sc?.querySelector<HTMLElement>(`[data-mid="${targetId}"]`);
       if (sc && existing) {
-        const delta =
-          existing.getBoundingClientRect().top -
-          sc.getBoundingClientRect().top -
-          sc.clientHeight * 0.34;
-        sc.scrollBy({
-          top: delta,
-          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-        });
+        glide(
+          sc,
+          () => sc.querySelector<HTMLElement>(`[data-mid="${targetId}"]`),
+          sc.clientHeight * 0.34
+        );
         triggerFlash(targetId);
         return;
       }
@@ -595,56 +665,46 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         });
       }
     },
-    [roomId, loadRoomWindow, triggerFlash]
+    [nar, roomId, loadRoomWindow, triggerFlash]
   );
 
-  // Room-wide Lightbox opener: opens IMMEDIATELY on click, then enriches full room gallery in background
-  const handleOpenRoomLightbox = useCallback(
+  // Open viewer immediately, then enrich with full room image/video gallery in background
+  const handleOpenRoomViewer = useCallback(
     async (clicked: LightboxMedia, triggerContainer: HTMLElement | null) => {
-      const seq = ++lightboxSeqRef.current;
+      const seq = ++viewerSeqRef.current;
 
       const isVisibleThumb = (el: HTMLElement, box: HTMLElement | null): AnchorRect | null => {
         const r = el.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) return null;
+        if (r.width <= 4 || r.height <= 4) return null;
         if (box) {
           const br = box.getBoundingClientRect();
-          if (r.bottom <= br.top || r.top >= br.bottom || r.right <= br.left || r.left >= br.right) {
-            return null;
-          }
+          if (r.bottom <= br.top + 40 || r.top >= br.bottom - 20) return null;
         }
-        if (
-          r.bottom <= 0 ||
-          r.top >= window.innerHeight ||
-          r.right <= 0 ||
-          r.left >= window.innerWidth
-        ) {
+        if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) {
           return null;
         }
         return r;
       };
 
-      const findThumbInScope = (
-        scope: ParentNode,
-        clipBox: HTMLElement | null,
-        item: LightboxMedia
-      ): AnchorRect | null => {
+      const findThumb = (scope: ParentNode, clipBox: HTMLElement | null, item: LightboxMedia) => {
         const shas = [item.sha256, item.thumbSha256].filter((s): s is string => Boolean(s));
-        const mid = item.messageId;
-        if (mid != null) {
+        if (item.messageId != null) {
           for (const sha of shas) {
             const els = scope.querySelectorAll<HTMLElement>(
-              `[data-thumb-mid="${mid}"][data-thumb-sha="${CSS.escape(sha)}"]`
+              `[data-thumb-mid="${item.messageId}"][data-thumb-sha="${CSS.escape(sha)}"]`
             );
-            for (let i = 0; i < els.length; i++) {
-              const r = isVisibleThumb(els[i], clipBox);
+            for (const el of els) {
+              const r = isVisibleThumb(el, clipBox);
               if (r) return r;
             }
           }
         }
         for (const sha of shas) {
-          const els = scope.querySelectorAll<HTMLElement>(`[data-thumb-sha="${CSS.escape(sha)}"]`);
-          for (let i = 0; i < els.length; i++) {
-            const r = isVisibleThumb(els[i], clipBox);
+          const els = scope.querySelectorAll<HTMLElement>(
+            `[data-thumb-sha="${CSS.escape(sha)}"]`
+          );
+          for (const el of els) {
+            const r = isVisibleThumb(el, clipBox);
             if (r) return r;
           }
         }
@@ -653,20 +713,13 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
 
       const getThumbRect = (item: LightboxMedia): AnchorRect | null => {
         if (triggerContainer && triggerContainer.isConnected) {
-          const inside = findThumbInScope(triggerContainer, triggerContainer, item);
+          const inside = findThumb(triggerContainer, triggerContainer, item);
           if (inside) return inside;
         }
-        const root = rootRef.current;
-        if (root) {
-          const inRoot = findThumbInScope(root, null, item);
-          if (inRoot) return inRoot;
-        }
-        return findThumbInScope(document, null, item);
+        return findThumb(document, null, item);
       };
 
-      // Open immediately with clicked item so thumbnail expand has zero network latency
-      onOpenLightbox({ ...clicked, getThumbRect });
-
+      onOpenViewer({ ...clicked, getThumbRect });
       if (!roomId) return;
 
       try {
@@ -678,21 +731,15 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             `/api/rooms/${encodeURIComponent(roomId)}/media?kind=video&limit=60&count=0`
           ).catch(() => ({ items: [] as RoomMediaPage['items'], total: null, next_cursor: null })),
         ]);
+        if (seq !== viewerSeqRef.current || !document.querySelector('.lbv:not(.out)')) return;
 
-        // Skip stale enrichment if another lightbox opened or user already dismissed it
-        if (seq !== lightboxSeqRef.current || !document.querySelector('.lbv:not(.out)')) {
-          return;
-        }
-
-        const gallery: LightboxMedia[] = [];
+        const loadedById = new Map(messages.map((m) => [m.id, m]));
         const combined = [
           ...imgs.items.map((it) => ({ it, kind: 'image' as const })),
           ...vids.items.map((it) => ({ it, kind: 'video' as const })),
         ].sort((a, b) => a.it.sent_ts - b.it.sent_ts || a.it.message_id - b.it.message_id);
 
-        const loadedById = new Map<number, WebMessageRow>();
-        for (const msg of messages) loadedById.set(msg.id, msg);
-
+        const gallery: LightboxMedia[] = [];
         for (const { it, kind } of combined) {
           const playable = kind === 'video' ? isPlayableVideo(it) : false;
           const sha =
@@ -717,7 +764,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             liveVideoSha256: pairedLiveSha,
             kind,
             coverOnly: kind === 'video' && !playable,
-            notice: kind === 'video' && !playable ? '视频没有存下来，只有封面' : undefined,
+            notice: kind === 'video' && !playable ? '视频未保存，只有封面' : undefined,
             durationMs: it.duration_ms,
             roomId,
             messageId: it.message_id,
@@ -732,9 +779,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
         let foundIdx = gallery.findIndex(
           (g) => g.sha256 === clicked.sha256 && (!clicked.messageId || g.messageId === clicked.messageId)
         );
-        if (foundIdx < 0) {
-          foundIdx = gallery.findIndex((g) => g.sha256 === clicked.sha256);
-        }
+        if (foundIdx < 0) foundIdx = gallery.findIndex((g) => g.sha256 === clicked.sha256);
         if (foundIdx >= 0) {
           const base = gallery[foundIdx];
           gallery[foundIdx] = {
@@ -743,7 +788,7 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
             senderAvatar: clicked.senderAvatar ?? base.senderAvatar,
             liveVideoSha256: clicked.liveVideoSha256 ?? base.liveVideoSha256,
           };
-          onOpenLightbox({
+          onOpenViewer({
             ...gallery[foundIdx],
             items: gallery,
             index: foundIdx,
@@ -752,45 +797,24 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
           });
         }
       } catch {
-        // Keep the already-opened single-item Lightbox intact
+        // Keep single-item viewer open
       }
     },
-    [roomId, messages, onOpenLightbox]
+    [roomId, messages, onOpenViewer]
   );
 
-  const handleCopyMessage = useCallback(
-    (m: WebMessageRow) => {
-      const txt = m.text || m.attachments?.[0]?.ocr_text || m.attachments?.[0]?.transcript_text || '';
-      if (!txt) {
-        showToast('这条消息没有文字');
-        return;
-      }
-      navigator.clipboard
-        ?.writeText(txt)
-        .then(() => showToast('已复制'))
-        .catch(() => showToast('复制失败', 'error'));
-    },
-    [showToast]
-  );
-
-  const msgMenuItems = useMemo(() => {
-    if (!msgMenu) return [];
-    const m = msgMenu.message;
-    const rect = msgMenu.rect;
-    const items = [
-      { label: '复制', onSelect: () => handleCopyMessage(m) },
-      { label: '备注与标签', onSelect: () => setDetailPop({ message: m, rect }) },
-    ];
-    if (activeRoom?.kind === 'group' && !m.outgoing && !senderFilter) {
-      const name = m.sender_name || m.sender;
-      items.push({
-        label: `只看${name}`,
-        onSelect: () =>
-          setSenderFilter({ handle: m.sender, name, avatar: m.sender_avatar }),
-      });
+  const handleCopyMessage = useCallback((m: WebMessageRow) => {
+    const txt =
+      m.text || m.attachments?.[0]?.ocr_text || m.attachments?.[0]?.transcript_text || '';
+    if (!txt) {
+      fail('这条消息没有文字');
+      return;
     }
-    return items;
-  }, [msgMenu, activeRoom?.kind, senderFilter, handleCopyMessage]);
+    navigator.clipboard
+      ?.writeText(txt)
+      .then(() => say('已复制'))
+      .catch(() => fail('没有复制'));
+  }, []);
 
   const fallbackRoom: RoomSummary | null = useMemo(() => {
     if (activeRoom) {
@@ -832,32 +856,149 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
     };
   }, [activeRoom, roomId, pinOverrides]);
 
+  const isGroup = fallbackRoom?.kind === 'group';
   const dateBtnText =
     visibleDateLabel || (fallbackRoom?.last_ts ? fmtFullDate(fallbackRoom.last_ts) : '跳转日期');
 
-  const roomMenuPinned = roomMenu
-    ? ((roomMenu.room.room_id in pinOverrides
-        ? pinOverrides[roomMenu.room.room_id]
-        : roomMenu.room.pinned_ts) || 0) > 0
-    : false;
+  const openMsgContextMenu = useCallback(
+    (m: WebMessageRow, anchor: At) => {
+      const items: Act[] = [
+        { n: '复制', go: () => handleCopyMessage(m) },
+        { n: '备注与标签', go: () => setPop({ kind: 'note', message: m, at: anchor }) },
+      ];
+      if (fallbackRoom?.kind === 'group' && !m.outgoing && !senderFilter) {
+        const name = m.sender_name || m.sender;
+        items.push({
+          n: `只看${name}`,
+          go: () => setSenderFilter({ handle: m.sender, name }),
+        });
+      }
+      setMenu({ at: anchor, items });
+    },
+    [fallbackRoom?.kind, senderFilter, handleCopyMessage]
+  );
+
+  const openRoomContextMenu = useCallback(
+    (room: RoomSummary, anchor: At) => {
+      const pinned = ((room.room_id in pinOverrides ? pinOverrides[room.room_id] : room.pinned_ts) || 0) > 0;
+      setMenu({
+        at: anchor,
+        items: [
+          { n: pinned ? '取消置顶' : '置顶', go: () => void handleTogglePin(room) },
+          {
+            n: '在此会话中检索',
+            go: () => navigate(`/search${qs({ room: room.room_id })}`),
+          },
+        ],
+      });
+    },
+    [pinOverrides, handleTogglePin]
+  );
+
+  const tools: Tool[] = useMemo(() => {
+    if (!fallbackRoom) return [];
+    return [
+      { icon: 'calendar', text: dateBtnText, label: '跳转到日期', pop: true },
+      {
+        icon: 'search',
+        label: '在此会话中检索',
+        onPress: () => navigate(`/search${qs({ room: fallbackRoom.room_id })}`),
+      },
+      {
+        icon: 'panel',
+        label: isGroup ? '成员与文件' : '图片与文件',
+        on: infoOpen,
+        onPress: () => {
+          setMovedSide(true);
+          setInfoOpen((v) => {
+            const next = !v;
+            savePageState('chat:infoOpen', next);
+            return next;
+          });
+        },
+      },
+    ];
+  }, [fallbackRoom, dateBtnText, isGroup, infoOpen]);
+
+  // Build Person popover actions per spec/00-shared.md
+  const personActions: PersonAction[] = useMemo(() => {
+    if (!pop || pop.kind !== 'person') return [];
+    const h = pop.handle;
+    const acts: PersonAction[] = [];
+    const displayName =
+      loadedProfile?.remark || loadedProfile?.nickname || fallbackRoom?.title || h;
+    if (isGroup) {
+      acts.push({
+        n: '只看 TA',
+        main: true,
+        go: () => {
+          setPop(null);
+          setSenderFilter({ handle: h, name: displayName });
+        },
+      });
+      if (loadedProfile?.dm_room_id && loadedProfile.dm_room_id !== roomId) {
+        const dm = loadedProfile.dm_room_id;
+        acts.push({
+          n: '打开会话',
+          go: () => {
+            setPop(null);
+            navigate(`/chat/${encodeURIComponent(dm)}`);
+          },
+        });
+      }
+      acts.push({
+        n: '检索 TA',
+        go: () => {
+          setPop(null);
+          navigate(`/search${qs({ sender: h })}`);
+        },
+      });
+    } else {
+      acts.push({
+        n: '检索 TA',
+        main: true,
+        go: () => {
+          setPop(null);
+          navigate(`/search${qs({ sender: h })}`);
+        },
+      });
+    }
+    return acts;
+  }, [pop, isGroup, loadedProfile, fallbackRoom?.title, roomId]);
+
+  const popLabel = !pop
+    ? ''
+    : pop.kind === 'note'
+      ? '备注与标签'
+      : pop.kind === 'forward'
+        ? pop.title
+        : pop.kind === 'room'
+          ? fallbackRoom?.title || '会话信息'
+          : '资料';
+
+  const popSide: 'right' | 'bottom' =
+    !pop ? 'right' : pop.kind === 'note' ? 'bottom' : pop.kind === 'forward' ? 'right' : pop.side;
+  const popWidth = pop?.kind === 'forward' ? 360 : 326;
+  const roomPinned = Boolean((fallbackRoom?.pinned_ts || 0) > 0);
 
   return (
-    <div ref={rootRef} class={`wx ${roomId ? 'in' : ''}`}>
-      <div class={`stage ${movedSide ? 'mv' : ''}`}>
+    <Page ref={pageRef} className={roomId ? 'in' : undefined}>
+      <div className={`stage${movedSide ? ' mv' : ''}`}>
         <RoomListSidebar
           activeRoomId={roomId}
           pinOverrides={pinOverrides}
+          isOffline={isOffline}
           onRegisterFlipPrep={handleRegisterFlipPrep}
           onSelectRoom={(r) => {
             setActiveRoom(r);
             navigate(`/chat/${encodeURIComponent(r.room_id)}`);
           }}
-          onRoomContextMenu={(room, rect) => setRoomMenu({ room, rect })}
+          onRoomContextMenu={openRoomContextMenu}
           onRoomsLoaded={handleRoomsLoaded}
         />
 
         <main
-          class={`main hasp tb ${infoOpen ? '' : 'off'}`}
+          className={`main hasp tb${infoOpen && !loadError ? '' : ' off'}`}
           aria-label={fallbackRoom?.title || '聊天'}
         >
           {fallbackRoom ? (
@@ -867,23 +1008,35 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
                 roomId={fallbackRoom.room_id}
                 roomKind={fallbackRoom.kind}
                 firstTs={fallbackRoom.first_ts}
+                hasSenderFilter={Boolean(senderFilter)}
                 messages={messages}
                 loading={loading}
+                loadError={loadError}
                 loadingOlder={loadingOlder}
+                olderError={olderError}
                 loadingNewer={loadingNewer}
+                newerError={newerError}
                 hasOlder={hasOlder}
                 hasNewer={hasNewer}
+                isOffline={isOffline}
                 awayFromBottom={awayFromBottom}
                 jumpKey={jumpKey}
                 jumpDirY={jumpDirY}
                 flashMsgId={flashMsgId}
                 ocrOpen={ocrOpen}
                 onScroll={handleTimelineScroll}
+                onRetryRoom={() => {
+                  onRetryLink();
+                  if (roomId) {
+                    const anchor = aroundId && /^\d+$/.test(aroundId) ? Number(aroundId) : null;
+                    void loadRoomWindow(roomId, { around: anchor, sender: senderFilter?.handle ?? null });
+                  }
+                }}
+                onRetryOlder={() => void loadOlder()}
+                onRetryNewer={() => void loadNewer()}
                 onBackToLatest={() => {
                   if (!roomId) return;
-                  if (aroundId) {
-                    navigate(`/chat/${encodeURIComponent(roomId)}`, { replace: true });
-                  }
+                  if (aroundId) navigate(`/chat/${encodeURIComponent(roomId)}`, { replace: true });
                   void loadRoomWindow(roomId, {
                     sender: senderFilter?.handle ?? null,
                     jump: hasNewer,
@@ -891,150 +1044,198 @@ export function ChatPage({ roomId, aroundId, onOpenLightbox, showToast }: ChatPa
                   });
                 }}
                 onToggleOcr={(k) => setOcrOpen((prev) => ({ ...prev, [k]: !prev[k] }))}
-                onOpenLightbox={(m) => void handleOpenRoomLightbox(m, timelineRef.current)}
-                onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
-                onOpenRoomProfile={(rect) => setRoomProfilePop({ rect, placement: 'side' })}
-                onOpenMenu={(m, rect) => setMsgMenu({ message: m, rect })}
-                onOpenDetail={(m, rect) => setDetailPop({ message: m, rect })}
-                onOpenForward={(title, items, rect, attachments, messageId) =>
-                  setForwardPop({ title, items, rect, attachments, messageId })
+                onOpenViewer={(m) => void handleOpenRoomViewer(m, timelineRef.current)}
+                onOpenProfile={(handle, anchor) => {
+                  setLoadedProfile(null);
+                  setPop({ kind: 'person', handle, fromHeader: false, at: anchor, side: 'right' });
+                }}
+                onOpenRoomProfile={(anchor) =>
+                  setPop({ kind: 'room', fromHeader: false, at: anchor, side: 'right' })
+                }
+                onOpenMenu={openMsgContextMenu}
+                onCopy={handleCopyMessage}
+                onOpenNote={(m, anchor) => setPop({ kind: 'note', message: m, at: anchor })}
+                onOnlySender={(m) =>
+                  setSenderFilter({ handle: m.sender, name: m.sender_name || m.sender })
+                }
+                onOpenForward={(title, items, anchor, attachments, messageId) =>
+                  setPop({ kind: 'forward', title, items, attachments, messageId, at: anchor })
                 }
                 onJumpToMessage={handleJumpToMessage}
               />
 
-              <ChatHeader
-                room={fallbackRoom}
-                senderFilter={senderFilter}
-                onClearSenderFilter={() => setSenderFilter(null)}
-                onOpenRoomProfile={(rect) => setRoomProfilePop({ rect, placement: 'below' })}
-                onBackMobile={() => navigate('/chat')}
-              />
+              <span className="fade" aria-hidden="true" />
+              <div className="fh">
+                <div className="sm">
+                  <Button
+                    icon="back"
+                    label="返回会话列表"
+                    onPress={() => {
+                      setCalendarOpen(false);
+                      navigate('/chat');
+                    }}
+                  />
+                </div>
+                {activeRoom && (
+                  <Button
+                    text={activeRoom.title}
+                    sub={
+                      activeRoom.kind === 'group' && activeRoom.member_count > 0
+                        ? `${activeRoom.member_count} 人`
+                        : undefined
+                    }
+                    after="more"
+                    label="会话信息"
+                    onPress={(e) => {
+                      const anchor = at(e);
+                      if (activeRoom.kind === 'person') {
+                        setLoadedProfile(null);
+                        setPop({
+                          kind: 'person',
+                          handle: activeRoom.room_id,
+                        fromHeader: true,
+                        at: anchor,
+                        side: 'bottom',
+                      });
+                    } else {
+                      setPop({ kind: 'room', fromHeader: true, at: anchor, side: 'bottom' });
+                    }
+                  }}
+                />
+                )}
+                {senderFilter && (
+                  <div className="onlyc">
+                    <Button
+                      size="md"
+                      text={`只看${senderFilter.name}`}
+                      after="close"
+                      label="显示全部"
+                      onPress={() => setSenderFilter(null)}
+                    />
+                  </div>
+                )}
+              </div>
             </>
           ) : (
-            <EmptyState text="选择一个会话开始浏览" />
+            <div className="empty">选择一个会话开始浏览</div>
           )}
         </main>
 
-        {fallbackRoom && (
+        {fallbackRoom && !loadError && (
           <>
             <RoomMediaDrawer
               room={fallbackRoom}
               open={infoOpen}
+              nar={nar}
+              isOffline={isOffline}
               scrollRef={drawerScrRef}
-              onOpenLightbox={(m) => void handleOpenRoomLightbox(m, drawerScrRef.current)}
-              onOpenProfile={(handle, rect) => setProfilePop({ handle, rect })}
+              onOpenViewer={(m) => void handleOpenRoomViewer(m, drawerScrRef.current)}
+              onOpenProfile={(handle, anchor) => {
+                setLoadedProfile(null);
+                setPop({ kind: 'person', handle, fromHeader: false, at: anchor, side: 'right' });
+              }}
               onJumpToMessage={handleJumpToMessage}
             />
 
-            <ChatToolbar
-              roomId={fallbackRoom.room_id}
-              dateLabel={dateBtnText}
-              calendarOpen={calendarOpen}
-              infoOpen={infoOpen}
-              onToggleCalendar={() => setCalendarOpen((v) => !v)}
-              onToggleInfo={() => {
-                setMovedSide(true);
-                setInfoOpen((v) => {
-                  const next = !v;
-                  savePageState('chat:infoOpen', next);
-                  return next;
-                });
-              }}
-            />
-
-            {calendarOpen && (
-              <RoomCalendarPopover
-                roomId={fallbackRoom.room_id}
-                activeYm={visibleYm}
-                activeDay={visibleDay}
-                onPickDay={(ymd) => void handlePickCalendarDay(ymd)}
-                onClose={() => setCalendarOpen(false)}
-              />
-            )}
+            <div className="tools w">
+              <Toolbar
+                items={tools}
+                label="会话工具"
+                fill
+                open={calendarOpen}
+                onOpen={setCalendarOpen}
+              >
+                <RoomCalendar
+                  roomId={fallbackRoom.room_id}
+                  activeYm={visibleYm}
+                  activeDay={visibleDay}
+                  onPickDay={(ym, d) => void handlePickCalendarDay(ym, d)}
+                />
+              </Toolbar>
+            </div>
           </>
         )}
       </div>
 
-      {roomMenu && (
-        <ContextMenu
-          anchorRect={roomMenu.rect}
-          onClose={() => setRoomMenu(null)}
-          items={[
-            {
-              label: roomMenuPinned ? '取消置顶' : '置顶',
-              onSelect: () => void handleTogglePin(roomMenu.room),
-            },
-            {
-              label: '在此会话中检索',
-              onSelect: () => navigate(`/search${qs({ room: roomMenu.room.room_id })}`),
-            },
-          ]}
-        />
-      )}
+      <ContextMenu
+        at={menu ? menu.at : null}
+        items={menu ? menu.items : []}
+        onClose={() => setMenu(null)}
+      />
 
-      {msgMenu && (
-        <ContextMenu
-          anchorRect={msgMenu.rect}
-          items={msgMenuItems}
-          onClose={() => setMsgMenu(null)}
-        />
-      )}
-
-      {detailPop && (
-        <MessageDetailPopover
-          message={detailPop.message}
-          anchorRect={detailPop.rect}
-          onClose={() => setDetailPop(null)}
-          onSaved={({ note, tags }) => {
-            const id = detailPop.message.id;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === id
-                  ? { ...m, note, tags_json: tags.length ? JSON.stringify(tags) : null }
-                  : m
-              )
-            );
-          }}
-        />
-      )}
-
-      {profilePop && (
-        <ProfilePopover
-          handle={profilePop.handle}
-          anchorRect={profilePop.rect}
-          currentRoomId={roomId}
-          onClose={() => setProfilePop(null)}
-          onOnlySender={
-            fallbackRoom?.kind === 'group'
-              ? (handle, name, avatar) => setSenderFilter({ handle, name, avatar })
-              : undefined
-          }
-        />
-      )}
-
-      {roomProfilePop && fallbackRoom && (
-        <RoomProfilePopover
-          room={fallbackRoom}
-          anchorRect={roomProfilePop.rect}
-          placement={roomProfilePop.placement}
-          showPin={roomProfilePop.placement === 'below'}
-          onClose={() => setRoomProfilePop(null)}
-          onTogglePin={() => void handleTogglePin(fallbackRoom)}
-        />
-      )}
-
-      {forwardPop && (
-        <ForwardPopover
-          title={forwardPop.title}
-          items={forwardPop.items}
-          attachments={forwardPop.attachments}
-          messageId={forwardPop.messageId}
-          roomId={roomId}
-          anchorRect={forwardPop.rect}
-          onClose={() => setForwardPop(null)}
-          onOpenLightbox={(m) => void handleOpenRoomLightbox(m, null)}
-        />
-      )}
-    </div>
+      <Popup
+        at={pop ? pop.at : null}
+        side={popSide}
+        width={popWidth}
+        label={popLabel}
+        onClose={() => setPop(null)}
+      >
+        {pop?.kind === 'person' && (
+          <Person
+            handle={pop.handle}
+            room={pop.fromHeader ? fallbackRoom : null}
+            pinned={pop.fromHeader ? roomPinned : null}
+            onTogglePin={
+              pop.fromHeader && fallbackRoom ? () => void handleTogglePin(fallbackRoom) : undefined
+            }
+            onOpenRoom={(rid) => {
+              setPop(null);
+              navigate(`/chat/${encodeURIComponent(rid)}`);
+            }}
+            actions={personActions}
+            onProfileLoaded={setLoadedProfile}
+          />
+        )}
+        {pop?.kind === 'room' && fallbackRoom && (
+          <Person
+            room={fallbackRoom}
+            pinned={pop.fromHeader ? roomPinned : null}
+            onTogglePin={pop.fromHeader ? () => void handleTogglePin(fallbackRoom) : undefined}
+          />
+        )}
+        {pop?.kind === 'note' && (
+          <Note
+            kind="message"
+            id={pop.message.id}
+            note={pop.message.note}
+            tags={parseJsonSafe<string[]>(pop.message.tags_json, [])}
+            details={{
+              time: fmtFullDateTime(pop.message.sent_ts, { compactThisYear: true }),
+              id: pop.message.id,
+              proto: pop.message.sub_type
+                ? `${pop.message.msg_type} / ${pop.message.sub_type}`
+                : String(pop.message.msg_type),
+            }}
+            onSaved={(note, tags) => {
+              const id = pop.message.id;
+              setMessages((prev) => {
+                const next = prev.map((m) =>
+                  m.id === id
+                    ? { ...m, note, tags_json: tags.length ? JSON.stringify(tags) : null }
+                    : m
+                );
+                if (roomId && !senderFilter && !aroundId) {
+                  roomMessageCache.set(roomId, next);
+                }
+                return next;
+              });
+            }}
+          />
+        )}
+        {pop?.kind === 'forward' && (
+          <ForwardContent
+            title={pop.title}
+            items={pop.items}
+            attachments={pop.attachments}
+            messageId={pop.messageId}
+            roomId={roomId}
+            onOpenViewer={(m) => {
+              setPop(null);
+              void handleOpenRoomViewer(m, null);
+            }}
+          />
+        )}
+      </Popup>
+    </Page>
   );
 }

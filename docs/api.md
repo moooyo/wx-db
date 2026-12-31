@@ -17,7 +17,7 @@ This document describes the HTTP JSON & media streaming API exposed by `wx-db we
 
 ### Frontend Hosting & Authentication
 
-The Vite + Preact SPA is embedded directly into the `wx-db` binary at compile time (`web/dist/`), served at `/` (with History API fallback for client routes) and `/ui/assets/*` (`Cache-Control: public, max-age=31536000, immutable`). All fonts and icons are self-hosted with a strict zero-CDN Content Security Policy (`script-src 'self'; font-src 'self'`).
+The Vite + React SPA is embedded directly into the `wx-db` binary at compile time (`web/dist/`), served at `/` (with History API fallback for client routes) and `/ui/assets/*` (`Cache-Control: public, max-age=31536000, immutable`). All fonts and icons are self-hosted with a strict zero-CDN Content Security Policy (`script-src 'self'; font-src 'self'`).
 
 `wx-db web` enforces constant-time token authentication **by default** with strict least-privilege separation:
 

@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Upload } from 'lucide-preact';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { Counter, MenuButton, Page, Tabs, task, type Act, type Item } from '../glass/ui';
 import {
+  apiFetch,
   apiJson,
   currencySymbol,
   fmtDate,
@@ -15,7 +16,6 @@ import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/
 import { useQuery } from '../lib/query';
 import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
-  AnchorRect,
   LedgerEntriesResponse,
   LedgerEntry,
   LedgerIssueEntryRef,
@@ -23,22 +23,19 @@ import type {
   LedgerStatementRow,
   LedgerSubroute,
   LedgerSummaryResponse,
-  ShowToastFn,
   TransfersResponse,
   WebTransferRow,
 } from '../lib/ui-types';
-import {
-  InfiniteScrollFooter,
-  LoadingState,
-  SegmentedControl,
-} from '../components/Motion';
+import { InfiniteSentinel } from '../components/Common';
 import { MonthBars, buildRecent12Months } from '../components/MonthBars';
-import { ContextMenu } from '../components/overlays/Primitives';
+import { Skeleton } from '../components/Skeleton';
+import { Status } from '../components/Status';
 
 export interface LedgerPageProps {
   subroute: LedgerSubroute;
   params: URLSearchParams;
-  showToast: ShowToastFn;
+  onRetryLink: () => void;
+  isOffline: boolean;
 }
 
 interface LedgerMemState {
@@ -46,6 +43,15 @@ interface LedgerMemState {
   cur: string;
   dir: 'all' | 'in' | 'out';
 }
+
+const CURRENCY_NAME: Record<string, string> = {
+  CNY: '人民币',
+  HKD: '港币',
+  USD: '美元',
+  EUR: '欧元',
+  GBP: '英镑',
+  JPY: '日元',
+};
 
 const LEDGER_ISSUE_TITLE: Record<string, string> = {
   conflicting_observation_uid: '原始账单编号冲突',
@@ -83,7 +89,22 @@ function fmtMinor(minor: number, currency: string, scale = 2): string {
   return `${sym}${v}`;
 }
 
-export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
+/** Start of the month 11 months before `endYm` (inclusive 12-month trailing window). */
+function trailing12AfterUnix(endYm?: string | null): number {
+  let y: number;
+  let m: number;
+  if (endYm && /^(\d{4})-(\d{2})$/.test(endYm)) {
+    y = Number(endYm.slice(0, 4));
+    m = Number(endYm.slice(5, 7));
+  } else {
+    const now = new Date();
+    y = now.getFullYear();
+    m = now.getMonth() + 1;
+  }
+  return Math.floor(new Date(y, m - 1 - 11, 1, 0, 0, 0, 0).getTime() / 1000);
+}
+
+export function LedgerPage({ subroute, params, onRetryLink, isOffline }: LedgerPageProps) {
   const scrRef = useRef<HTMLDivElement>(null);
   const mem =
     !params.get('month') && !params.get('highlight')
@@ -102,11 +123,29 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
   );
   const [cur, setCur] = useState<string>(params.get('currency') || mem?.cur || 'CNY');
   const [dir, setDir] = useState<'all' | 'in' | 'out'>(mem?.dir || 'all');
-  const [expRect, setExpRect] = useState<AnchorRect | null>(null);
-  const [highlightId, setHighlightId] = useState<string | null>(params.get('highlight'));
+  const [highlightRaw, setHighlightRaw] = useState<string | null>(params.get('highlight'));
+  const scrolledHighlightRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const tz = useMemo(() => getLocalTzOffsetMins(), []);
 
+  // Parse highlight param: comma-separated entry IDs OR `msg:{message_id}`
+  const highlightSpec = useMemo(() => {
+    if (!highlightRaw) return { ids: new Set<string>(), msgId: null as number | null };
+    if (highlightRaw.startsWith('msg:')) {
+      const n = Number(highlightRaw.slice(4));
+      return { ids: new Set<string>(), msgId: Number.isFinite(n) ? n : null };
+    }
+    const ids = new Set(
+      highlightRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    return { ids, msgId: null as number | null };
+  }, [highlightRaw]);
+
+  const paramsStr = params.toString();
   useEffect(() => {
     const pm = params.get('month');
     const pc = params.get('currency');
@@ -115,35 +154,61 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
       userPickedYmRef.current = true;
       setYm(pm || null);
     }
-    if (pc) {
-      setCur((prev) => (prev !== pc ? pc : prev));
-    }
+    if (pc) setCur((prev) => (prev !== pc ? pc : prev));
     if (ph) {
-      setHighlightId(ph);
-      const t = window.setTimeout(() => setHighlightId(null), 2600);
-      return () => window.clearTimeout(t);
+      scrolledHighlightRef.current = null;
+      setHighlightRaw(ph);
+      if (ph.startsWith('msg:')) setDir('all');
     }
-  }, [params.toString()]);
+  }, [paramsStr]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     savePageState<LedgerMemState>('ledger:state', { ym, cur, dir });
   }, [ym, cur, dir]);
 
-  const isE = subroute === 'entries';
+  // Always check ledger enabled status once
+  const probeSummaryUrl = `/api/ledger/summary${qs({ currency: cur })}`;
+  const { data: probeSummary } = useQuery<LedgerSummaryResponse>(
+    probeSummaryUrl,
+    (signal) => apiJson<LedgerSummaryResponse>(probeSummaryUrl, { signal }),
+    { staleTimeMs: 60_000, keepPreviousData: true }
+  );
+  const ledgerEnabled = probeSummary?.enabled !== false;
+
+  // Redirect away from entries/check when server compiled without ledger feature
+  useEffect(() => {
+    if (!ledgerEnabled && (subroute === 'entries' || subroute === 'check')) {
+      navigate('/ledger/transfers', { replace: true });
+    }
+  }, [ledgerEnabled, subroute]);
+
+  const isE = subroute === 'entries' && ledgerEnabled;
   const isT = subroute === 'transfers';
   const isR = subroute === 'red-packets';
-  const isC = subroute === 'check';
+  const isC = subroute === 'check' && ledgerEnabled;
 
-  const monthBounds = useMemo(
-    () => (ym ? monthToUnixRange(ym) : { after: null, before: null }),
-    [ym]
-  );
+  // Trailing 12-month start for "近 12 个月" when `ym` is null
+  const recentAfter = useMemo(() => {
+    const latest = probeSummary?.months?.[0] || nowYm;
+    return trailing12AfterUnix(latest);
+  }, [probeSummary?.months, nowYm]);
 
-  // Summary (for entries: monthly bars + currencies + period totals)
+  const rangeBounds = useMemo(() => {
+    if (ym) return monthToUnixRange(ym);
+    return { after: recentAfter, before: null };
+  }, [ym, recentAfter]);
+
   const summaryUrl = isE
     ? `/api/ledger/summary${qs({
         currency: cur,
         month: ym || undefined,
+        after: ym ? undefined : recentAfter,
       })}`
     : null;
   const { data: summary } = useQuery<LedgerSummaryResponse>(
@@ -152,19 +217,20 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     { staleTimeMs: 30_000, keepPreviousData: true }
   );
 
-  // Fall back to the latest available statement month when the default calendar month has no entries
+  // Fall back to latest available month when default calendar month has no records
   useEffect(() => {
     if (!isE || userPickedYmRef.current || !ym) return;
     if (summary?.months?.length && !summary.months.includes(ym)) {
       setYm(summary.months[0]);
     }
-  }, [isE, ym, summary]);
+  }, [isE, ym, summary?.months]);
 
-  // Entries infinite table
+  // Entries table
   const entriesKey = isE
     ? `/api/ledger/entries${qs({
         currency: cur,
         month: ym || undefined,
+        after: ym ? undefined : recentAfter,
         limit: 50,
       })}`
     : null;
@@ -177,6 +243,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
         `/api/ledger/entries${qs({
           currency: cur,
           month: ym || undefined,
+          after: ym ? undefined : recentAfter,
           cursor: cursor ?? undefined,
           limit: 50,
         })}`,
@@ -187,15 +254,18 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     getItemKey: (e) => e.id,
   });
 
-  // Transfers / Red Packets query
+  // Transfers / Red packets
   const transferKind = isT ? 'transfer' : isR ? 'red_envelope' : undefined;
+  const transfersAfter = ym ? rangeBounds.after : trailing12AfterUnix(nowYm);
+  const transfersBefore = ym ? rangeBounds.before : null;
+
   const transfersKey =
     isT || isR
       ? `/api/transfers${qs({
           kind: transferKind,
           direction: dir === 'all' ? undefined : dir,
-          after: monthBounds.after ?? undefined,
-          before: monthBounds.before ?? undefined,
+          after: transfersAfter ?? undefined,
+          before: transfersBefore ?? undefined,
           tz,
           limit: 80,
         })}`
@@ -210,8 +280,8 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
         `/api/transfers${qs({
           kind: transferKind,
           direction: dir === 'all' ? undefined : dir,
-          after: monthBounds.after ?? undefined,
-          before: monthBounds.before ?? undefined,
+          after: transfersAfter ?? undefined,
+          before: transfersBefore ?? undefined,
           tz,
           cursor: cursor ?? undefined,
           limit: 80,
@@ -223,12 +293,13 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     getItemKey: (t) => t.transfer_id,
   });
 
+  // Summary for transfers/red-packets is unaffected by direction filter (`spec/05-ledger.md`)
   const transfersMetaUrl =
     isT || isR
       ? `/api/transfers${qs({
           kind: transferKind,
-          after: monthBounds.after ?? undefined,
-          before: monthBounds.before ?? undefined,
+          after: transfersAfter ?? undefined,
+          before: transfersBefore ?? undefined,
           tz,
           limit: 1,
         })}`
@@ -239,8 +310,28 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     { staleTimeMs: 30_000, keepPreviousData: true }
   );
 
-  // Check tab queries: /api/ledger/issues + /api/ledger/statements
-  const { data: issuesData, loading: issuesLoading } = useQuery<LedgerIssuesResponse>(
+  // Full 12-month bar summary for transfers/red-packets so MonthBars always show 12 months
+  const transfersYearBarsUrl =
+    isT || isR
+      ? `/api/transfers${qs({
+          kind: transferKind,
+          after: trailing12AfterUnix(nowYm),
+          tz,
+          limit: 1,
+        })}`
+      : null;
+  const { data: transfersYearBars } = useQuery<TransfersResponse>(
+    transfersYearBarsUrl,
+    (signal) => apiJson<TransfersResponse>(transfersYearBarsUrl!, { signal }),
+    { staleTimeMs: 60_000, keepPreviousData: true }
+  );
+
+  // Check tab queries
+  const {
+    data: issuesData,
+    loading: issuesLoading,
+    error: issuesError,
+  } = useQuery<LedgerIssuesResponse>(
     isC ? '/api/ledger/issues' : null,
     (signal) => apiJson<LedgerIssuesResponse>('/api/ledger/issues', { signal }),
     { staleTimeMs: 30_000 }
@@ -251,138 +342,221 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     { staleTimeMs: 30_000 }
   );
 
-  // Scroll highlighted entry into view when jumped from 对账
+  // Auto-load next pages when searching for a highlighted entry or `msg:{id}`
+  useEffect(() => {
+    if (!highlightRaw) return;
+    if (isE && highlightSpec.ids.size > 0) {
+      const found = entriesFeed.items.some((e) => highlightSpec.ids.has(String(e.id)));
+      if (!found && entriesFeed.hasMore && !entriesFeed.loading && !entriesFeed.loadingMore && !isOffline) {
+        void entriesFeed.loadMore();
+      }
+    } else if ((isT || isR) && highlightSpec.msgId != null) {
+      const found = transfersFeed.items.some((t) => t.message_id === highlightSpec.msgId);
+      if (!found && transfersFeed.hasMore && !transfersFeed.loading && !transfersFeed.loadingMore && !isOffline) {
+        void transfersFeed.loadMore();
+      }
+    }
+  }, [
+    highlightRaw,
+    highlightSpec,
+    isE,
+    isT,
+    isR,
+    entriesFeed.items,
+    entriesFeed.hasMore,
+    entriesFeed.loading,
+    entriesFeed.loadingMore,
+    transfersFeed.items,
+    transfersFeed.hasMore,
+    transfersFeed.loading,
+    transfersFeed.loadingMore,
+    isOffline,
+  ]);
+
+  // Scroll matched highlighted row into view (~40% from top) and clear highlight after 2.8s
   useLayoutEffect(() => {
-    if (!highlightId || !isE || !scrRef.current) return;
-    const row = scrRef.current.querySelector<HTMLElement>(
-      `[data-id="${CSS.escape(highlightId)}"]`
-    );
+    if (!highlightRaw || !scrRef.current) return;
+    if (scrolledHighlightRef.current === highlightRaw) return;
+    const sc = scrRef.current;
+    const row = sc.querySelector<HTMLElement>('tr.hl');
     if (row) {
-      const sc = scrRef.current;
+      scrolledHighlightRef.current = highlightRaw;
       sc.scrollTop +=
         row.getBoundingClientRect().top - sc.getBoundingClientRect().top - sc.clientHeight * 0.4;
+      if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightRaw(null);
+      }, 2800);
     }
-  }, [highlightId, isE, entriesFeed.items.length]);
+  }, [highlightRaw, entriesFeed.items.length, transfersFeed.items.length]);
 
   const restoredRef = useRef(false);
   useLayoutEffect(() => {
-    if (restoredRef.current || highlightId || !scrRef.current) return;
+    if (restoredRef.current || highlightRaw || !scrRef.current) return;
     restoredRef.current = true;
     const y = getSavedScroll('ledger:scr');
     if (y > 0) scrRef.current.scrollTop = y;
-  }, [highlightId]);
+  }, [highlightRaw]);
 
   const entryScale = summary?.scale ?? 2;
 
-  // Build 12-month bars dataset, keeping the active month inside the visible window
   const monthBarsData = useMemo(() => {
     const map: Record<string, number> = {};
-    if (isE && summary?.by_month) {
-      for (const [m, tot] of Object.entries(summary.by_month)) {
-        map[m] = tot.expense_minor;
-      }
-    } else if (isT && transfersMeta?.summary?.by_month) {
-      for (const [m, tot] of Object.entries(transfersMeta.summary.by_month)) {
-        map[m] = tot.settled_sum_cents;
-      }
-    } else if (isR && transfersMeta?.summary?.by_month) {
-      for (const [m, tot] of Object.entries(transfersMeta.summary.by_month)) {
-        map[m] = tot.total_count;
-      }
+    if (isE && (summary?.by_month || probeSummary?.by_month)) {
+      const bm = summary?.by_month || probeSummary?.by_month || {};
+      for (const [m, tot] of Object.entries(bm)) map[m] = tot.expense_minor;
+    } else if (isT && (transfersYearBars?.summary?.by_month || transfersMeta?.summary?.by_month)) {
+      const bm = transfersYearBars?.summary?.by_month || transfersMeta?.summary?.by_month || {};
+      for (const [m, tot] of Object.entries(bm)) map[m] = tot.settled_sum_cents;
+    } else if (isR && (transfersYearBars?.summary?.by_month || transfersMeta?.summary?.by_month)) {
+      const bm = transfersYearBars?.summary?.by_month || transfersMeta?.summary?.by_month || {};
+      for (const [m, tot] of Object.entries(bm)) map[m] = tot.total_count;
     }
     const dataMonths = Object.keys(map)
       .filter((k) => /^\d{4}-\d{2}$/.test(k))
       .sort();
-    const latestDataYm = dataMonths[dataMonths.length - 1] ?? null;
-    let endYm: string | null = latestDataYm;
+    let endYm: string | null = dataMonths[dataMonths.length - 1] ?? null;
     if (ym && /^\d{4}-\d{2}$/.test(ym)) {
-      const toMonthIdx = (s: string) => Number(s.slice(0, 4)) * 12 + (Number(s.slice(5, 7)) - 1);
-      if (!endYm || ym > endYm || toMonthIdx(endYm) - toMonthIdx(ym) >= 12) {
-        endYm = ym;
-      }
+      const toIdx = (s: string) => Number(s.slice(0, 4)) * 12 + (Number(s.slice(5, 7)) - 1);
+      if (!endYm || ym > endYm || toIdx(endYm) - toIdx(ym) >= 12) endYm = ym;
     }
     return buildRecent12Months(map, endYm);
-  }, [isE, isT, isR, summary?.by_month, transfersMeta?.summary?.by_month, ym]);
+  }, [
+    isE,
+    isT,
+    isR,
+    summary?.by_month,
+    probeSummary?.by_month,
+    transfersYearBars?.summary?.by_month,
+    transfersMeta?.summary?.by_month,
+    ym,
+  ]);
 
   const headerSums = useMemo(() => {
+    const div = Math.pow(10, entryScale);
     if (isE) {
       return [
-        { l: '支出', v: fmtMinor(summary?.expense_minor || 0, cur, entryScale) },
-        { l: '收入', v: fmtMinor(summary?.income_minor || 0, cur, entryScale) },
-        { l: '退款', v: fmtMinor(summary?.refund_minor || 0, cur, entryScale) },
+        { l: '支出', v: Math.abs(summary?.expense_minor || 0) / div, cur },
+        { l: '收入', v: Math.abs(summary?.income_minor || 0) / div, cur },
+        { l: '退款', v: Math.abs(summary?.refund_minor || 0) / div, cur },
       ];
     }
     const ts = transfersMeta?.summary;
     if (isT) {
       return [
-        { l: '转出', v: fmtMinor(ts?.settled_out_sum_cents ?? ts?.out_sum_cents ?? 0, 'CNY') },
-        { l: '收到', v: fmtMinor(ts?.settled_in_sum_cents ?? ts?.in_sum_cents ?? 0, 'CNY') },
-        { l: '未完成', v: `${ts?.unsettled_count || 0} 笔` },
+        {
+          l: '转出',
+          v: Math.abs(ts?.settled_out_sum_cents ?? ts?.out_sum_cents ?? 0) / 100,
+          cur: 'CNY',
+        },
+        {
+          l: '收到',
+          v: Math.abs(ts?.settled_in_sum_cents ?? ts?.in_sum_cents ?? 0) / 100,
+          cur: 'CNY',
+        },
+        { l: '未完成', v: ts?.unsettled_count || 0, unit: '笔' },
       ];
     }
     return [
-      { l: '收到', v: `${ts?.in_count || 0} 个` },
-      { l: '发出', v: `${ts?.out_count || 0} 个` },
-      { l: '已过期', v: `${ts?.expired_count || 0} 个` },
+      { l: '收到', v: ts?.in_count || 0, unit: '个' },
+      { l: '发出', v: ts?.out_count || 0, unit: '个' },
+      { l: '已过期', v: ts?.expired_count || 0, unit: '个' },
     ];
   }, [isE, isT, summary, transfersMeta?.summary, cur, entryScale]);
 
   const currencies = useMemo(() => {
-    const list = summary?.currencies?.length ? summary.currencies : ['CNY'];
-    if (!list.includes(cur)) return [cur, ...list];
-    return list;
-  }, [summary?.currencies, cur]);
+    const list = summary?.currencies?.length
+      ? summary.currencies
+      : probeSummary?.currencies?.length
+        ? probeSummary.currencies
+        : ['CNY'];
+    return list.includes(cur) ? list : [cur, ...list];
+  }, [summary?.currencies, probeSummary?.currencies, cur]);
 
-  const ctxItems = useMemo(() => {
+  const ctxItems: Item[] | null = useMemo(() => {
     if (isE) {
       if (currencies.length < 2) return null;
-      return currencies.map((c) => ({
-        value: c,
-        label: c === 'CNY' ? '人民币' : c === 'HKD' ? '港币' : c === 'USD' ? '美元' : c,
-      }));
+      return currencies.map((c) => ({ v: c, n: CURRENCY_NAME[c] || c }));
     }
     if (isT || isR) {
       return [
-        { value: 'all', label: '全部' },
-        { value: 'in', label: '收到' },
-        { value: 'out', label: isR ? '发出' : '转出' },
+        { v: 'all', n: '全部' },
+        { v: 'in', n: '收到' },
+        { v: 'out', n: isR ? '发出' : '转出' },
       ];
     }
     return null;
   }, [isE, isT, isR, currencies]);
 
-  const switchSubroute = (v: LedgerSubroute) => {
+  const navTabs: Item[] = useMemo(() => {
+    if (!ledgerEnabled) {
+      return [
+        { v: 'transfers', n: '转账' },
+        { v: 'red-packets', n: '红包' },
+      ];
+    }
+    return [
+      { v: 'entries', n: '流水' },
+      { v: 'transfers', n: '转账' },
+      { v: 'red-packets', n: '红包' },
+      { v: 'check', n: '对账' },
+    ];
+  }, [ledgerEnabled]);
+
+  const switchSubroute = (v: string) => {
+    const next = v as LedgerSubroute;
     if (scrRef.current) scrRef.current.scrollTop = 0;
     setDir('all');
+    setHighlightRaw(null);
     userPickedYmRef.current = false;
-    setYm(v === 'entries' ? nowYm : null);
-    setExpRect(null);
+    setYm(next === 'entries' ? nowYm : null);
     const path =
-      v === 'entries'
+      next === 'entries'
         ? '/ledger'
-        : v === 'transfers'
+        : next === 'transfers'
           ? '/ledger/transfers'
-          : v === 'red-packets'
+          : next === 'red-packets'
             ? '/ledger/red-packets'
             : '/ledger/check';
     navigate(path);
   };
 
-  const triggerExport = (format: 'beancount' | 'csv') => {
-    setExpRect(null);
-    const url = `/api/ledger/export${qs({
-      format,
-      from: monthBounds.after ?? undefined,
-      to: monthBounds.before ?? undefined,
-    })}`;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = format === 'beancount' ? 'wx-db-ledger.beancount' : 'wx-db-ledger.csv';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    showToast(format === 'beancount' ? '已开始导出 Beancount' : '已开始导出 CSV');
-  };
+  // Export uses fetch + Blob + task() per HANDOFF Section 10
+  const exportLedger = useCallback(
+    (format: 'beancount' | 'csv') => {
+      const label = format === 'beancount' ? 'Beancount' : 'CSV';
+      const url = `/api/ledger/export${qs({
+        format,
+        from: rangeBounds.after ?? undefined,
+        to: rangeBounds.before ?? undefined,
+      })}`;
+      task(
+        async () => {
+          const resp = await apiFetch(url);
+          const blob = await resp.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = objUrl;
+          a.download = format === 'beancount' ? 'wx-db-ledger.beancount' : 'wx-db-ledger.csv';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+        },
+        `正在导出 ${label}`,
+        `已导出 ${label}`
+      );
+    },
+    [rangeBounds.after, rangeBounds.before]
+  );
+
+  const exportItems: Act[] = useMemo(
+    () => [
+      { n: '导出 Beancount', go: () => exportLedger('beancount') },
+      { n: '导出 CSV', go: () => exportLedger('csv') },
+    ],
+    [exportLedger]
+  );
 
   const checkItems = useMemo(() => {
     if (!issuesData) return [];
@@ -391,6 +565,7 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
       title: string;
       detail: string;
       entryRef?: LedgerIssueEntryRef;
+      highlightIds?: string[];
     }> = [];
     const pendingRefundIds = new Set<string>();
     (issuesData.pending_refunds || []).forEach((pr, idx) => {
@@ -404,11 +579,13 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
       });
     });
     (issuesData.match_candidates || []).forEach((mc, idx) => {
+      const extraIds = [mc.entry_ref?.entry_id, mc.id].filter((x): x is string => Boolean(x));
       list.push({
         key: `mc-${mc.id || idx}`,
         title: '可能重复记了一笔',
         detail: fmtIssueRefDetail(mc.entry_ref),
         entryRef: mc.entry_ref,
+        highlightIds: extraIds.length > 0 ? extraIds : undefined,
       });
     });
     (issuesData.issues || []).forEach((iss, idx) => {
@@ -429,514 +606,490 @@ export function LedgerPage({ subroute, params, showToast }: LedgerPageProps) {
     return list;
   }, [issuesData]);
 
-  const jumpToEntry = (ref: LedgerIssueEntryRef) => {
+  const jumpToEntry = (ref: LedgerIssueEntryRef, ids?: string[]) => {
+    const hl = (ids && ids.length > 0 ? ids : [ref.entry_id]).join(',');
     if (ref.currency) setCur(ref.currency);
     if (ref.month) {
       userPickedYmRef.current = true;
       setYm(ref.month);
     }
-    setHighlightId(ref.entry_id);
+    scrolledHighlightRef.current = null;
+    setHighlightRaw(hl);
     navigate(
       `/ledger${qs({
         month: ref.month || undefined,
         currency: ref.currency || undefined,
-        highlight: ref.entry_id,
+        highlight: hl,
       })}`
     );
   };
 
-  const handleScroll = () => {
-    const sc = scrRef.current;
-    if (!sc) return;
-    saveScroll('ledger:scr', sc.scrollTop);
-    if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 500) {
-      if (isE && entriesFeed.hasMore && !entriesFeed.loadingMore) void entriesFeed.loadMore();
-      if ((isT || isR) && transfersFeed.hasMore && !transfersFeed.loadingMore) {
-        void transfersFeed.loadMore();
-      }
+  const handleCtxChange = (v: string) => {
+    if (isE) {
+      userPickedYmRef.current = true;
+      setCur(v);
+      setYm(null);
+    } else {
+      setDir(v as 'all' | 'in' | 'out');
     }
   };
 
+  const summaryReady = isE ? Boolean(summary) : Boolean(transfersMeta?.summary);
+
+  const hasMissError =
+    (isE && Boolean(entriesFeed.error) && entriesFeed.items.length === 0) ||
+    ((isT || isR) && Boolean(transfersFeed.error) && transfersFeed.items.length === 0) ||
+    (isC && Boolean(issuesError) && !issuesData);
+
   const emptyState =
-    (isE && !entriesFeed.loading && entriesFeed.items.length === 0) ||
-    ((isT || isR) && !transfersFeed.loading && transfersFeed.items.length === 0);
+    (isE && !entriesFeed.loading && !entriesFeed.error && entriesFeed.items.length === 0) ||
+    ((isT || isR) && !transfersFeed.loading && !transfersFeed.error && transfersFeed.items.length === 0);
 
   return (
-    <div
-      class="wx solo"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') setExpRect(null);
-        else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          navigate('/search');
-        }
-      }}
-    >
-      <div class="stage">
-        <main class="main" aria-label="账单">
-          <div
-            ref={scrRef}
-            class="scr flow"
-            tabIndex={0}
-            aria-label="账单内容"
-            onScroll={handleScroll}
-          >
-            <div class="led">
-              {!isC && (
-                <>
-                  <header class="lh">
-                    <div>
-                      <h2>{ym ? fmtMonthLabel(ym) : '近 12 个月'}</h2>
-                      <p class="lsum">
-                        {headerSums.map((s) => (
-                          <span key={s.l}>
-                            {s.l}
-                            <b>{s.v}</b>
-                          </span>
-                        ))}
-                      </p>
-                    </div>
-                    <MonthBars
-                      months={monthBarsData}
-                      active={ym}
-                      onPick={(k) => {
-                        userPickedYmRef.current = true;
-                        setYm((prev) => (prev === k ? null : k));
-                      }}
-                      formatValue={
-                        isR
-                          ? (n: number) => `${n} 个`
-                          : (n: number) => fmtMinor(n, isE ? cur : 'CNY', isE ? entryScale : 2)
-                      }
-                    />
-                  </header>
-
-                  {ctxItems && (
-                    <div class="sm" style={{ margin: '0 0 10px' }}>
-                      <SegmentedControl
-                        items={ctxItems}
-                        value={isE ? cur : dir}
-                        onChange={(v) => {
-                          if (isE) {
-                            userPickedYmRef.current = true;
-                            setCur(v);
-                            setYm(null);
-                          } else {
-                            setDir(v as 'all' | 'in' | 'out');
-                          }
-                        }}
-                        ariaLabel={isE ? '币种' : '方向'}
-                      />
-                    </div>
-                  )}
-                </>
-              )}
-
-              {/* Entries Table */}
-              {isE &&
-                (entriesFeed.loading && entriesFeed.items.length === 0 ? (
-                  <LoadingState text="载入流水…" />
-                ) : entriesFeed.items.length > 0 ? (
+    <Page className="solo">
+      <div className="stage">
+        <main className="main" aria-label="账单">
+          {hasMissError ? (
+            <Status kind="miss" onRetry={onRetryLink} />
+          ) : (
+            <div
+              ref={scrRef}
+              className="scr flow"
+              tabIndex={0}
+              aria-label="账单内容"
+              onScroll={(e) => saveScroll('ledger:scr', e.currentTarget.scrollTop)}
+            >
+              <div className="led">
+                {!isC && (
                   <>
-                    <table class="tb">
-                      <thead>
-                        <tr>
-                          <th scope="col" class="wt" style={{ width: '21%' }}>
-                            时间
-                          </th>
-                          <th scope="col" class="wq" style={{ width: '39%' }}>
-                            对方
-                          </th>
-                          <th scope="col" class="wc" style={{ width: '20%' }}>
-                            分类
-                          </th>
-                          <th scope="col" class="r wa" style={{ width: '20%' }}>
-                            金额
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {entriesFeed.items.map((e, i, arr) => {
-                          const dt = fmtDate(e.occurred_at);
-                          const same = i > 0 && fmtDate(arr[i - 1].occurred_at) === dt;
-                          const isExp = e.tx_kind === 'expense' || e.direction === 'outflow';
-                          const cat =
-                            e.tx_kind === 'refund'
-                              ? `${e.category || ''}退款`
-                              : e.category || '';
-                          return (
-                            <tr
-                              key={e.id}
-                              data-id={String(e.id)}
-                              class={highlightId === String(e.id) ? 'hl' : ''}
-                            >
-                              <td>
-                                <span class={`dt ${same ? 'same' : ''}`}>{dt}</span>{' '}
-                                <span class="hm hm2">{fmtTime(e.occurred_at)}</span>
-                              </td>
-                              <td>
-                                <b>{e.counterparty || '未命名'}</b>
-                              </td>
-                              <td>{cat}</td>
-                              <td class="r">
-                                <span class={`amt ${isExp ? '' : 'in'}`}>
-                                  {isExp ? '−' : '+'}
-                                  {/^[¥$€£]|^HK\$/.test(e.amount_formatted)
-                                    ? e.amount_formatted
-                                    : `${currencySymbol(e.amount?.currency || cur)}${e.amount_formatted}`}
-                                </span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    <InfiniteScrollFooter
-                      hasMore={entriesFeed.hasMore}
-                      loading={entriesFeed.loadingMore}
-                      error={Boolean(entriesFeed.moreError)}
-                      cursor={entriesFeed.nextCursor}
-                      onLoadMore={() => void entriesFeed.loadMore()}
-                    />
-                  </>
-                ) : null)}
-
-              {/* Transfers Table */}
-              {isT &&
-                (transfersFeed.loading && transfersFeed.items.length === 0 ? (
-                  <LoadingState text="载入转账…" />
-                ) : transfersFeed.items.length > 0 ? (
-                  <>
-                    <table class="tb">
-                      <thead>
-                        <tr>
-                          <th scope="col" class="wt" style={{ width: '21%' }}>
-                            时间
-                          </th>
-                          <th scope="col" class="wp" style={{ width: '19%' }}>
-                            对方
-                          </th>
-                          <th scope="col" class="hd" style={{ width: '17%' }}>
-                            备注
-                          </th>
-                          <th scope="col" class="hd" style={{ width: '15%' }}>
-                            群聊
-                          </th>
-                          <th scope="col" class="ws" style={{ width: '11%' }}>
-                            状态
-                          </th>
-                          <th scope="col" class="r wa" style={{ width: '17%' }}>
-                            金额
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {transfersFeed.items.map((t, i, arr) => {
-                          const dt = fmtDate(t.begin_ts);
-                          const same = i > 0 && fmtDate(arr[i - 1].begin_ts) === dt;
-                          const isOut = t.direction === 'out';
-                          const who = t.counterpart_name || t.room_title || '对方';
-                          const grp = t.room_title && t.room_title !== who ? t.room_title : '';
-                          const isPending = t.status_code === 1 || t.status_text === '待收款';
-                          const isOff =
-                            t.status_code === 4 ||
-                            t.status_code === 5 ||
-                            t.status_text === '已退还' ||
-                            t.status_text === '已过期';
-                          const go = () => {
-                            if (t.room_id && t.message_id) {
-                              navigate(
-                                `/chat/${encodeURIComponent(t.room_id)}?around=${t.message_id}`
-                              );
-                            } else if (t.room_id) {
-                              navigate(`/chat/${encodeURIComponent(t.room_id)}`);
-                            }
-                          };
-                          return (
-                            <tr
-                              key={t.transfer_id}
-                              class={t.room_id ? 'go' : ''}
-                              title={t.room_id ? '打开会话' : undefined}
-                              onClick={go}
-                            >
-                              <td>
-                                <span class={`dt ${same ? 'same' : ''}`}>{dt}</span>{' '}
-                                <span class="hm hm2">{fmtTime(t.begin_ts)}</span>
-                              </td>
-                              <td>
-                                <button
-                                  type="button"
-                                  class="bare"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    go();
-                                  }}
-                                >
-                                  <b>{who}</b>
-                                </button>
-                              </td>
-                              <td class="hd">{t.memo || ''}</td>
-                              <td class="hd">{grp}</td>
-                              <td>
-                                <span
-                                  class={isPending ? 'chip warn' : 'chip'}
-                                  style={{ fontSize: '14px' }}
-                                >
-                                  {t.status_text || ''}
-                                </span>
-                              </td>
-                              <td class="r">
-                                <span class={`amt ${isOff ? 'off' : isOut ? '' : 'in'}`}>
-                                  {t.amount ? `${isOut ? '−' : '+'}${t.amount}` : '—'}
-                                </span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    <InfiniteScrollFooter
-                      hasMore={transfersFeed.hasMore}
-                      loading={transfersFeed.loadingMore}
-                      error={Boolean(transfersFeed.moreError)}
-                      cursor={transfersFeed.nextCursor}
-                      onLoadMore={() => void transfersFeed.loadMore()}
-                    />
-                  </>
-                ) : null)}
-
-              {/* Red Packets Table */}
-              {isR &&
-                (transfersFeed.loading && transfersFeed.items.length === 0 ? (
-                  <LoadingState text="载入红包…" />
-                ) : transfersFeed.items.length > 0 ? (
-                  <>
-                    <table class="tb">
-                      <thead>
-                        <tr>
-                          <th scope="col" class="wt" style={{ width: '21%' }}>
-                            时间
-                          </th>
-                          <th scope="col" class="wr" style={{ width: '35%' }}>
-                            祝福语
-                          </th>
-                          <th scope="col" class="wf" style={{ width: '15%' }}>
-                            谁发的
-                          </th>
-                          <th scope="col" class="hd" style={{ width: '17%' }}>
-                            会话
-                          </th>
-                          <th scope="col" class="r ws" style={{ width: '12%' }}>
-                            状态
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {transfersFeed.items.map((r, i, arr) => {
-                          const dt = fmtDate(r.begin_ts);
-                          const same = i > 0 && fmtDate(arr[i - 1].begin_ts) === dt;
-                          const dead = r.status_code === 4 || r.status_text === '已过期';
-                          const go = () => {
-                            if (r.room_id && r.message_id) {
-                              navigate(
-                                `/chat/${encodeURIComponent(r.room_id)}?around=${r.message_id}`
-                              );
-                            } else if (r.room_id) {
-                              navigate(`/chat/${encodeURIComponent(r.room_id)}`);
-                            }
-                          };
-                          return (
-                            <tr
-                              key={r.transfer_id}
-                              class={`${r.room_id ? 'go' : ''} ${dead ? 'dead' : ''}`}
-                              title={r.room_id ? '打开会话' : undefined}
-                              onClick={go}
-                            >
-                              <td>
-                                <span class={`dt ${same ? 'same' : ''}`}>{dt}</span>{' '}
-                                <span class="hm hm2">{fmtTime(r.begin_ts)}</span>
-                              </td>
-                              <td>
-                                <button
-                                  type="button"
-                                  class="bare hb-btn"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    go();
-                                  }}
-                                >
-                                  <span class="hbi hm" aria-hidden="true" />
-                                  <b class="truncate">{r.memo || '恭喜发财，大吉大利'}</b>
-                                </button>
-                              </td>
-                              <td>{r.payer_is_self ? '我' : r.payer_name || r.counterpart_name || '好友'}</td>
-                              <td class="hd">{r.room_title || ''}</td>
-                              <td class="r">{r.status_text || ''}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                    <InfiniteScrollFooter
-                      hasMore={transfersFeed.hasMore}
-                      loading={transfersFeed.loadingMore}
-                      error={Boolean(transfersFeed.moreError)}
-                      cursor={transfersFeed.nextCursor}
-                      onLoadMore={() => void transfersFeed.loadMore()}
-                    />
-                  </>
-                ) : null)}
-
-              {/* Check Tab: 待核对 + 账单文件 */}
-              {isC && (
-                <>
-                  <h3>待核对</h3>
-                  {issuesLoading && !issuesData ? (
-                    <LoadingState text="检查对账记录…" />
-                  ) : checkItems.length === 0 ? (
-                    <div class="lrow">
-                      <span class="v">没有待核对项目</span>
-                    </div>
-                  ) : (
-                    checkItems.map((it) => (
-                      <div key={it.key} class="lrow">
-                        <span class="grow">
-                          <span style={{ display: 'block' }}>{it.title}</span>
-                          {it.detail && <span class="v">{it.detail}</span>}
-                        </span>
-                        {it.entryRef && (
-                          <button
-                            type="button"
-                            class="lnk"
-                            style={{ fontSize: '14.5px' }}
-                            onClick={() => jumpToEntry(it.entryRef!)}
-                          >
-                            查看
-                          </button>
-                        )}
+                    <header className="lh">
+                      <div>
+                        <h2>{ym ? fmtMonthLabel(ym) : '近 12 个月'}</h2>
+                        <p className="lsum">
+                          {headerSums.map((s) => (
+                            <span key={s.l}>
+                              {s.l}
+                              <b>
+                                {summaryReady ? (
+                                  <Counter value={s.v} currency={s.cur} unit={s.unit} />
+                                ) : (
+                                  '—'
+                                )}
+                              </b>
+                            </span>
+                          ))}
+                        </p>
                       </div>
-                    ))
-                  )}
+                      <MonthBars
+                        months={monthBarsData}
+                        active={ym}
+                        onPick={(k) => {
+                          userPickedYmRef.current = true;
+                          setYm((prev) => (prev === k ? null : k));
+                        }}
+                        formatValue={
+                          isR
+                            ? (n: number) => `${n} 个`
+                            : (n: number) => fmtMinor(n, isE ? cur : 'CNY', isE ? entryScale : 2)
+                        }
+                      />
+                    </header>
 
-                  <h3>账单文件</h3>
-                  {statementsLoading && !statementsData ? (
-                    <LoadingState text="载入账单文件…" />
-                  ) : !statementsData?.length ? (
-                    <div class="lrow">
-                      <span class="v">尚未导入微信支付账单文件</span>
-                    </div>
-                  ) : (
-                    statementsData.map((f) => {
-                      const ctrl = f.control;
-                      const rows = ctrl?.observed_total_rows ?? 0;
-                      const bad = ctrl?.unparseable_rows ?? 0;
-                      const mismatch = ctrl ? !ctrl.matches_control_totals : false;
-                      const hasWarn = bad > 0 || mismatch;
-                      const detailParts: string[] = [];
-                      if (rows > 0) detailParts.push(`${rows} 行`);
-                      if (bad > 0) detailParts.push(`${bad} 行没有解析`);
-                      if (f.period_end) detailParts.push(`到 ${fmtDate(f.period_end)}`);
-                      if (detailParts.length === 0 && f.imported_ms) {
-                        detailParts.push(`导入于 ${fmtDate(Math.floor(f.imported_ms / 1000))}`);
-                      }
-                      return (
-                        <div key={f.id} class="lrow">
-                          <span class="grow truncate">{f.filename || '微信支付账单'}</span>
-                          <span class="v hm">{detailParts.join('，')}</span>
-                          <span
-                            class={hasWarn ? 'chip warn' : 'chip'}
-                            style={{ fontSize: '14px', minWidth: '72px', textAlign: 'right' }}
-                            title={
-                              mismatch && ctrl?.discrepancies?.length
-                                ? ctrl.discrepancies.join('; ')
-                                : undefined
-                            }
-                          >
-                            {mismatch ? '汇总不符' : bad > 0 ? `${bad} 行异常` : '已核对'}
+                    {ctxItems && (
+                      <div className="sm dirs">
+                        <Tabs
+                          items={ctxItems}
+                          value={isE ? cur : dir}
+                          onPick={handleCtxChange}
+                          label={isE ? '币种' : '方向'}
+                          inline
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {isE &&
+                  (entriesFeed.loading && entriesFeed.items.length === 0 ? (
+                    <Skeleton kind="table" />
+                  ) : entriesFeed.items.length > 0 ? (
+                    <>
+                      <table className="tbl">
+                        <thead>
+                          <tr>
+                            <th scope="col" style={{ '--w': '21%' } as CSSProperties}>
+                              时间
+                            </th>
+                            <th scope="col" style={{ '--w': '36%' } as CSSProperties}>
+                              对方
+                            </th>
+                            <th scope="col" style={{ '--w': '19%' } as CSSProperties}>
+                              分类
+                            </th>
+                            <th
+                              scope="col"
+                              className="r"
+                              style={{ '--w': '24%', '--ws': '29%' } as CSSProperties}
+                            >
+                              金额
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {entriesFeed.items.map((e, i, arr) => {
+                            const dt = fmtDate(e.occurred_at);
+                            const same = i > 0 && fmtDate(arr[i - 1].occurred_at) === dt;
+                            const isExp = e.tx_kind === 'expense' || e.direction === 'outflow';
+                            const cat =
+                              e.tx_kind === 'refund'
+                                ? `${e.category || ''}退款`
+                                : e.category || '';
+                            const isHl = highlightSpec.ids.has(String(e.id));
+                            return (
+                              <tr key={e.id} data-id={String(e.id)} className={isHl ? 'hl' : undefined}>
+                                <td>
+                                  <span className={`dt${same ? ' same' : ''}`}>{dt}</span>{' '}
+                                  <span className="hm hm2">{fmtTime(e.occurred_at)}</span>
+                                </td>
+                                <td>
+                                  <b>{e.counterparty || '未命名'}</b>
+                                </td>
+                                <td>{cat}</td>
+                                <td className="r">
+                                  <span className={`amt${isExp ? '' : ' in'}`}>
+                                    {isExp ? '−' : '+'}
+                                    {/^[¥$€£]|^HK\$/.test(e.amount_formatted)
+                                      ? e.amount_formatted
+                                      : `${currencySymbol(e.amount?.currency || cur)}${e.amount_formatted}`}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      <InfiniteSentinel
+                        hasMore={entriesFeed.hasMore}
+                        loading={entriesFeed.loadingMore}
+                        error={Boolean(entriesFeed.moreError)}
+                        offline={isOffline}
+                        cursor={entriesFeed.nextCursor}
+                        onLoadMore={() => void entriesFeed.loadMore()}
+                      />
+                    </>
+                  ) : null)}
+
+                {isT &&
+                  (transfersFeed.loading && transfersFeed.items.length === 0 ? (
+                    <Skeleton kind="table" />
+                  ) : transfersFeed.items.length > 0 ? (
+                    <>
+                      <table className="tbl">
+                        <thead>
+                          <tr>
+                            <th scope="col" style={{ '--w': '21%' } as CSSProperties}>
+                              时间
+                            </th>
+                            <th scope="col">对方</th>
+                            <th scope="col" className="hd">
+                              备注
+                            </th>
+                            <th
+                              scope="col"
+                              className="hd opt"
+                              style={{ '--w': '15%' } as CSSProperties}
+                            >
+                              群聊
+                            </th>
+                            <th scope="col" style={{ '--w': '16%' } as CSSProperties}>
+                              状态
+                            </th>
+                            <th
+                              scope="col"
+                              className="r"
+                              style={{ '--w': '24%', '--ws': '29%' } as CSSProperties}
+                            >
+                              金额
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {transfersFeed.items.map((t, i, arr) => {
+                            const dt = fmtDate(t.begin_ts);
+                            const same = i > 0 && fmtDate(arr[i - 1].begin_ts) === dt;
+                            const isOut = t.direction === 'out';
+                            const who = t.counterpart_name || t.room_title || '对方';
+                            const grp = t.room_title && t.room_title !== who ? t.room_title : '';
+                            const isPending = t.status_code === 1 || t.status_text === '待收款';
+                            const isOff =
+                              t.status_code === 4 ||
+                              t.status_code === 5 ||
+                              t.status_text === '已退还' ||
+                              t.status_text === '已过期';
+                            const isHl =
+                              (highlightSpec.msgId != null && t.message_id === highlightSpec.msgId) ||
+                              highlightSpec.ids.has(t.transfer_id);
+                            const go = () => {
+                              if (t.room_id && t.message_id) {
+                                navigate(
+                                  `/chat/${encodeURIComponent(t.room_id)}?around=${t.message_id}`
+                                );
+                              } else if (t.room_id) {
+                                navigate(`/chat/${encodeURIComponent(t.room_id)}`);
+                              }
+                            };
+                            return (
+                              <tr
+                                key={t.transfer_id}
+                                data-id={t.transfer_id}
+                                className={`${t.room_id ? 'go' : ''}${isHl ? ' hl' : ''}`.trim() || undefined}
+                                title={t.room_id ? '打开会话' : undefined}
+                                onClick={t.room_id ? go : undefined}
+                              >
+                                <td>
+                                  <span className={`dt${same ? ' same' : ''}`}>{dt}</span>{' '}
+                                  <span className="hm hm2">{fmtTime(t.begin_ts)}</span>
+                                </td>
+                                <td>
+                                  {t.room_id ? (
+                                    <button
+                                      type="button"
+                                      className="bare"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        go();
+                                      }}
+                                    >
+                                      <b>{who}</b>
+                                    </button>
+                                  ) : (
+                                    <b>{who}</b>
+                                  )}
+                                </td>
+                                <td className="hd">{t.memo || ''}</td>
+                                <td className="hd opt">{grp}</td>
+                                <td>
+                                  <span className={isPending ? 'chip warn' : 'chip'}>
+                                    {t.status_text || ''}
+                                  </span>
+                                </td>
+                                <td className="r">
+                                  <span className={`amt${isOff ? ' off' : isOut ? '' : ' in'}`}>
+                                    {t.amount ? `${isOut ? '−' : '+'}${t.amount}` : '—'}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      <InfiniteSentinel
+                        hasMore={transfersFeed.hasMore}
+                        loading={transfersFeed.loadingMore}
+                        error={Boolean(transfersFeed.moreError)}
+                        offline={isOffline}
+                        cursor={transfersFeed.nextCursor}
+                        onLoadMore={() => void transfersFeed.loadMore()}
+                      />
+                    </>
+                  ) : null)}
+
+                {isR &&
+                  (transfersFeed.loading && transfersFeed.items.length === 0 ? (
+                    <Skeleton kind="table" />
+                  ) : transfersFeed.items.length > 0 ? (
+                    <>
+                      <table className="tbl">
+                        <thead>
+                          <tr>
+                            <th scope="col" style={{ '--w': '21%' } as CSSProperties}>
+                              时间
+                            </th>
+                            <th scope="col">祝福语</th>
+                            <th scope="col" style={{ '--w': '20%' } as CSSProperties}>
+                              发送人
+                            </th>
+                            <th scope="col" className="hd" style={{ '--w': '17%' } as CSSProperties}>
+                              会话
+                            </th>
+                            <th scope="col" className="r" style={{ '--w': '16%' } as CSSProperties}>
+                              状态
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {transfersFeed.items.map((r, i, arr) => {
+                            const dt = fmtDate(r.begin_ts);
+                            const same = i > 0 && fmtDate(arr[i - 1].begin_ts) === dt;
+                            const dead = r.status_code === 4 || r.status_text === '已过期';
+                            const isHl =
+                              (highlightSpec.msgId != null && r.message_id === highlightSpec.msgId) ||
+                              highlightSpec.ids.has(r.transfer_id);
+                            const go = () => {
+                              if (r.room_id && r.message_id) {
+                                navigate(
+                                  `/chat/${encodeURIComponent(r.room_id)}?around=${r.message_id}`
+                                );
+                              } else if (r.room_id) {
+                                navigate(`/chat/${encodeURIComponent(r.room_id)}`);
+                              }
+                            };
+                            return (
+                              <tr
+                                key={r.transfer_id}
+                                data-id={r.transfer_id}
+                                className={`${r.room_id ? 'go' : ''}${dead ? ' dead' : ''}${isHl ? ' hl' : ''}`.trim() || undefined}
+                                title={r.room_id ? '打开会话' : undefined}
+                                onClick={r.room_id ? go : undefined}
+                              >
+                                <td>
+                                  <span className={`dt${same ? ' same' : ''}`}>{dt}</span>{' '}
+                                  <span className="hm hm2">{fmtTime(r.begin_ts)}</span>
+                                </td>
+                                <td>
+                                  {r.room_id ? (
+                                    <button
+                                      type="button"
+                                      className="bare"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        go();
+                                      }}
+                                    >
+                                      <span className="hbi hm" aria-hidden="true" />
+                                      <b>{r.memo || '恭喜发财，大吉大利'}</b>
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <span className="hbi hm" aria-hidden="true" />
+                                      <b>{r.memo || '恭喜发财，大吉大利'}</b>
+                                    </>
+                                  )}
+                                </td>
+                                <td>
+                                  {r.payer_is_self ? '我' : r.payer_name || r.counterpart_name || '好友'}
+                                </td>
+                                <td className="hd">{r.room_title || ''}</td>
+                                <td className="r">{r.status_text || ''}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      <InfiniteSentinel
+                        hasMore={transfersFeed.hasMore}
+                        loading={transfersFeed.loadingMore}
+                        error={Boolean(transfersFeed.moreError)}
+                        offline={isOffline}
+                        cursor={transfersFeed.nextCursor}
+                        onLoadMore={() => void transfersFeed.loadMore()}
+                      />
+                    </>
+                  ) : null)}
+
+                {isC && (
+                  <>
+                    <h3>待核对</h3>
+                    {issuesLoading && !issuesData ? (
+                      <Skeleton kind="group" />
+                    ) : checkItems.length === 0 ? (
+                      <div className="lrow">
+                        <span className="v">没有待核对的</span>
+                      </div>
+                    ) : (
+                      checkItems.map((it) => (
+                        <div key={it.key} className="lrow">
+                          <span className="grow">
+                            <span>{it.title}</span>
+                            {it.detail && <span className="v">{it.detail}</span>}
                           </span>
+                          {it.entryRef && (
+                            <button
+                              type="button"
+                              className="lnk"
+                              onClick={() => jumpToEntry(it.entryRef!, it.highlightIds)}
+                            >
+                              查看
+                            </button>
+                          )}
                         </div>
-                      );
-                    })
-                  )}
-                </>
-              )}
+                      ))
+                    )}
 
-              {emptyState && <p class="empty">这段时间没有记录</p>}
-            </div>
-          </div>
+                    <h3>账单文件</h3>
+                    {statementsLoading && !statementsData ? (
+                      <Skeleton kind="group" />
+                    ) : !statementsData?.length ? (
+                      <div className="lrow">
+                        <span className="v">还没有导入账单文件</span>
+                      </div>
+                    ) : (
+                      statementsData.map((f) => {
+                        const ctrl = f.control;
+                        const rows = ctrl?.observed_total_rows ?? 0;
+                        const bad = ctrl?.unparseable_rows ?? 0;
+                        const mismatch = ctrl ? !ctrl.matches_control_totals : false;
+                        const hasWarn = bad > 0 || mismatch;
+                        const detailParts: string[] = [];
+                        if (rows > 0) detailParts.push(`${rows} 行`);
+                        if (f.period_end) detailParts.push(`到 ${fmtDate(f.period_end)}`);
+                        else if (f.imported_ms) {
+                          detailParts.push(fmtDate(Math.floor(f.imported_ms / 1000)));
+                        }
+                        const statusText = mismatch
+                          ? '汇总不符'
+                          : bad > 0
+                            ? `${bad} 行没有解析`
+                            : '已核对';
+                        return (
+                          <div key={f.id} className="lrow">
+                            <span className="grow truncate">{f.filename || '微信支付账单'}</span>
+                            <span className="v hm">{detailParts.join('，')}</span>
+                            <span
+                              className={hasWarn ? 'chip warn' : 'chip'}
+                              title={
+                                mismatch && ctrl?.discrepancies?.length
+                                  ? ctrl.discrepancies.join('; ')
+                                  : undefined
+                              }
+                            >
+                              {statusText}
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </>
+                )}
 
-          <div class="fh">
-            <div class="cap gl">
-              <SegmentedControl
-                items={[
-                  { value: 'entries', label: '流水' },
-                  { value: 'transfers', label: '转账' },
-                  { value: 'red-packets', label: '红包' },
-                  { value: 'check', label: '对账' },
-                ]}
-                value={subroute}
-                onChange={switchSubroute}
-                ariaLabel="账单分类"
-              />
-            </div>
-
-            <span class="grow" />
-
-            {isE && (
-              <div class="cap gl">
-                <button
-                  type="button"
-                  class="icon-btn"
-                  aria-label="导出"
-                  title="导出"
-                  aria-expanded={Boolean(expRect)}
-                  onClick={(e) => {
-                    const r =
-                      e.currentTarget.closest('.cap')?.getBoundingClientRect() ??
-                      e.currentTarget.getBoundingClientRect();
-                    setExpRect((prev) => (prev ? null : r));
-                  }}
-                >
-                  <Upload size={18} strokeWidth={1.7} aria-hidden="true" />
-                </button>
+                {emptyState && <p className="empty">这段时间没有记录</p>}
               </div>
-            )}
+            </div>
+          )}
 
+          <span className="fade" aria-hidden="true" />
+          <div className="fh">
+            <Tabs
+              items={navTabs}
+              value={subroute}
+              onPick={switchSubroute}
+              label="账单分类"
+            />
+            <span className="grow" />
             {ctxItems && (
-              <div class="cap gl hm">
-                <SegmentedControl
+              <div className="hm">
+                <Tabs
                   items={ctxItems}
                   value={isE ? cur : dir}
-                  onChange={(v) => {
-                    if (isE) {
-                      userPickedYmRef.current = true;
-                      setCur(v);
-                      setYm(null);
-                    } else {
-                      setDir(v as 'all' | 'in' | 'out');
-                    }
-                  }}
-                  ariaLabel={isE ? '币种' : '方向'}
+                  onPick={handleCtxChange}
+                  label={isE ? '币种' : '方向'}
                 />
               </div>
             )}
-
+            {isE && <MenuButton icon="export" label="导出" items={exportItems} />}
           </div>
         </main>
       </div>
-
-      {expRect && (
-        <ContextMenu
-          anchorRect={expRect}
-          gap={8}
-          className="top-drop"
-          onClose={() => setExpRect(null)}
-          items={[
-            { label: '导出 Beancount', onSelect: () => triggerExport('beancount') },
-            { label: '导出 CSV', onSelect: () => triggerExport('csv') },
-          ]}
-        />
-      )}
-    </div>
+    </Page>
   );
 }

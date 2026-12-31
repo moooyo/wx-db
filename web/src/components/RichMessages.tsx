@@ -1,11 +1,7 @@
-/**
- * Slim rich message dispatcher covering every WeChat message variant
- * supported by `wx-protocol::RichPayload`.
- */
-import { useMemo } from 'preact/hooks';
+import { useMemo } from 'react';
+import type { At } from '../glass/ui';
 import { parseJsonSafe } from '../lib/api';
 import type {
-  AnchorRect,
   AttachmentRow,
   ForwardItem,
   LightboxMedia,
@@ -46,6 +42,7 @@ export {
   StickerCard,
   TransferCard,
   VoipCallPill,
+  parseSolitaireText,
 };
 
 const MEDIA_PLACEHOLDERS = new Set([
@@ -63,24 +60,27 @@ export interface RichMessageBodyProps {
   roomId: string;
   isOcrOpen: boolean;
   onToggleOcr: (key: string) => void;
-  onOpenLightbox: (media: LightboxMedia) => void;
+  onOpenViewer: (media: LightboxMedia) => void;
   onOpenForward: (
     title: string,
     items: ForwardItem[],
-    rect: AnchorRect,
+    anchor: At,
     attachments: AttachmentRow[],
     messageId: number
   ) => void;
-  onOpenProfile?: (handle: string, rect: AnchorRect) => void;
+  onOpenProfile?: (handle: string, anchor: At) => void;
   onJumpToMessage?: (msgId: number) => void;
 }
 
+/**
+ * Dispatcher covering all WeChat message variants from `wx-protocol::RichPayload`.
+ */
 export function RichMessageBody({
   message: m,
   roomId,
   isOcrOpen,
   onToggleOcr,
-  onOpenLightbox,
+  onOpenViewer,
   onOpenForward,
   onOpenProfile,
   onJumpToMessage,
@@ -94,8 +94,9 @@ export function RichMessageBody({
     return Array.isArray(fwd) ? fwd : fwd?.items || [];
   }, [m.forwarded_json]);
 
-  const hasRenderableAttachment =
-    (m.attachments || []).some((a) => a.role !== 'live_video' && a.slot !== 'main_live_video');
+  const hasRenderableAttachment = (m.attachments || []).some(
+    (a) => a.role !== 'live_video' && a.slot !== 'main_live_video'
+  );
 
   const isChannels =
     !m.sticker_sha256 &&
@@ -178,14 +179,14 @@ export function RichMessageBody({
       if (solitaire) {
         return <SolitaireCard title={solitaire.title} rows={solitaire.rows} />;
       }
-      return <div class="msg-bubble">{m.text}</div>;
+      return <div className="msg-bubble">{m.text}</div>;
     }
     return null;
   };
 
   return (
     <>
-      {m.recalled && <span class="chip kind-recalled">已撤回</span>}
+      {m.recalled && <span className="chip">已撤回</span>}
       {m.reply_preview && (
         <QuoteReplyCard reply={m.reply_preview} onJumpToMessage={onJumpToMessage} />
       )}
@@ -197,7 +198,7 @@ export function RichMessageBody({
         consumedSlot={consumedCoverAtt?.slot ?? null}
         isOcrOpen={isOcrOpen}
         onToggleOcr={onToggleOcr}
-        onOpenLightbox={onOpenLightbox}
+        onOpenViewer={onOpenViewer}
       />
     </>
   );

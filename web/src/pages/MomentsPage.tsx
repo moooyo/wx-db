@@ -1,6 +1,7 @@
-import { Fragment } from 'preact';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Heart, PanelRight, Play, X } from 'lucide-preact';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Button, Page, Popup, Surface, Tabs, at, type At } from '../glass/ui';
+import { useFit } from '../hooks/useFit';
+import { glide } from '../hooks/useGlide';
 import {
   apiJson,
   blobUrl,
@@ -18,7 +19,6 @@ import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/
 import { useQuery } from '../lib/query';
 import { useInfiniteQuery } from '../lib/useInfiniteQuery';
 import type {
-  AnchorRect,
   ArchiveStatusResponse,
   ContactProfile,
   LightboxMedia,
@@ -28,14 +28,11 @@ import type {
   WebMomentMediaItem,
   WebMomentRow,
 } from '../lib/ui-types';
-import {
-  Avatar,
-  InfiniteScrollFooter,
-  LoadingState,
-  SegmentedControl,
-} from '../components/Motion';
+import { Avatar, InfiniteSentinel } from '../components/Common';
 import { MonthBars, buildYearMonths, yearsGridCols } from '../components/MonthBars';
-import { Popover } from '../components/overlays/Primitives';
+import { Person, type PersonAction } from '../components/Person';
+import { Skeleton } from '../components/Skeleton';
+import { Status } from '../components/Status';
 
 interface MomentMediaItem extends WebMomentMediaItem {
   width?: number | null;
@@ -45,7 +42,9 @@ interface MomentMediaItem extends WebMomentMediaItem {
 export interface MomentsPageProps {
   aroundId: string | null;
   authorParam: string | null;
-  onOpenLightbox: (media: LightboxMedia) => void;
+  onOpenViewer: (media: LightboxMedia) => void;
+  onRetryLink: () => void;
+  isOffline: boolean;
 }
 
 interface MomentsMemState {
@@ -60,9 +59,10 @@ interface MomentsMemState {
 export function MomentsPage({
   aroundId,
   authorParam,
-  onOpenLightbox,
+  onOpenViewer,
+  onRetryLink,
+  isOffline,
 }: MomentsPageProps) {
-  const rootRef = useRef<HTMLDivElement>(null);
   const scrRef = useRef<HTMLDivElement>(null);
   const mem = !aroundId && !authorParam ? getPageState<MomentsMemState>('moments:state') : undefined;
 
@@ -70,13 +70,18 @@ export function MomentsPage({
   const nowMonth = `${nowYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
   const parsedAround = aroundId && Number.isFinite(Number(aroundId)) ? Number(aroundId) : null;
 
-  const [author, setAuthor] = useState<string | null>(authorParam ?? mem?.author ?? null);
-  const [authorName, setAuthorName] = useState<string | null>(mem?.authorName ?? null);
-  const [jumpBeforeTs, setJumpBeforeTs] = useState<number | null>(null);
   const [side, setSide] = useState<boolean>(
     mem?.side ?? (typeof window !== 'undefined' ? window.innerWidth > 1180 : true)
   );
   const [sideMoved, setSideMoved] = useState(false);
+
+  const { nar, pageRef } = useFit((isNar) => {
+    setSide(!isNar);
+  });
+
+  const [author, setAuthor] = useState<string | null>(authorParam ?? mem?.author ?? null);
+  const [authorName, setAuthorName] = useState<string | null>(mem?.authorName ?? null);
+  const [jumpBeforeTs, setJumpBeforeTs] = useState<number | null>(null);
   const [stab, setStab] = useState<'b' | 'n'>(mem?.stab ?? 'b');
   const [cy, setCy] = useState<number>(mem?.cy ?? nowYear);
   const [curMonth, setCurMonth] = useState<string>(mem?.curMonth ?? nowMonth);
@@ -87,8 +92,9 @@ export function MomentsPage({
     handle: string;
     name: string;
     avatar: string | null;
-    rect: AnchorRect;
+    at: At;
   } | null>(null);
+  const [loadedProfile, setLoadedProfile] = useState<ContactProfile | null>(null);
 
   const tz = useMemo(() => getLocalTzOffsetMins(), []);
   const flashTimerRef = useRef<number | null>(null);
@@ -96,7 +102,7 @@ export function MomentsPage({
   const programmaticScrollUntilRef = useRef<number>(0);
 
   const clearFlash = useCallback(() => {
-    if (flashTimerRef.current != null) {
+    if (flashTimerRef.current !== null) {
       window.clearTimeout(flashTimerRef.current);
       flashTimerRef.current = null;
     }
@@ -104,9 +110,7 @@ export function MomentsPage({
   }, []);
 
   const triggerFlash = useCallback((id: number) => {
-    if (flashTimerRef.current != null) {
-      window.clearTimeout(flashTimerRef.current);
-    }
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     setFlashId(id);
     flashTimerRef.current = window.setTimeout(() => {
       flashTimerRef.current = null;
@@ -116,14 +120,10 @@ export function MomentsPage({
 
   useEffect(() => {
     return () => {
-      if (flashTimerRef.current != null) {
-        window.clearTimeout(flashTimerRef.current);
-        flashTimerRef.current = null;
-      }
+      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
     };
   }, []);
 
-  // Sync restored pageMemory author filter to URL once on mount.
   useEffect(() => {
     if (!aroundId && !authorParam && mem?.author) {
       navigate(`/moments${qs({ author: mem.author })}`, { replace: true });
@@ -147,6 +147,7 @@ export function MomentsPage({
     }
   }, [authorParam, clearFlash]);
 
+  const settledTargetRef = useRef<number | null>(null);
   useEffect(() => {
     if (parsedAround != null) {
       settledTargetRef.current = null;
@@ -154,22 +155,6 @@ export function MomentsPage({
       triggerFlash(parsedAround);
     }
   }, [parsedAround, triggerFlash]);
-
-  // Responsive side panel auto-collapse at <=1180px
-  const narrowInitRef = useRef<boolean | undefined>(undefined);
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      const n = el.offsetWidth <= 1180;
-      const first = narrowInitRef.current === undefined;
-      if (n === narrowInitRef.current) return;
-      narrowInitRef.current = n;
-      if (n || !first) setSide(!n);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   useEffect(() => {
     savePageState<MomentsMemState>('moments:state', {
@@ -202,22 +187,17 @@ export function MomentsPage({
     { staleTimeMs: 60_000 }
   );
 
-  const { data: notisData } = useQuery<MomentNotificationPage>(
+  const { data: notisData, loading: notisLoading } = useQuery<MomentNotificationPage>(
     stab === 'n' ? '/api/moment-notifications?limit=60' : null,
     (signal) => apiJson<MomentNotificationPage>('/api/moment-notifications?limit=60', { signal }),
     { staleTimeMs: 60_000 }
   );
 
-  // Context query when jumping to a specific moment ID outside the loaded feed
   const ctxUrl =
     jumpTargetId != null
-      ? `/api/moments${qs({
-          around: jumpTargetId,
-          author: author || undefined,
-          limit: 21,
-        })}`
+      ? `/api/moments${qs({ around: jumpTargetId, author: author || undefined, limit: 21 })}`
       : null;
-  const { data: ctxMoments } = useQuery<WebMomentRow[]>(
+  const { data: ctxMoments, error: ctxError } = useQuery<WebMomentRow[]>(
     ctxUrl,
     (signal) => apiJson<WebMomentRow[]>(ctxUrl!, { signal }),
     { staleTimeMs: 15_000 }
@@ -259,27 +239,29 @@ export function MomentsPage({
 
   const moments = jumpTargetId != null && ctxMoments ? ctxMoments : feed.items;
 
-  // Align a moment element cleanly below the floating top bar, preserving any year header directly above it.
-  const scrollToMomentEl = useCallback((el: HTMLElement) => {
+  const scrollToMomentEl = useCallback((el: HTMLElement, smooth = false) => {
     const sc = scrRef.current;
     if (!sc) return;
     const prev = el.previousElementSibling as HTMLElement | null;
     const anchor = prev && prev.classList.contains('yr') ? prev : el;
     const offset = anchor === prev ? 78 : 74;
-    const nextTop =
-      sc.scrollTop + anchor.getBoundingClientRect().top - sc.getBoundingClientRect().top - offset;
-    sc.scrollTop = Math.max(0, nextTop);
+    if (smooth) {
+      glide(sc, () => anchor, offset);
+    } else {
+      const nextTop =
+        sc.scrollTop + anchor.getBoundingClientRect().top - sc.getBoundingClientRect().top - offset;
+      sc.scrollTop = Math.max(0, nextTop);
+    }
   }, []);
 
-  const settledTargetRef = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (jumpTargetId == null || !ctxMoments || !scrRef.current) return;
     if (settledTargetRef.current === jumpTargetId) return;
     const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${jumpTargetId}"]`);
     if (el) {
       settledTargetRef.current = jumpTargetId;
-      programmaticScrollUntilRef.current = Date.now() + 180;
-      scrollToMomentEl(el);
+      programmaticScrollUntilRef.current = Date.now() + 260;
+      scrollToMomentEl(el, false);
     }
   }, [jumpTargetId, ctxMoments, scrollToMomentEl]);
 
@@ -291,12 +273,12 @@ export function MomentsPage({
       const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${target.id}"]`);
       if (el) {
         pendingJumpYmRef.current = null;
-        programmaticScrollUntilRef.current = Date.now() + 180;
-        scrollToMomentEl(el);
+        programmaticScrollUntilRef.current = Date.now() + 260;
+        scrollToMomentEl(el, false);
       }
     } else if (feed.items.length > 0) {
       pendingJumpYmRef.current = null;
-      programmaticScrollUntilRef.current = Date.now() + 180;
+      programmaticScrollUntilRef.current = Date.now() + 200;
       scrRef.current.scrollTop = 0;
     }
   }, [feed.items, feed.loading, jumpTargetId, scrollToMomentEl]);
@@ -311,8 +293,7 @@ export function MomentsPage({
 
   const availableYears = useMemo(() => {
     const ys = allStats?.years || [];
-    if (ys.length > 0) return ys;
-    return [nowYear];
+    return ys.length > 0 ? ys : [nowYear];
   }, [allStats?.years, nowYear]);
 
   const activeYearsSet = useMemo(() => {
@@ -333,16 +314,6 @@ export function MomentsPage({
       setCy(availableYears[availableYears.length - 1]);
     }
   }, [availableYears, cy]);
-
-  const { data: popProfile } = useQuery<ContactProfile>(
-    profilePop ? `/api/contacts/${encodeURIComponent(profilePop.handle)}/profile` : null,
-    (signal) =>
-      apiJson<ContactProfile>(
-        `/api/contacts/${encodeURIComponent(profilePop!.handle)}/profile`,
-        { signal }
-      ),
-    { staleTimeMs: 60_000 }
-  );
 
   const activeWhoLabel = useMemo(() => {
     if (!author || author === 'self' || author === 'me') return null;
@@ -369,12 +340,10 @@ export function MomentsPage({
       setJumpTargetId(null);
       setProfilePop(null);
       navigate(handle ? `/moments${qs({ author: handle })}` : '/moments', { replace: true });
-      if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
-        setSide(false);
-      }
+      if (nar) setSide(false);
       if (scrRef.current) scrRef.current.scrollTop = 0;
     },
-    [clearFlash]
+    [clearFlash, nar]
   );
 
   const handlePickMonth = useCallback(
@@ -383,9 +352,7 @@ export function MomentsPage({
       setCurMonth(targetYm);
       const y = Number(targetYm.slice(0, 4));
       if (availableYears.includes(y)) setCy(y);
-      if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
-        setSide(false);
-      }
+      if (nar) setSide(false);
       if (aroundId) {
         navigate(author ? `/moments${qs({ author })}` : '/moments', { replace: true });
       }
@@ -404,8 +371,8 @@ export function MomentsPage({
           const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${target.id}"]`);
           if (el) {
             pendingJumpYmRef.current = null;
-            programmaticScrollUntilRef.current = Date.now() + 180;
-            scrollToMomentEl(el);
+            programmaticScrollUntilRef.current = Date.now() + 600;
+            scrollToMomentEl(el, true);
             return;
           }
         }
@@ -413,11 +380,7 @@ export function MomentsPage({
 
       setJumpTargetId(null);
       pendingJumpYmRef.current = targetYm;
-      if (latestActiveYm && targetYm >= latestActiveYm) {
-        setJumpBeforeTs(null);
-      } else {
-        setJumpBeforeTs(targetBefore);
-      }
+      setJumpBeforeTs(latestActiveYm && targetYm >= latestActiveYm ? null : targetBefore);
     },
     [
       aroundId,
@@ -429,6 +392,7 @@ export function MomentsPage({
       jumpBeforeTs,
       jumpTargetId,
       latestActiveYm,
+      nar,
       scrollToMomentEl,
     ]
   );
@@ -441,25 +405,14 @@ export function MomentsPage({
       const top = sc.getBoundingClientRect().top;
       let cur = curMonth;
       for (const el of sc.querySelectorAll<HTMLElement>('[data-ym]')) {
-        if (el.getBoundingClientRect().top - top <= 160) {
-          cur = el.dataset.ym || cur;
-        } else {
-          break;
-        }
+        if (el.getBoundingClientRect().top - top <= 160) cur = el.dataset.ym || cur;
+        else break;
       }
       if (cur !== curMonth) {
         setCurMonth(cur);
         const y = Number(cur.slice(0, 4));
         if (availableYears.includes(y)) setCy(y);
       }
-    }
-    if (
-      jumpTargetId == null &&
-      feed.hasMore &&
-      !feed.loadingMore &&
-      sc.scrollHeight - sc.scrollTop - sc.clientHeight < 500
-    ) {
-      void feed.loadMore();
     }
   };
 
@@ -471,7 +424,7 @@ export function MomentsPage({
   ) => {
     const valid = items.filter((it) => it.blob_sha256 || it.thumb_sha256);
     const gallery: LightboxMedia[] = valid.map((it) => {
-      const s = it.blob_sha256 || it.thumb_sha256!;
+      const s = (it.blob_sha256 || it.thumb_sha256)!;
       const vid = it.kind === 'video';
       const dims = mediaDims[s];
       return {
@@ -490,7 +443,7 @@ export function MomentsPage({
     if (!picked) return;
     const imgEl = el.querySelector('img') || el;
     const box = scrRef.current;
-    onOpenLightbox({
+    onOpenViewer({
       ...picked,
       originRect: imgEl.getBoundingClientRect(),
       items: gallery,
@@ -509,10 +462,7 @@ export function MomentsPage({
     });
   };
 
-  const yearMonths = useMemo(
-    () => buildYearMonths(cy, stats?.months || {}),
-    [cy, stats?.months]
-  );
+  const yearMonths = useMemo(() => buildYearMonths(cy, stats?.months || {}), [cy, stats?.months]);
 
   const publishers = useMemo(() => {
     const list = allStats?.authors || [];
@@ -523,22 +473,19 @@ export function MomentsPage({
     if (n.moment_id == null) return;
     const targetId = n.moment_id;
     pendingJumpYmRef.current = null;
-    if (rootRef.current && rootRef.current.offsetWidth <= 1180) {
-      setSide(false);
-    }
+    if (nar) setSide(false);
 
-    // If the target moment is already loaded in the continuous feed, scroll directly to it.
-    if (jumpTargetId == null && feed.items.some((m) => m.id === targetId) && scrRef.current) {
+    if (jumpTargetId == null && !author && feed.items.some((m) => m.id === targetId) && scrRef.current) {
       const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${targetId}"]`);
       if (el) {
         const ym = el.dataset.ym;
         if (ym) {
-          programmaticScrollUntilRef.current = Date.now() + 180;
+          programmaticScrollUntilRef.current = Date.now() + 600;
           setCurMonth(ym);
           const y = Number(ym.slice(0, 4));
           if (availableYears.includes(y)) setCy(y);
         }
-        scrollToMomentEl(el);
+        scrollToMomentEl(el, true);
         triggerFlash(targetId);
         return;
       }
@@ -555,493 +502,458 @@ export function MomentsPage({
     triggerFlash(targetId);
   };
 
+  const personActions: PersonAction[] = useMemo(() => {
+    if (!profilePop) return [];
+    const acts: PersonAction[] = [
+      {
+        n: '只看 TA',
+        main: true,
+        go: () => selectAuthor(profilePop.handle, profilePop.name),
+      },
+    ];
+    if (loadedProfile?.dm_room_id) {
+      const dm = loadedProfile.dm_room_id;
+      acts.push({
+        n: '打开会话',
+        go: () => {
+          setProfilePop(null);
+          navigate(`/chat/${encodeURIComponent(dm)}`);
+        },
+      });
+    }
+    return acts;
+  }, [profilePop, loadedProfile?.dm_room_id, selectAuthor]);
+
+  const hasMissError = Boolean(
+    (feed.error || ctxError) && moments.length === 0
+  );
+
   return (
-    <div
-      ref={rootRef}
-      class="wx solo"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') setProfilePop(null);
-        else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          navigate('/search');
-        }
-      }}
-    >
-      <div class={`stage ${sideMoved ? 'mv' : ''}`}>
-        <main class={`main hasp ${side ? '' : 'off'}`} aria-label="朋友圈">
-          <div
-            ref={scrRef}
-            class="scr flow"
-            tabIndex={0}
-            aria-label="朋友圈"
-            onScroll={handleScroll}
-          >
-            <div class="feed">
-              {feed.loading && moments.length === 0 ? (
-                <LoadingState text="载入朋友圈…" />
-              ) : moments.length === 0 ? (
-                <div class="empty">
-                  <p>没有朋友圈动态</p>
-                  {(author || jumpBeforeTs != null || jumpTargetId != null) && (
-                    <button
-                      type="button"
-                      class="btn btn-secondary"
-                      onClick={() => selectAuthor(null, null)}
-                    >
-                      显示全部
-                    </button>
-                  )}
-                </div>
-              ) : (
-                moments.map((m, idx) => {
-                  const prev = moments[idx - 1];
-                  const yr = String(new Date(m.posted_ts * 1000).getFullYear());
-                  const prevYr = prev ? String(new Date(prev.posted_ts * 1000).getFullYear()) : null;
-                  const ym = fmtMonthKey(m.posted_ts);
-                  const media = parseJsonSafe<MomentMediaItem[]>(m.media_json, []).filter(
-                    (it) => it.blob_sha256 || it.thumb_sha256
-                  );
-                  const hasLink = Boolean(m.link_title || m.link_url);
-                  const isLinkCoverOnly =
-                    hasLink && media.length === 1 && media[0].kind !== 'video';
-                  const displayMedia = isLinkCoverOnly ? [] : media;
-                  const one = displayMedia.length === 1;
-                  const gridCls =
-                    displayMedia.length === 1
-                      ? 'n1'
-                      : displayMedia.length === 2 || displayMedia.length === 4
-                        ? 'n2'
-                        : 'n3';
-                  const likes = m.like_names || [];
-                  const comments = m.comments_resolved || [];
-                  const hasSoc = likes.length > 0 || comments.length > 0;
-                  const safeLink = safeHttpUrl(m.link_url);
+    <Page ref={pageRef} className="solo">
+      <div className={`stage${sideMoved ? ' mv' : ''}`}>
+        <main className={`main hasp${side ? '' : ' off'}`} aria-label="朋友圈">
+          {hasMissError ? (
+            <Status kind="miss" onRetry={onRetryLink} />
+          ) : (
+            <div
+              ref={scrRef}
+              className="scr flow"
+              tabIndex={0}
+              aria-label="朋友圈"
+              onScroll={handleScroll}
+            >
+              <div className="feed">
+                {feed.loading && moments.length === 0 ? (
+                  <Skeleton kind="feed" />
+                ) : moments.length === 0 ? (
+                  <div className="empty">
+                    <p>没有朋友圈动态</p>
+                    {(author || jumpBeforeTs != null || jumpTargetId != null) && (
+                      <Button
+                        size="md"
+                        text="显示全部"
+                        onPress={() => selectAuthor(null, null)}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  moments.map((m, idx) => {
+                    const prev = moments[idx - 1];
+                    const yr = String(new Date(m.posted_ts * 1000).getFullYear());
+                    const prevYr = prev ? String(new Date(prev.posted_ts * 1000).getFullYear()) : null;
+                    const ym = fmtMonthKey(m.posted_ts);
+                    const media = parseJsonSafe<MomentMediaItem[]>(m.media_json, []).filter(
+                      (it) => it.blob_sha256 || it.thumb_sha256
+                    );
+                    const hasLink = Boolean(m.link_title || m.link_url);
+                    const isLinkCoverOnly =
+                      hasLink && media.length === 1 && media[0].kind !== 'video';
+                    const displayMedia = isLinkCoverOnly ? [] : media;
+                    const one = displayMedia.length === 1;
+                    const gridCls = `n${Math.min(4, displayMedia.length)}`;
+                    const likes = m.like_names || [];
+                    const comments = m.comments_resolved || [];
+                    const hasSoc = likes.length > 0 || comments.length > 0;
+                    const safeLink = safeHttpUrl(m.link_url);
 
-                  return (
-                    <Fragment key={m.id}>
-                      {yr !== prevYr && <h2 class="yr">{yr}</h2>}
-                      <article
-                        class={`mo ${flashId === m.id ? 'fl' : ''}`}
-                        data-ym={ym}
-                        data-id={m.id}
-                      >
-                        <button
-                          type="button"
-                          class="bare"
-                          style={{ alignSelf: 'start' }}
-                          aria-label={`查看 ${m.author_name} 的资料`}
-                          onClick={(e) =>
-                            setProfilePop({
-                              handle: m.author,
-                              name: m.author_name,
-                              avatar: m.author_avatar,
-                              rect: e.currentTarget.getBoundingClientRect(),
-                            })
-                          }
+                    const openProf = (e: { currentTarget: EventTarget & Element }) => {
+                      setLoadedProfile(null);
+                      setProfilePop({
+                        handle: m.author,
+                        name: m.author_name,
+                        avatar: m.author_avatar,
+                        at: at(e),
+                      });
+                    };
+
+                    return (
+                      <Fragment key={m.id}>
+                        {yr !== prevYr && <h2 className="yr">{yr}</h2>}
+                        <article
+                          className={`mo${flashId === m.id ? ' fl' : ''}`}
+                          data-ym={ym}
+                          data-id={m.id}
                         >
-                          <Avatar
-                            id={m.author}
-                            name={m.author_name}
-                            sha256={m.author_avatar}
-                            size={44}
-                          />
-                        </button>
-
-                        <div style={{ minWidth: 0 }}>
                           <button
                             type="button"
-                            class="bare nm"
-                            onClick={(e) =>
-                              setProfilePop({
-                                handle: m.author,
-                                name: m.author_name,
-                                avatar: m.author_avatar,
-                                rect: e.currentTarget.getBoundingClientRect(),
-                              })
-                            }
+                            className="bare"
+                            aria-label={`查看${m.author_name}的资料`}
+                            onClick={openProf}
                           >
-                            {m.author_name}
+                            <Avatar
+                              id={m.author}
+                              name={m.author_name}
+                              sha256={m.author_avatar}
+                              size={44}
+                            />
                           </button>
 
-                          {m.text && <p class="tx">{m.text}</p>}
+                          <div className="grow">
+                            <button type="button" className="bare nm" onClick={openProf}>
+                              {m.author_name}
+                            </button>
 
-                          {displayMedia.length > 0 && (
-                            <div class={`ph ${gridCls}`}>
-                              {displayMedia.map((it, j) => {
-                                const sha = it.blob_sha256 || it.thumb_sha256!;
-                                const isVid = it.kind === 'video';
-                                const rawW = it.width || mediaDims[sha]?.[0];
-                                const rawH = it.height || mediaDims[sha]?.[1];
-                                const hasDims = Boolean(rawW && rawH && rawW > 0 && rawH > 0);
-                                const isPortrait = hasDims && rawH! > rawW!;
-                                return (
-                                  <button
-                                    key={`${sha}-${j}`}
-                                    type="button"
-                                    class="pic"
-                                    data-thumb-sha={sha}
-                                    aria-label={isVid ? '播放视频' : '查看图片'}
-                                    style={
-                                      one
-                                        ? {
-                                            width: isPortrait ? '210px' : '300px',
-                                            maxWidth: '100%',
-                                            aspectRatio: hasDims
-                                              ? String(Math.max(0.5, Math.min(2.2, rawW! / rawH!)))
-                                              : '1.333',
-                                          }
-                                        : undefined
-                                    }
-                                    onClick={(e) =>
-                                      openMomentMedia(m, displayMedia, j, e.currentTarget)
-                                    }
-                                  >
-                                    <img
-                                      src={blobUrl(it.thumb_sha256 || sha, { thumb: one ? 800 : 480 })}
-                                      alt=""
-                                      loading="lazy"
-                                      onLoad={
-                                        one && !hasDims
-                                          ? (e) => {
-                                              const nw = e.currentTarget.naturalWidth;
-                                              const nh = e.currentTarget.naturalHeight;
-                                              if (nw > 0 && nh > 0) {
-                                                setMediaDims((prev) =>
-                                                  prev[sha] ? prev : { ...prev, [sha]: [nw, nh] }
-                                                );
-                                              }
+                            {m.text && <p className="tx">{m.text}</p>}
+
+                            {displayMedia.length > 0 && (
+                              <div className={`ph ${gridCls}`}>
+                                {displayMedia.map((it, j) => {
+                                  const sha = (it.blob_sha256 || it.thumb_sha256)!;
+                                  const isVid = it.kind === 'video';
+                                  const rawW = it.width || mediaDims[sha]?.[0];
+                                  const rawH = it.height || mediaDims[sha]?.[1];
+                                  const hasDims = Boolean(rawW && rawH && rawW > 0 && rawH > 0);
+                                  const isPortrait = hasDims && rawH! > rawW!;
+                                  return (
+                                    <button
+                                      key={`${sha}-${j}`}
+                                      type="button"
+                                      className="pic"
+                                      data-thumb-sha={sha}
+                                      aria-label={isVid ? '播放视频' : '查看图片'}
+                                      style={
+                                        one
+                                          ? {
+                                              width: isPortrait ? '210px' : '300px',
+                                              maxWidth: '100%',
+                                              aspectRatio: hasDims
+                                                ? String(Math.max(0.5, Math.min(2.2, rawW! / rawH!)))
+                                                : '1.333',
                                             }
                                           : undefined
                                       }
-                                    />
-                                    {isVid && (
-                                      <span class="play" aria-hidden="true">
-                                        <Play size={18} fill="currentColor" stroke="none" />
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
+                                      onClick={(e) =>
+                                        openMomentMedia(m, displayMedia, j, e.currentTarget)
+                                      }
+                                    >
+                                      <img
+                                        src={blobUrl(it.thumb_sha256 || sha, {
+                                          thumb: one ? 800 : 480,
+                                        })}
+                                        alt=""
+                                        loading="lazy"
+                                        onLoad={
+                                          one && !hasDims
+                                            ? (e) => {
+                                                const nw = e.currentTarget.naturalWidth;
+                                                const nh = e.currentTarget.naturalHeight;
+                                                if (nw > 0 && nh > 0) {
+                                                  setMediaDims((prev) =>
+                                                    prev[sha] ? prev : { ...prev, [sha]: [nw, nh] }
+                                                  );
+                                                }
+                                              }
+                                            : undefined
+                                        }
+                                      />
+                                      {isVid && (
+                                        <Surface dark className="play">
+                                          <svg
+                                            viewBox="0 0 24 24"
+                                            width="26"
+                                            height="26"
+                                            aria-hidden="true"
+                                          >
+                                            <path
+                                              fill="currentColor"
+                                              stroke="currentColor"
+                                              strokeWidth="1.6"
+                                              strokeLinejoin="round"
+                                              d="M9.200 6.800v10.400l8-5.200Z"
+                                            />
+                                          </svg>
+                                        </Surface>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
 
-                          {hasLink && (
-                            <button
-                              type="button"
-                              class="lkc"
-                              onClick={() => {
-                                if (safeLink) {
-                                  window.open(safeLink, '_blank', 'noopener,noreferrer');
-                                }
-                              }}
-                            >
-                              {media[0]?.thumb_sha256 || media[0]?.blob_sha256 ? (
-                                <img
-                                  src={blobUrl(media[0].thumb_sha256 || media[0].blob_sha256!, {
-                                    thumb: 160,
-                                  })}
-                                  alt=""
-                                />
-                              ) : null}
-                              <span class="t2">{m.link_title || m.link_url}</span>
-                            </button>
-                          )}
+                            {hasLink && (
+                              <button
+                                type="button"
+                                className="lkc"
+                                onClick={() => {
+                                  if (safeLink) {
+                                    window.open(safeLink, '_blank', 'noopener,noreferrer');
+                                  }
+                                }}
+                              >
+                                <span className="t2">{m.link_title || m.link_url}</span>
+                              </button>
+                            )}
 
-                          <p class="tm">
-                            {m.location ? `${m.location} · ` : ''}
-                            {fmtFullDateTime(m.posted_ts, { compactThisYear: true })}
-                          </p>
+                            <p className="tm">
+                              {m.location ? `${m.location} · ` : ''}
+                              {fmtFullDateTime(m.posted_ts, { compactThisYear: true })}
+                            </p>
 
-                          {hasSoc && (
-                            <div class="soc">
-                              {likes.length > 0 && (
-                                <p class="lk">
-                                  <Heart size={15} strokeWidth={1.6} aria-label="赞" />
-                                  <span>{likes.join('，')}</span>
-                                </p>
-                              )}
-                              {comments.map((c, ci) => (
-                                <p key={ci}>
-                                  <b>{c.name}</b>
-                                  {c.reply_to_name ? (
-                                    <>
-                                      回复<b>{c.reply_to_name}</b>
-                                    </>
-                                  ) : null}
-                                  ：{c.content}
-                                </p>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </article>
-                    </Fragment>
-                  );
-                })
-              )}
-
-              {jumpTargetId == null && (
-                <InfiniteScrollFooter
-                  hasMore={feed.hasMore}
-                  loading={feed.loadingMore}
-                  error={Boolean(feed.moreError)}
-                  cursor={feed.nextCursor}
-                  onLoadMore={() => void feed.loadMore()}
-                  endText={
-                    moments.length > 0
-                      ? `${fmtMonthLabel(fmtMonthKey(moments[moments.length - 1].posted_ts))}，最早的一条`
-                      : ''
-                  }
-                />
-              )}
-              {jumpTargetId != null && (
-                <div style={{ textAlign: 'center', padding: '16px 0' }}>
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onClick={() => {
-                      clearFlash();
-                      setJumpTargetId(null);
-                      if (aroundId) {
-                        navigate(author ? `/moments${qs({ author })}` : '/moments', {
-                          replace: true,
-                        });
-                      }
-                    }}
-                  >
-                    返回完整时间线
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div class="fh">
-            <div class="cap gl">
-              <SegmentedControl
-                items={[
-                  { value: 'all', label: '全部' },
-                  { value: 'me', label: '我发布的' },
-                ]}
-                value={isSelfFilter ? 'me' : 'all'}
-                onChange={(v) => selectAuthor(v === 'me' ? 'self' : null, null)}
-                ariaLabel="范围"
-              />
-            </div>
-
-            {activeWhoLabel && (
-              <div
-                class="cap gl pop-in"
-                style={{ fontSize: '14px', color: 'var(--ink)', paddingLeft: '16px' }}
-              >
-                {`只看${activeWhoLabel}`}
-                <button
-                  type="button"
-                  class="icon-btn"
-                  aria-label="显示全部"
-                  onClick={() => selectAuthor(null, null)}
-                >
-                  <X size={15} aria-hidden="true" />
-                </button>
-              </div>
-            )}
-
-            <span class="grow" />
-          </div>
-        </main>
-
-        <aside class={`side ${side ? '' : 'off'}`} aria-label="浏览与提醒">
-          <div class="side-h row one">
-            <div class="cap gl">
-              <div class="segw">
-                <SegmentedControl
-                  items={[
-                    { value: 'b', label: '浏览' },
-                    { value: 'n', label: '赞与评论' },
-                  ]}
-                  value={stab}
-                  onChange={setStab}
-                  ariaLabel="面板"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div class="scr">
-            {stab === 'b' ? (
-              <>
-                <div
-                  class="yrs"
-                  style={{
-                    gridTemplateColumns: `repeat(${yearsGridCols(availableYears.length)}, 1fr)`,
-                  }}
-                >
-                  {availableYears.map((y) => (
-                    <button
-                      key={y}
-                      type="button"
-                      class={`chip yr1 ${y === cy ? 'active' : ''} ${activeYearsSet.has(y) ? '' : 'nil'}`}
-                      onClick={() => setCy(y)}
-                    >
-                      {y}
-                    </button>
-                  ))}
-                </div>
-
-                <div style={{ padding: '0 8px' }}>
-                  <MonthBars
-                    months={yearMonths}
-                    active={curMonth}
-                    onPick={handlePickMonth}
-                    unit="条"
-                  />
-                </div>
-
-                <h3>发布人</h3>
-                {publishers.map((p) => {
-                  const on = author === p.handle;
-                  return (
-                    <button
-                      key={p.handle}
-                      type="button"
-                      class="pr"
-                      aria-pressed={on}
-                      onClick={() =>
-                        selectAuthor(on ? null : p.handle, on ? null : p.display_name)
-                      }
-                    >
-                      <Avatar
-                        id={p.handle}
-                        name={p.display_name}
-                        sha256={p.avatar_sha256}
-                        size={36}
-                      />
-                      <span class="grow truncate" style={{ color: 'var(--ink)' }}>
-                        {p.display_name}
-                      </span>
-                      <span class="mono meta">{p.count}</span>
-                    </button>
-                  );
-                })}
-              </>
-            ) : (
-              <>
-                {!notisData ? (
-                  <LoadingState text="载入提醒…" />
-                ) : notisData.items.length === 0 ? (
-                  <p class="empty">暂无赞与评论</p>
-                ) : (
-                  notisData.items.map((n, i) => {
-                    const actorName = n.from_nick || n.from_user || '好友';
-                    const isLike = n.notif_type === 1;
-                    return (
-                      <button
-                        key={`${n.id}-${i}`}
-                        type="button"
-                        class="pr"
-                        style={{ minHeight: '62px' }}
-                        onClick={() => jumpToNotification(n)}
-                      >
-                        <Avatar
-                          id={n.from_user || String(n.id)}
-                          name={actorName}
-                          sha256={n.from_avatar}
-                          size={36}
-                        />
-                        <span class="grow" style={{ lineHeight: 1.45, minWidth: 0 }}>
-                          <span class="truncate" style={{ display: 'block', color: 'var(--ink-3)' }}>
-                            <b style={{ fontWeight: 500, color: 'var(--ink)' }}>{actorName}</b>{' '}
-                            {isLike ? '赞了你' : n.content || '评论了你'}
-                          </span>
-                          <span class="micro">
-                            {fmtFullDateTime(n.ts, { compactThisYear: true })}
-                          </span>
-                        </span>
-                        {n.moment_thumb_sha256 && (
-                          <img
-                            src={blobUrl(n.moment_thumb_sha256, { thumb: 240 })}
-                            alt=""
-                            style={{
-                              width: '40px',
-                              height: '40px',
-                              borderRadius: '4px',
-                              objectFit: 'cover',
-                              flex: 'none',
-                            }}
-                          />
-                        )}
-                      </button>
+                            {hasSoc && (
+                              <div className="soc">
+                                {likes.length > 0 && (
+                                  <p className="lk">
+                                    <svg
+                                      className="i s"
+                                      viewBox="0 0 24 24"
+                                      role="img"
+                                      aria-label="赞"
+                                    >
+                                      <path d="M12 20s-7.500-4.600-7.500-10A4.300 4.300 0 0 1 12 7.500 4.300 4.300 0 0 1 19.500 10c0 5.400-7.500 10-7.500 10Z" />
+                                    </svg>
+                                    <span>{likes.join('，')}</span>
+                                  </p>
+                                )}
+                                {comments.map((c, ci) => (
+                                  <p key={ci}>
+                                    <b>{c.name}</b>
+                                    {c.reply_to_name ? (
+                                      <>
+                                        回复<b>{c.reply_to_name}</b>
+                                      </>
+                                    ) : null}
+                                    ：{c.content}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </article>
+                      </Fragment>
                     );
                   })
                 )}
-              </>
+
+                {jumpTargetId == null && (
+                  <InfiniteSentinel
+                    hasMore={feed.hasMore}
+                    loading={feed.loadingMore}
+                    error={Boolean(feed.moreError)}
+                    offline={isOffline}
+                    cursor={feed.nextCursor}
+                    onLoadMore={() => void feed.loadMore()}
+                    endText={
+                      moments.length > 0
+                        ? `${fmtMonthLabel(fmtMonthKey(moments[moments.length - 1].posted_ts))}，最早的一条`
+                        : ''
+                    }
+                  />
+                )}
+
+                {jumpTargetId != null && (
+                  <p className="sys">
+                    <button
+                      type="button"
+                      className="lnk"
+                      onClick={() => {
+                        clearFlash();
+                        setJumpTargetId(null);
+                        if (aroundId) {
+                          navigate(author ? `/moments${qs({ author })}` : '/moments', {
+                            replace: true,
+                          });
+                        }
+                      }}
+                    >
+                      返回完整时间线
+                    </button>
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <span className="fade" aria-hidden="true" />
+          <div className="fh">
+            <Tabs
+              items={[
+                { v: 'all', n: '全部' },
+                { v: 'me', n: '我发布的' },
+              ]}
+              value={isSelfFilter ? 'me' : 'all'}
+              onPick={(v) => selectAuthor(v === 'me' ? 'self' : null, null)}
+              label="范围"
+            />
+            {activeWhoLabel && (
+              <Button
+                text={`只看${activeWhoLabel}`}
+                after="close"
+                label="显示全部"
+                onPress={() => selectAuthor(null, null)}
+              />
             )}
           </div>
+        </main>
+
+        <aside className={`side${side ? '' : ' off'}`} aria-label="浏览、赞与评论">
+          <Surface glass={nar} panel className="side-in">
+            <div className="side-h one">
+              <Tabs
+                items={[
+                  { v: 'b', n: '浏览' },
+                  { v: 'n', n: '赞与评论' },
+                ]}
+                value={stab}
+                onPick={(v) => setStab(v as 'b' | 'n')}
+                label="类型"
+                inline
+                fill
+              />
+            </div>
+
+            <div className="scr" tabIndex={0} aria-label="面板内容">
+              {stab === 'b' ? (
+                <>
+                  <div
+                    className="yrs"
+                    style={{
+                      gridTemplateColumns: `repeat(${yearsGridCols(availableYears.length)}, 1fr)`,
+                    }}
+                  >
+                    {availableYears.map((y) => (
+                      <button
+                        key={y}
+                        type="button"
+                        className={`${y === cy ? 'on' : ''}${activeYearsSet.has(y) ? '' : ' nil'}`.trim() || undefined}
+                        aria-pressed={y === cy}
+                        onClick={() => setCy(y)}
+                      >
+                        {y}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="mb">
+                    <MonthBars
+                      months={yearMonths}
+                      active={curMonth}
+                      onPick={handlePickMonth}
+                      unit="条"
+                    />
+                  </div>
+
+                  <h3>发布人</h3>
+                  {publishers.map((p) => {
+                    const on = author === p.handle;
+                    return (
+                      <button
+                        key={p.handle}
+                        type="button"
+                        className="pr"
+                        aria-pressed={on}
+                        onClick={() =>
+                          selectAuthor(on ? null : p.handle, on ? null : p.display_name)
+                        }
+                      >
+                        <Avatar
+                          id={p.handle}
+                          name={p.display_name}
+                          sha256={p.avatar_sha256}
+                          size={36}
+                        />
+                        <span className="grow truncate">{p.display_name}</span>
+                        <span className="mono meta">{p.count}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              ) : notisLoading && !notisData ? (
+                <Skeleton kind="people" />
+              ) : !notisData || notisData.items.length === 0 ? (
+                <p className="empty">暂无赞与评论</p>
+              ) : (
+                notisData.items.map((n, i) => {
+                  const actorName = n.from_nick || n.from_user || '好友';
+                  const isLike = n.notif_type === 1;
+                  return (
+                    <button
+                      key={`${n.id}-${i}`}
+                      type="button"
+                      className="pr tall"
+                      onClick={() => jumpToNotification(n)}
+                    >
+                      <Avatar
+                        id={n.from_user || String(n.id)}
+                        name={actorName}
+                        sha256={n.from_avatar}
+                        size={36}
+                      />
+                      <span className="grow">
+                        <span className="truncate nt">
+                          <b>{actorName}</b> {isLike ? '赞了你' : n.content || '评论了你'}
+                        </span>
+                        <span className="micro">
+                          {fmtFullDateTime(n.ts, { compactThisYear: true })}
+                        </span>
+                      </span>
+                      {n.moment_thumb_sha256 && (
+                        <img
+                          src={blobUrl(n.moment_thumb_sha256, { thumb: 240 })}
+                          alt=""
+                          className="thumb"
+                        />
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </Surface>
         </aside>
 
-        <button
-          type="button"
-          class={`icon-btn ptog gl ${side ? 'active' : ''}`}
-          aria-pressed={side}
-          aria-label="浏览与提醒"
-          title="浏览与提醒"
-          onClick={() => {
-            setSide((v) => !v);
-            setSideMoved(true);
-          }}
-        >
-          <PanelRight size={20} strokeWidth={1.7} aria-hidden="true" />
-        </button>
+        <div className="tools">
+          <Button
+            icon="panel"
+            label="浏览、赞与评论"
+            pressed={side}
+            onPress={() => {
+              setSide((v) => !v);
+              setSideMoved(true);
+            }}
+          />
+        </div>
       </div>
 
-      {profilePop && (
-        <Popover
-          anchorRect={profilePop.rect}
-          onClose={() => setProfilePop(null)}
-          placement="below"
-          width={300}
-          ariaLabel={profilePop.name || '资料'}
-        >
-          <div class="row" style={{ gap: '14px' }}>
-            <Avatar
-              id={profilePop.handle}
-              name={profilePop.name}
-              sha256={profilePop.avatar || popProfile?.avatar_sha256}
-              size={60}
-            />
-            <div class="grow" style={{ minWidth: 0 }}>
-              <b style={{ fontSize: '17px', fontWeight: 600, color: 'var(--ink)' }}>
-                {popProfile?.remark || popProfile?.nickname || profilePop.name}
-              </b>
-              {popProfile?.region && <p class="meta">{popProfile.region}</p>}
-            </div>
-          </div>
-          <div class="row" style={{ marginTop: '16px' }}>
-            <button
-              type="button"
-              class="btn btn-primary"
-              style={{ flex: 1 }}
-              onClick={() => selectAuthor(profilePop.handle, profilePop.name)}
-            >
-              只看 TA
-            </button>
-            {popProfile?.dm_room_id && (
-              <button
-                type="button"
-                class="btn btn-secondary"
-                style={{ flex: 1 }}
-                onClick={() => {
-                  const dm = popProfile.dm_room_id!;
-                  setProfilePop(null);
-                  navigate(`/chat/${encodeURIComponent(dm)}`);
-                }}
-              >
-                聊天记录
-              </button>
-            )}
-          </div>
-        </Popover>
-      )}
-    </div>
+      <Popup
+        at={profilePop ? profilePop.at : null}
+        width={326}
+        label={profilePop?.name || '资料'}
+        onClose={() => setProfilePop(null)}
+      >
+        {profilePop && (
+          <Person
+            handle={profilePop.handle}
+            fallbackName={profilePop.name}
+            fallbackAvatar={profilePop.avatar}
+            onOpenRoom={(rid) => {
+              setProfilePop(null);
+              navigate(`/chat/${encodeURIComponent(rid)}`);
+            }}
+            actions={personActions}
+            onProfileLoaded={setLoadedProfile}
+          />
+        )}
+      </Popup>
+    </Page>
   );
 }

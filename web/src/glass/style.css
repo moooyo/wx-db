@@ -1,0 +1,48 @@
+/* Liquid Glass UI (MIT, https://github.com/bilalgursen/liquid-glass) styles. Layer order: reset < app < components */
+@layer lg-base, app, theme, components, utilities;
+@import 'tailwindcss/theme.css' layer(theme);
+@import 'tailwindcss/utilities.css' layer(utilities) source(none);
+@source './liquid-glass';
+@source './ui.tsx';
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+@layer lg-base {
+  :where(.lg), :where(.lg) :where(*, ::before, ::after) { box-sizing: border-box; border: 0 solid; margin: 0; padding: 0 }
+  :where(.lg) :where(button, input) { font: inherit; letter-spacing: inherit; color: inherit; background: transparent; appearance: none; border-radius: 0 }
+  :where(.lg) :where(svg, canvas) { display: block }
+  :where(.lg) :where(b, i, h2) { font: inherit }
+}
+@layer components {
+  .lg { color: var(--ink); min-width: 0; max-width: 100% }
+  .lg-button, .lg-action, .lg-morebutton, .lg-tabs, .lg-menubutton, .lg-toolbar, .lg-switch { display: inline-flex }
+  .lg-counter { display: inline }
+  .lg-fill { display: flex; width: 100% }
+  .lg-popup, .lg-contextmenu, .lg-dialog, .lg-toaster { display: contents }
+  .lg-surface { position: relative; isolation: isolate; color: var(--ink) }
+  /* Dark glass overlaid on photos: badges, play button */
+  .lg-surface[data-theme=dark] { --glass-tint: #131316; color: #fff }
+  /* Translucent alpha secondary ink for panels over photos so contrast holds across light/dark backdrops */
+  .lg-panel { --subtle: rgb(0 0 0/.62); --faint: rgb(0 0 0/.56) }
+  [data-theme=dark] .lg-panel { --subtle: rgb(255 255 255/.7); --faint: rgb(255 255 255/.62) }
+  .lg-scroll { scrollbar-width: none }
+  /* CSS fallback surfaces when WebGL2 is unavailable: static glass, vertical rail, side panels */
+  :is(.lg-surface, .lg-nav > *)[data-glass-host]:not([data-glass-ready]) { background: rgb(255 255 255/.76); -webkit-backdrop-filter: blur(18px) saturate(1.6); backdrop-filter: blur(18px) saturate(1.6) }
+  [data-theme=dark] :is(.lg-surface, .lg-nav > *)[data-glass-host]:not([data-glass-ready]) { background: rgb(52 52 56/.76) }
+  .lg-surface[data-theme=dark][data-glass-host]:not([data-glass-ready]) { background: rgb(19 19 22/.56) }
+  /* Elevated floating drop shadow for controls over bright backgrounds */
+  .lg-lift { box-shadow: 0 1px 2px rgb(0 0 0/.05), 0 6px 22px rgb(0 0 0/.09) }
+  :where([data-theme=dark]) .lg-lift { box-shadow: 0 8px 26px rgb(0 0 0/.5) }
+  :where(.lg) { --tab-bar-accent: var(--jade-on) }
+}
+@layer utilities {
+  /* Center icon and short label inside toasts */
+  [data-glass-toast] > div { justify-content: center }
+  [data-glass-toast] > div > div { flex: 0 1 auto }
+  /* Enlarge touch hit area on toast close button */
+  @media (hover: none) { [data-glass-toast] > [aria-label=关闭]::after { content: ''; position: absolute; inset: -11px } }
+}
+/* Solid opaque surfaces when prefers-reduced-transparency is enabled (unlayered to beat utilities) */
+@media (prefers-reduced-transparency: reduce) {
+  .lg-lift[data-glass-host]:not([data-theme=dark], .text-white), .lg-lift > [data-glass-host], .lg-panel[data-glass-host], .lg-panel > [data-glass-host], .lg[data-glass-host], [data-glass-popup], [data-glass-toast] { background-color: #fff; border-color: rgb(0 0 0/.16); -webkit-backdrop-filter: none; backdrop-filter: none }
+  [data-theme=dark] :is(.lg-lift[data-glass-host]:not(.text-white), .lg-lift > [data-glass-host], .lg-panel[data-glass-host], .lg-panel > [data-glass-host], .lg[data-glass-host], [data-glass-popup], [data-glass-toast]) { background-color: #2c2c2e; border-color: rgb(255 255 255/.2) }
+  .lg-surface[data-theme=dark][data-glass-host] { background-color: #131316; -webkit-backdrop-filter: none; backdrop-filter: none }
+}
