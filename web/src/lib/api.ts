@@ -418,13 +418,44 @@ export function monthToUnixRange(ym: string | null | undefined): {
   return { after, before };
 }
 
-export function avatarTone(id: string | number | null | undefined): number {
-  let h = 0;
-  const s = String(id || '');
-  for (let i = 0; i < s.length; i++) {
-    h = (h * 31 + s.charCodeAt(i)) >>> 0;
+/**
+ * Copies plain text to the clipboard using `navigator.clipboard.writeText` first,
+ * falling back to an off-screen textarea and `document.execCommand('copy')` on
+ * non-HTTPS origins or restricted contexts.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea copy.
+    }
   }
-  return h % 5;
+  if (typeof document === 'undefined' || !document.body) return false;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  const prevFocus = document.activeElement as HTMLElement | null;
+  document.body.appendChild(ta);
+  try {
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    ta.remove();
+    if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+      prevFocus.focus({ preventScroll: true });
+    }
+  }
 }
 
 export function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {

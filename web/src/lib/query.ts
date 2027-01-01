@@ -376,16 +376,17 @@ export function useQuery<T>(
 
   const setData = useCallback(
     (updater: T | ((prev: T | undefined) => T)) => {
-      setState((prev) => {
-        const next =
-          typeof updater === 'function'
-            ? (updater as (p: T | undefined) => T)(prev.data)
-            : updater;
-        if (activeKey) {
-          queryClient.set(activeKey, next);
-        }
-        return { ...prev, data: next, error: null, loading: false };
-      });
+      const current = activeKey
+        ? (queryClient.getEntry<T>(activeKey)?.data ?? stateRef.current.data)
+        : stateRef.current.data;
+      const next =
+        typeof updater === 'function'
+          ? (updater as (p: T | undefined) => T)(current)
+          : updater;
+      if (activeKey) {
+        queryClient.set(activeKey, next);
+      }
+      setState((prev) => ({ ...prev, data: next, error: null, loading: false }));
     },
     [activeKey]
   );

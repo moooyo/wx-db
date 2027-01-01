@@ -95,8 +95,10 @@ export function ArticlesPage({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
 
-  const mem =
-    !articleId && !stateParam ? getPageState<ArticlesMemState>('articles:state') : undefined;
+  const [initialMem] = useState<ArticlesMemState | undefined>(() =>
+    getPageState<ArticlesMemState>('articles:state')
+  );
+  const mem = !articleId && !stateParam ? initialMem : undefined;
 
   const [filter, setFilter] = useState<ArticleFilter>(
     parseStateParam(stateParam) ?? mem?.filter ?? 'all'
@@ -131,6 +133,9 @@ export function ArticlesPage({
   useEffect(() => {
     if (!articleId && !stateParam && mem?.filter && mem.filter !== 'all') {
       navigate(buildArticlesUrl(null, mem.filter), { replace: true });
+    }
+    if (articleId != null && initialMem?.selectedId !== articleId) {
+      saveScroll('articles:read', 0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -174,6 +179,26 @@ export function ArticlesPage({
     savePageState<ArticlesMemState>('articles:state', { filter, selectedId });
   }, [filter, selectedId]);
 
+  const openArticle = useCallback(
+    (
+      id: number,
+      {
+        enterMobile = true,
+        replace = false,
+        explicit = true,
+      }: { enterMobile?: boolean; replace?: boolean; explicit?: boolean } = {}
+    ) => {
+      if (explicit) explicitUrlIdRef.current = id;
+      setSelectedId(id);
+      setNotePop(null);
+      setJustQueuedId(null);
+      if (enterMobile) setMobileReading(true);
+      selfNavRef.current = enterMobile ? null : id;
+      navigate(buildArticlesUrl(id, filter), { replace });
+    },
+    [filter]
+  );
+
   const stateQuery = filterToStateParam(filter);
   const listKey = `/api/articles/search${qs({ state: stateQuery, limit: 60 })}`;
   const articlesFeed = useInfiniteQuery<ArticleSearchResponse, ArticleHit, string>({
@@ -185,7 +210,7 @@ export function ArticlesPage({
           state: stateQuery,
           cursor: cursor ?? undefined,
           limit: 60,
-          count: cursor ? false : true,
+          count: cursor ? 'false' : 'true',
         })}`,
         { signal }
       ),
@@ -195,17 +220,22 @@ export function ArticlesPage({
   });
 
   const articles = articlesFeed.items;
+  const refetchArticles = articlesFeed.refetch;
+  const listMiss = Boolean(articlesFeed.error && articles.length === 0);
 
   useEffect(() => {
-    if (articlesFeed.loading) return;
+    if (articlesFeed.loading || articlesFeed.error) return;
     const phone = isPhone();
 
     if (articles.length === 0) {
-      if (selectedId != null && explicitUrlIdRef.current !== selectedId) {
-        setSelectedId(null);
-      }
-      if (!phone || !mobileReading) {
-        navigate(buildArticlesUrl(null, filter), { replace: true });
+      const keepExplicit = selectedId != null && explicitUrlIdRef.current === selectedId;
+      if (!keepExplicit) {
+        if (selectedId != null) {
+          setSelectedId(null);
+        }
+        if (!phone || !mobileReading) {
+          navigate(buildArticlesUrl(null, filter), { replace: true });
+        }
       }
       return;
     }
@@ -215,28 +245,65 @@ export function ArticlesPage({
 
     if (selectedId == null || (!inList && !keepExplicit)) {
       const nextId = articles[0].id;
-      setSelectedId(nextId);
       if (!phone || mobileReading) {
-        selfNavRef.current = nextId;
-        navigate(buildArticlesUrl(nextId, filter), { replace: true });
+        openArticle(nextId, { enterMobile: mobileReading, replace: true, explicit: false });
+      } else {
+        setSelectedId(nextId);
       }
     } else if (!phone && articleId == null) {
       selfNavRef.current = selectedId;
       navigate(buildArticlesUrl(selectedId, filter), { replace: true });
     }
-  }, [articlesFeed.loading, articles, selectedId, filter, mobileReading, articleId, isPhone]);
+  }, [
+    articlesFeed.loading,
+    articlesFeed.error,
+    articles,
+    selectedId,
+    filter,
+    mobileReading,
+    articleId,
+    isPhone,
+    openArticle,
+  ]);
 
   const detailUrl = selectedId != null ? `/api/articles/${selectedId}` : null;
   const {
     data: rawDetail,
     loading: detailLoading,
     error: detailError,
+    refetch: refetchDetail,
   } = useQuery<ArticleDetailResponse>(
     detailUrl,
     (signal) => apiJson<ArticleDetailResponse>(detailUrl!, { signal }),
-    { staleTimeMs: 30_000, keepPreviousData: true }
+    { staleTimeMs: 30_000 }
   );
+  // Suppress stale error/empty states on the transition render before useQuery's effect runs for a new URL.
+  const [settledDetailUrl, setSettledDetailUrl] = useState<string | null>(detailUrl);
+  useEffect(() => {
+    setSettledDetailUrl(detailUrl);
+  }, [detailUrl]);
+
+  const isDetailSwitching = settledDetailUrl !== detailUrl;
   const detail = selectedId != null && rawDetail?.id === selectedId ? rawDetail : undefined;
+  const activeDetailError = isDetailSwitching ? null : detailError;
+  const showReaderSkeleton =
+    !detail &&
+    !activeDetailError &&
+    (detailLoading ||
+      isDetailSwitching ||
+      selectedId != null ||
+      articlesFeed.loading ||
+      articles.length > 0);
+
+  const handleRetryList = useCallback(() => {
+    onRetryLink();
+    void refetchArticles();
+  }, [onRetryLink, refetchArticles]);
+
+  const handleRetryDetail = useCallback(() => {
+    onRetryLink();
+    void refetchDetail();
+  }, [onRetryLink, refetchDetail]);
 
   const noteText = detail?.note || '';
   const tagList = useMemo(
@@ -275,22 +342,62 @@ export function ArticlesPage({
     return out;
   }, [articles]);
 
-  const restoredRef = useRef(false);
-  useLayoutEffect(() => {
-    if (restoredRef.current) return;
-    restoredRef.current = true;
-    const ly = getSavedScroll('articles:list');
-    if (ly > 0 && listRef.current) listRef.current.scrollTop = ly;
-    const ry = getSavedScroll('articles:read');
-    if (ry > 0 && scrRef.current) scrRef.current.scrollTop = ry;
-  }, []);
-
-  const hasBody =
-    Boolean(detail?.safe_html?.trim()) &&
-    detail?.capture_state !== 'pending' &&
-    detail?.capture_state !== 'blocked' &&
-    detail?.capture_state !== 'failed';
+  // Per spec/04-articles.md: body presence depends solely on safe_html, not capture_state.
+  const hasBody = Boolean(detail?.safe_html?.trim());
   const totalMins = useMemo(() => estimateReadMinutes(detail?.safe_html), [detail?.safe_html]);
+
+  const syncReadProgress = useCallback(
+    (s: HTMLDivElement) => {
+      const isPast = s.scrollTop > 64;
+      setPast((prev) => (prev === isPast ? prev : isPast));
+      if (!ringRef.current) return;
+      const f = Math.min(1, s.scrollTop / Math.max(1, s.scrollHeight - s.clientHeight));
+      ringRef.current.style.strokeDashoffset = String(56.5 * (1 - f));
+      if (minsRef.current) {
+        minsRef.current.textContent =
+          f > 0.985 ? '读完' : `剩 ${Math.max(1, Math.ceil(totalMins * (1 - f)))} 分钟`;
+      }
+    },
+    [totalMins]
+  );
+
+  const restoredListRef = useRef(false);
+  useLayoutEffect(() => {
+    if (restoredListRef.current || articlesFeed.loading || !listRef.current) return;
+    restoredListRef.current = true;
+    if (articles.length > 0) {
+      const ly = getSavedScroll('articles:list');
+      if (ly > 0) listRef.current.scrollTop = ly;
+    }
+  }, [articlesFeed.loading, articles.length]);
+
+  const restoredReadRef = useRef(
+    Boolean(stateParam != null || (articleId != null && initialMem?.selectedId !== articleId))
+  );
+  useLayoutEffect(() => {
+    if (restoredReadRef.current || !detail || !scrRef.current) return;
+    restoredReadRef.current = true;
+    if (initialMem?.selectedId != null && detail.id !== initialMem.selectedId) {
+      saveScroll('articles:read', 0);
+      return;
+    }
+    const ry = getSavedScroll('articles:read');
+    if (ry > 0) {
+      scrRef.current.scrollTop = ry;
+      syncReadProgress(scrRef.current);
+    }
+  }, [detail, initialMem?.selectedId, syncReadProgress]);
+
+  useEffect(() => {
+    return () => {
+      if (restoredListRef.current && listRef.current) {
+        saveScroll('articles:list', listRef.current.scrollTop);
+      }
+      if (restoredReadRef.current && scrRef.current) {
+        saveScroll('articles:read', scrRef.current.scrollTop);
+      }
+    };
+  }, []);
 
   const prevSelectedIdRef = useRef<number | null>(selectedId);
   useEffect(() => {
@@ -298,7 +405,10 @@ export function ArticlesPage({
       prevSelectedIdRef.current !== null && prevSelectedIdRef.current !== selectedId;
     prevSelectedIdRef.current = selectedId;
     if (switched) {
+      restoredReadRef.current = true;
+      saveScroll('articles:read', 0);
       setPast(false);
+      setNotePop(null);
       setJustQueuedId(null);
       if (scrRef.current) scrRef.current.scrollTop = 0;
       if (ringRef.current) ringRef.current.style.strokeDashoffset = '56.5';
@@ -312,58 +422,57 @@ export function ArticlesPage({
     const s = scrRef.current;
     if (!s) return;
     saveScroll('articles:read', s.scrollTop);
-    const isPast = s.scrollTop > 64;
-    if (isPast !== past) setPast(isPast);
-    if (!ringRef.current) return;
-    const f = Math.min(1, s.scrollTop / Math.max(1, s.scrollHeight - s.clientHeight));
-    ringRef.current.style.strokeDashoffset = String(56.5 * (1 - f));
-    if (minsRef.current) {
-      minsRef.current.textContent =
-        f > 0.985 ? '读完' : `剩 ${Math.max(1, Math.ceil(totalMins * (1 - f)))} 分钟`;
-    }
+    syncReadProgress(s);
   };
 
-  const openArticle = useCallback(
-    (id: number, enterMobile = true) => {
-      explicitUrlIdRef.current = id;
-      setSelectedId(id);
-      setNotePop(null);
-      setJustQueuedId(null);
-      if (enterMobile) setMobileReading(true);
-      selfNavRef.current = enterMobile ? null : id;
-      navigate(buildArticlesUrl(id, filter), { replace: true });
-    },
-    [filter]
-  );
-
   // Per spec/04-articles.md: partial uses fetch-articles?partial_id={id}&async=1, blocked/failed uses /refetch
-  const handleRefetch = useCallback(async () => {
-    if (!detail) return;
-    const id = detail.id;
-    if (detail.capture_state === 'partial') {
-      try {
-        await apiPost(`/api/admin/maintenance/fetch-articles?partial_id=${id}&async=1`);
-        setQueuedMap((prev) => ({ ...prev, [id]: true }));
-        setJustQueuedId(id);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          fail('正在补其他文章的图', () => void handleRefetch());
-        } else {
-          fail('没有加入队列', () => void handleRefetch());
+  const handleRefetch = useCallback(
+    (fromToast = false): Promise<void> => {
+      if (!detail) return Promise.resolve();
+      const id = detail.id;
+      const isPartial = detail.capture_state === 'partial';
+
+      const run = async (viaToast: boolean): Promise<void> => {
+        const retryFromToast = () => {
+          void run(true).catch(() => {});
+        };
+        if (isPartial) {
+          try {
+            await apiPost(`/api/admin/maintenance/fetch-articles?partial_id=${id}&async=1`);
+            setQueuedMap((prev) => ({ ...prev, [id]: true }));
+            if (viaToast) {
+              setJustQueuedId((prev) => (prev === id ? null : prev));
+            } else {
+              setJustQueuedId(id);
+            }
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 409) {
+              fail('正在补其他文章的图', retryFromToast);
+            } else {
+              fail('没有加入队列', retryFromToast);
+            }
+            throw err;
+          }
+          return;
         }
-        throw err;
-      }
-      return;
-    }
-    try {
-      await apiPost(`/api/articles/${id}/refetch`);
-      setQueuedMap((prev) => ({ ...prev, [id]: true }));
-      setJustQueuedId(id);
-    } catch (err) {
-      fail('没有加入队列', () => void handleRefetch());
-      throw err;
-    }
-  }, [detail]);
+        try {
+          await apiPost(`/api/articles/${id}/refetch`);
+          setQueuedMap((prev) => ({ ...prev, [id]: true }));
+          if (viaToast) {
+            setJustQueuedId((prev) => (prev === id ? null : prev));
+          } else {
+            setJustQueuedId(id);
+          }
+        } catch (err) {
+          fail('没有加入队列', retryFromToast);
+          throw err;
+        }
+      };
+
+      return run(fromToast);
+    },
+    [detail]
+  );
 
   // Real upload progress via XMLHttpRequest per spec/04-articles.md
   const uploadMhtmlFile = useCallback(
@@ -396,7 +505,7 @@ export function ArticlesPage({
             setImpOpen(false);
             queryClient.invalidate('/api/articles');
             if (detail?.id) queryClient.invalidate(`/api/articles/${detail.id}`);
-            if (imported.article_id) openArticle(imported.article_id, true);
+            if (imported.article_id) openArticle(imported.article_id);
             say('已导入');
           } catch {
             setImpBusy(false);
@@ -527,61 +636,65 @@ export function ArticlesPage({
     >
       <div className="stage">
         <aside className="list w" aria-label="文章列表">
-          <div
-            ref={listRef}
-            className="scr lscr"
-            tabIndex={0}
-            aria-label="文章列表"
-            onScroll={(e) => saveScroll('articles:list', e.currentTarget.scrollTop)}
-          >
-            {articlesFeed.loading && articles.length === 0 ? (
-              <Skeleton kind="items" />
-            ) : groups.length === 0 ? (
-              <p className="empty">没有符合条件的文章</p>
-            ) : (
-              groups.map((g) => (
-                <div key={g.label}>
-                  <p className="micro gh">{g.label}</p>
-                  {g.items.map((a) => {
-                    const chip = ARTICLE_STATE_CHIP[a.capture_state];
-                    const isCur = a.id === selectedId;
-                    return (
-                      <button
-                        key={a.id}
-                        type="button"
-                        className={`aitem${isCur ? ' on' : ''}${a.cover_sha256 ? '' : ' nocover'}`}
-                        aria-current={isCur ? 'true' : undefined}
-                        onClick={() => openArticle(a.id, true)}
-                      >
-                        <span className="grow">
-                          <b className="t2">{a.title || '未命名文章'}</b>
-                          <span className="row micro">
-                            <span className="truncate">{a.publisher_name || a.publisher_id}</span>
-                            {chip && <span className={chip.cls}>{chip.label}</span>}
+          {listMiss ? (
+            <Status kind="miss" onRetry={handleRetryList} />
+          ) : (
+            <div
+              ref={listRef}
+              className="scr lscr"
+              tabIndex={0}
+              aria-label="文章列表"
+              onScroll={(e) => saveScroll('articles:list', e.currentTarget.scrollTop)}
+            >
+              {articlesFeed.loading && articles.length === 0 ? (
+                <Skeleton kind="items" />
+              ) : groups.length === 0 ? (
+                <p className="empty">没有符合条件的文章</p>
+              ) : (
+                groups.map((g) => (
+                  <div key={g.label}>
+                    <p className="micro gh">{g.label}</p>
+                    {g.items.map((a) => {
+                      const chip = ARTICLE_STATE_CHIP[a.capture_state];
+                      const isCur = a.id === selectedId;
+                      return (
+                        <button
+                          key={a.id}
+                          type="button"
+                          className={`aitem${isCur ? ' on' : ''}${a.cover_sha256 ? '' : ' nocover'}`}
+                          aria-current={isCur ? 'true' : undefined}
+                          onClick={() => openArticle(a.id)}
+                        >
+                          <span className="grow">
+                            <b className="t2">{a.title || '未命名文章'}</b>
+                            <span className="row micro">
+                              <span className="truncate">{a.publisher_name || a.publisher_id}</span>
+                              {chip && <span className={chip.cls}>{chip.label}</span>}
+                            </span>
                           </span>
-                        </span>
-                        {a.cover_sha256 && (
-                          <img
-                            src={blobUrl(a.cover_sha256, { thumb: 240 })}
-                            alt=""
-                            loading="lazy"
-                          />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              ))
-            )}
-            <InfiniteSentinel
-              hasMore={articlesFeed.hasMore}
-              loading={articlesFeed.loadingMore}
-              error={Boolean(articlesFeed.moreError)}
-              offline={isOffline}
-              cursor={articlesFeed.nextCursor}
-              onLoadMore={() => void articlesFeed.loadMore()}
-            />
-          </div>
+                          {a.cover_sha256 && (
+                            <img
+                              src={blobUrl(a.cover_sha256, { thumb: 240 })}
+                              alt=""
+                              loading="lazy"
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))
+              )}
+              <InfiniteSentinel
+                hasMore={articlesFeed.hasMore}
+                loading={articlesFeed.loadingMore}
+                error={Boolean(articlesFeed.moreError)}
+                offline={isOffline}
+                cursor={articlesFeed.nextCursor}
+                onLoadMore={() => void articlesFeed.loadMore()}
+              />
+            </div>
+          )}
 
           <span className="fade" aria-hidden="true" />
           <div className="dock">
@@ -599,6 +712,8 @@ export function ArticlesPage({
                   explicitUrlIdRef.current = null;
                   setNotePop(null);
                   setFilter(next);
+                  restoredListRef.current = true;
+                  saveScroll('articles:list', 0);
                   if (listRef.current) listRef.current.scrollTop = 0;
                   const nextId = isPhone() && !mobileReading ? null : selectedId;
                   if (nextId != null) selfNavRef.current = nextId;
@@ -614,9 +729,9 @@ export function ArticlesPage({
         </aside>
 
         <main className="main" aria-label="阅读">
-          {detailError && !detail ? (
-            <Status kind="miss" onRetry={onRetryLink} />
-          ) : detailLoading && !detail ? (
+          {activeDetailError && !detail ? (
+            <Status kind="miss" onRetry={handleRetryDetail} />
+          ) : showReaderSkeleton ? (
             <div className="flow paper">
               <Skeleton kind="paper" />
             </div>
@@ -629,7 +744,9 @@ export function ArticlesPage({
               onScroll={handleReadScroll}
             >
               {!detail ? (
-                <p className="empty">选择一篇文章开始阅读</p>
+                listMiss ? null : (
+                  <p className="empty">选择一篇文章开始阅读</p>
+                )
               ) : (
                 <article key={detail.id} className="read">
                   <h1>{detail.title || '未命名文章'}</h1>
@@ -678,7 +795,7 @@ export function ArticlesPage({
                             text="重新抓取"
                             pending="正在加入队列"
                             done="已加入队列"
-                            onAct={handleRefetch}
+                            onAct={() => handleRefetch(false)}
                             resetKey={String(detail.id)}
                           />
                         ))}
@@ -740,7 +857,7 @@ export function ArticlesPage({
                 onPress={() => {
                   setMobileReading(false);
                   setNotePop(null);
-                  navigate(buildArticlesUrl(null, filter), { replace: true });
+                  navigate(buildArticlesUrl(null, filter));
                 }}
               />
             </div>

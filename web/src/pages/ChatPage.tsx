@@ -7,16 +7,18 @@ import {
   Toolbar,
   at,
   fail,
+  place as placeToaster,
   say,
   type Act,
   type At,
   type Tool,
 } from '../glass/ui';
 import { useFit } from '../hooks/useFit';
-import { glide } from '../hooks/useGlide';
+import { glide, thumbIn } from '../hooks/useGlide';
 import {
   apiJson,
   apiPost,
+  copyText,
   dayToLocalUnixStart,
   fmtDateKey,
   fmtFullDate,
@@ -25,10 +27,11 @@ import {
   isPlayableVideo,
   navigate,
   parseJsonSafe,
+  prefersReducedMotion,
   qs,
 } from '../lib/api';
-import { getPageState, savePageState } from '../lib/pageMemory';
-import { queryClient } from '../lib/query';
+import { getPageState, getSavedScroll, savePageState, saveScroll } from '../lib/pageMemory';
+import { queryClient, useQuery } from '../lib/query';
 import type {
   AnchorRect,
   AttachmentRow,
@@ -36,6 +39,7 @@ import type {
   ForwardItem,
   LightboxMedia,
   RoomMediaPage,
+  RoomMemberRow,
   RoomPinResponse,
   RoomSummary,
   SenderFilterState,
@@ -44,6 +48,7 @@ import type {
 import { ForwardContent } from '../components/ForwardContent';
 import { Note } from '../components/Note';
 import { Person, type PersonAction } from '../components/Person';
+import { MEDIA_PLACEHOLDERS } from '../components/RichMessages';
 import { ChatTimeline } from './chat/ChatTimeline';
 import { RoomCalendar } from './chat/RoomCalendar';
 import { RoomListSidebar } from './chat/RoomListSidebar';
@@ -60,14 +65,40 @@ export interface ChatPageProps {
 
 const PAGE_LIMIT = 60;
 const FAR_MAX_INT = 9_000_000_000_000;
+const SCROLL_AT_BOTTOM = -1;
 
-// In-memory cache of last loaded timeline per room so previously visited rooms stay readable offline.
-const roomMessageCache = new Map<string, WebMessageRow[]>();
+interface CachedRoomWindow {
+  messages: WebMessageRow[];
+  hasOlder: boolean;
+  hasNewer: boolean;
+}
+
+// In-memory cache of last loaded timeline window per (room, sender) so previously visited
+// rooms stay readable offline and preserve scrolled-up history when navigating back.
+const roomMessageCache = new Map<string, CachedRoomWindow>();
+
+function roomCacheKey(rid: string, sender: string | null | undefined): string {
+  return `${rid}::${sender || ''}`;
+}
+
+function getSavedSenderFilter(rid: string | null, around: string | null): SenderFilterState | null {
+  if (!rid || around) return null;
+  return getPageState<SenderFilterState | null>(`chat:senderFilter:${rid}`) ?? null;
+}
+
+type PendingScroll =
+  | { kind: 'bottom' }
+  | { kind: 'top'; top: number }
+  | { kind: 'msg'; id: number; ratio: number }
+  | { kind: 'day'; id: number }
+  | { kind: 'keep'; anchorId: number; anchorOffset: number; prevHeight: number; prevTop: number };
 
 type ChatPopupState =
   | {
       kind: 'person';
       handle: string;
+      fallbackName?: string;
+      knownMember: boolean;
       fromHeader: boolean;
       at: At;
       side: 'right' | 'bottom';
@@ -120,20 +151,32 @@ export function ChatPage({
   const [roomsCache, setRoomsCache] = useState<RoomSummary[]>([]);
   const [pinOverrides, setPinOverrides] = useState<Record<string, number | null>>({});
   const [activeRoom, setActiveRoom] = useState<RoomSummary | null>(null);
-  const [messages, setMessages] = useState<WebMessageRow[]>(() =>
-    roomId ? roomMessageCache.get(roomId) || [] : []
+  const [senderFilter, setSenderFilter] = useState<SenderFilterState | null>(() =>
+    getSavedSenderFilter(roomId, aroundId)
   );
+  const [messages, setMessages] = useState<WebMessageRow[]>(() => {
+    if (!roomId || aroundId) return [];
+    const saved = getSavedSenderFilter(roomId, aroundId);
+    return roomMessageCache.get(roomCacheKey(roomId, saved?.handle))?.messages || [];
+  });
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [olderError, setOlderError] = useState(false);
   const [loadingNewer, setLoadingNewer] = useState(false);
   const [newerError, setNewerError] = useState(false);
-  const [hasOlder, setHasOlder] = useState(true);
-  const [hasNewer, setHasNewer] = useState(false);
+  const [hasOlder, setHasOlder] = useState<boolean>(() => {
+    if (!roomId || aroundId) return true;
+    const saved = getSavedSenderFilter(roomId, aroundId);
+    return roomMessageCache.get(roomCacheKey(roomId, saved?.handle))?.hasOlder ?? true;
+  });
+  const [hasNewer, setHasNewer] = useState<boolean>(() => {
+    if (!roomId || aroundId) return false;
+    const saved = getSavedSenderFilter(roomId, aroundId);
+    return roomMessageCache.get(roomCacheKey(roomId, saved?.handle))?.hasNewer ?? false;
+  });
   const [awayFromBottom, setAwayFromBottom] = useState(false);
 
-  const [senderFilter, setSenderFilter] = useState<SenderFilterState | null>(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [visibleDay, setVisibleDay] = useState<string | null>(null);
   const [visibleYm, setVisibleYm] = useState<string>(() => fmtMonthKey(Date.now() / 1000));
@@ -143,6 +186,7 @@ export function ChatPage({
   const [flashMsgId, setFlashMsgId] = useState<number | null>(null);
   const [ocrOpen, setOcrOpen] = useState<Record<string, boolean>>({});
   const [loadedProfile, setLoadedProfile] = useState<ContactProfile | null>(null);
+  const [scrollNonce, setScrollNonce] = useState(0);
 
   const [menu, setMenu] = useState<{ at: At; items: Act[] } | null>(null);
   const [pop, setPop] = useState<ChatPopupState | null>(null);
@@ -150,13 +194,31 @@ export function ChatPage({
   const reqSeqRef = useRef(0);
   const flashTimerRef = useRef<number | null>(null);
   const pinnedToBottomRef = useRef(true);
-  const pendingScrollRef = useRef<
-    | { kind: 'bottom' }
-    | { kind: 'msg'; id: number; ratio: number }
-    | { kind: 'day'; id: number }
-    | { kind: 'keep'; anchorId: number; anchorOffset: number; prevHeight: number; prevTop: number }
-    | null
-  >(null);
+  const scrollingToBottomRef = useRef(0);
+  const settledRoomRef = useRef<string | null>(null);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const hasOlderRef = useRef(hasOlder);
+  hasOlderRef.current = hasOlder;
+  const hasNewerRef = useRef(hasNewer);
+  hasNewerRef.current = hasNewer;
+  const visibleDayRef = useRef(visibleDay);
+  visibleDayRef.current = visibleDay;
+  const visibleDateLabelRef = useRef(visibleDateLabel);
+  visibleDateLabelRef.current = visibleDateLabel;
+  const pendingScrollRef = useRef<PendingScroll | null>(null);
+
+  const scheduleScroll = useCallback((pend: PendingScroll) => {
+    pendingScrollRef.current = pend;
+    setScrollNonce((n) => n + 1);
+  }, []);
+
+  // Re-center active toasts whenever the right side panel toggles or chat layout shifts (SH-08).
+  useEffect(() => {
+    placeToaster();
+    const timer = window.setTimeout(() => placeToaster(), 360);
+    return () => window.clearTimeout(timer);
+  }, [infoOpen, roomId, loadError]);
 
   // Report toast lift when "回到最新" pill is visible
   const showBackToLatest = Boolean(roomId && !loadError && (awayFromBottom || hasNewer));
@@ -279,13 +341,98 @@ export function ChatPage({
     };
   }, []);
 
-  const updateDateFromMessages = useCallback((rows: WebMessageRow[], atBottom: boolean) => {
-    const pick = atBottom ? rows[rows.length - 1] : rows[0];
-    if (!pick) return;
-    setVisibleDay(fmtDateKey(pick.sent_ts));
-    setVisibleYm(fmtMonthKey(pick.sent_ts));
-    setVisibleDateLabel(fmtFullDate(pick.sent_ts));
+  const updateDateFromMessages = useCallback(
+    (rows: WebMessageRow[], atBottom: boolean, targetId?: number | null) => {
+      const pick =
+        (targetId != null ? rows.find((m) => m.id === targetId) : undefined) ||
+        (atBottom ? rows[rows.length - 1] : rows[0]);
+      if (!pick) return;
+      setVisibleDay(fmtDateKey(pick.sent_ts));
+      setVisibleYm(fmtMonthKey(pick.sent_ts));
+      setVisibleDateLabel(fmtFullDate(pick.sent_ts));
+    },
+    []
+  );
+
+  const syncVisibleDateFromScroll = useCallback(
+    (sc: HTMLElement, rows: WebMessageRow[], atBottom: boolean) => {
+      if (atBottom && rows.length > 0) {
+        const latest = rows[rows.length - 1];
+        const latestDay = fmtDateKey(latest.sent_ts);
+        if (latestDay !== visibleDayRef.current || !visibleDateLabelRef.current) {
+          setVisibleDay(latestDay);
+          setVisibleYm(fmtMonthKey(latest.sent_ts));
+          setVisibleDateLabel(fmtFullDate(latest.sent_ts));
+        }
+        return;
+      }
+      const top = sc.getBoundingClientRect().top;
+      const anchors = sc.querySelectorAll<HTMLElement>('[data-day]');
+      let foundDay: string | null = null;
+      let foundYm: string | null = null;
+      let foundTs = 0;
+      for (let i = 0; i < anchors.length; i++) {
+        const a = anchors[i];
+        if (a.getBoundingClientRect().top - top <= 150) {
+          foundDay = a.dataset.day || null;
+          foundYm = a.dataset.ym || null;
+          foundTs = Number(a.dataset.ts || 0);
+        } else {
+          break;
+        }
+      }
+      if (!foundDay && anchors.length > 0) {
+        foundDay = anchors[0].dataset.day || null;
+        foundYm = anchors[0].dataset.ym || null;
+        foundTs = Number(anchors[0].dataset.ts || 0);
+      }
+      if (foundDay && (foundDay !== visibleDayRef.current || !visibleDateLabelRef.current)) {
+        setVisibleDay(foundDay);
+        if (foundYm) setVisibleYm(foundYm);
+        if (foundTs) setVisibleDateLabel(fmtFullDate(foundTs));
+      }
+    },
+    []
+  );
+
+  const aroundIdRef = useRef<string | null>(aroundId);
+  aroundIdRef.current = aroundId;
+
+  const persistTimelineScroll = useCallback((rid: string | null, atBottom: boolean, top: number) => {
+    if (!rid) return;
+    savePageState(`chat:tl:end:${rid}`, atBottom);
+    saveScroll(`chat:tl:${rid}`, atBottom ? SCROLL_AT_BOTTOM : top);
   }, []);
+
+  const saveCurrentTimelineScroll = useCallback(
+    (rid: string | null) => {
+      if (!rid || settledRoomRef.current !== rid || aroundIdRef.current) return;
+      const sc = timelineRef.current;
+      if (!sc || pendingScrollRef.current) return;
+      const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      const atBottom = !hasNewerRef.current && distBottom <= 48;
+      persistTimelineScroll(rid, atBottom, sc.scrollTop);
+    },
+    [persistTimelineScroll]
+  );
+
+  // Persist timeline scroll before switching rooms or leaving ChatPage.
+  useLayoutEffect(() => {
+    return () => {
+      saveCurrentTimelineScroll(roomId);
+    };
+  }, [roomId, saveCurrentTimelineScroll]);
+
+  const applySenderFilter = useCallback(
+    (next: SenderFilterState | null) => {
+      if (roomId) {
+        savePageState(`chat:senderFilter:${roomId}`, next);
+        persistTimelineScroll(roomId, true, SCROLL_AT_BOTTOM);
+      }
+      setSenderFilter(next);
+    },
+    [roomId, persistTimelineScroll]
+  );
 
   const loadRoomWindow = useCallback(
     async (
@@ -295,17 +442,67 @@ export function ChatPage({
         sender?: string | null;
         jump?: boolean;
         jumpDir?: 'up' | 'down';
+        restoreScroll?: boolean;
+        forceLatest?: boolean;
       } = {}
     ) => {
       const seq = ++reqSeqRef.current;
-      const cached = !opts.around && !opts.sender ? roomMessageCache.get(targetRoomId) : undefined;
-      if (cached && cached.length > 0) {
-        setMessages(cached);
+      scrollingToBottomRef.current = 0;
+      const cacheKey = roomCacheKey(targetRoomId, opts.sender);
+      const cached = !opts.around ? roomMessageCache.get(cacheKey) : undefined;
+      const savedEnd = getPageState<boolean>(`chat:tl:end:${targetRoomId}`);
+      const savedTop = getSavedScroll(`chat:tl:${targetRoomId}`);
+      const shouldRestoreTop = Boolean(
+        opts.restoreScroll &&
+          !opts.around &&
+          !opts.forceLatest &&
+          savedEnd === false &&
+          savedTop >= 0
+      );
+
+      // Returning to a room with a saved non-bottom scroll offset and a cached message window:
+      // restore the exact window and scroll offset immediately without clobbering with latest-60.
+      if (shouldRestoreTop && cached && cached.messages.length > 0) {
+        setMessages(cached.messages);
+        setHasOlder(cached.hasOlder);
+        setHasNewer(cached.hasNewer);
+        hasOlderRef.current = cached.hasOlder;
+        hasNewerRef.current = cached.hasNewer;
         setLoadError(false);
         setLoading(false);
-        pendingScrollRef.current = { kind: 'bottom' };
-        updateDateFromMessages(cached, true);
+        setLoadingOlder(false);
+        setOlderError(false);
+        setLoadingNewer(false);
+        setNewerError(false);
+        scheduleScroll({ kind: 'top', top: savedTop });
+        return;
+      }
+
+      const usableLatestCache =
+        cached && cached.messages.length > 0 && !cached.hasNewer && !opts.forceLatest
+          ? cached
+          : undefined;
+
+      if (usableLatestCache) {
+        setMessages(usableLatestCache.messages);
+        setHasOlder(usableLatestCache.hasOlder);
+        setHasNewer(false);
+        hasOlderRef.current = usableLatestCache.hasOlder;
+        hasNewerRef.current = false;
+        setAwayFromBottom(false);
+        setLoadError(false);
+        setLoading(false);
+        scheduleScroll({ kind: 'bottom' });
+        updateDateFromMessages(usableLatestCache.messages, true);
       } else {
+        setMessages([]);
+        setVisibleDateLabel('');
+        setVisibleDay(null);
+        setHasOlder(true);
+        setHasNewer(false);
+        hasOlderRef.current = true;
+        hasNewerRef.current = false;
+        setAwayFromBottom(false);
         setLoading(true);
         setLoadError(false);
       }
@@ -323,30 +520,51 @@ export function ChatPage({
           })}`
         );
         if (seq !== reqSeqRef.current) return;
+        // If user already scrolled away from bottom while background refresh was in flight, keep their position.
+        if (usableLatestCache && !pinnedToBottomRef.current) return;
+
         const list = Array.isArray(rows) ? rows : [];
-        if (!opts.around && !opts.sender) {
-          roomMessageCache.set(targetRoomId, list);
-        }
+        const nextHasOlder = list.length >= Math.floor(PAGE_LIMIT * 0.5);
+        const nextHasNewer = Boolean(opts.around);
+
         if (opts.around) {
-          pendingScrollRef.current = { kind: 'msg', id: opts.around, ratio: 0.34 };
+          scheduleScroll({ kind: 'msg', id: opts.around, ratio: 0.34 });
           setHasNewer(true);
+          hasNewerRef.current = true;
           setAwayFromBottom(true);
           triggerFlash(opts.around);
-        } else {
-          pendingScrollRef.current = { kind: 'bottom' };
+        } else if (shouldRestoreTop) {
+          scheduleScroll({ kind: 'top', top: savedTop });
           setHasNewer(false);
+          hasNewerRef.current = false;
+        } else {
+          scheduleScroll({ kind: 'bottom' });
+          setHasNewer(false);
+          hasNewerRef.current = false;
           setAwayFromBottom(false);
+          persistTimelineScroll(targetRoomId, true, SCROLL_AT_BOTTOM);
         }
-        setHasOlder(list.length >= Math.floor(PAGE_LIMIT * 0.5));
+        setHasOlder(nextHasOlder);
+        hasOlderRef.current = nextHasOlder;
+        // Do not overwrite the room's base latest/browse cache with transient `?around=` slices.
+        if (!opts.around) {
+          roomMessageCache.set(cacheKey, {
+            messages: list,
+            hasOlder: nextHasOlder,
+            hasNewer: nextHasNewer,
+          });
+        }
         if (opts.jump) {
           setJumpDirY(opts.jumpDir === 'up' ? '-22px' : '22px');
           setJumpKey((k) => k + 1);
         }
         setLoadError(false);
         setMessages(list);
-        updateDateFromMessages(list, !opts.around);
+        if (!shouldRestoreTop) {
+          updateDateFromMessages(list, !opts.around, opts.around);
+        }
       } catch {
-        if (seq === reqSeqRef.current && (!cached || cached.length === 0)) {
+        if (seq === reqSeqRef.current && !usableLatestCache) {
           setMessages([]);
           setLoadError(true);
         }
@@ -354,32 +572,84 @@ export function ChatPage({
         if (seq === reqSeqRef.current) setLoading(false);
       }
     },
-    [triggerFlash, updateDateFromMessages]
+    [persistTimelineScroll, scheduleScroll, triggerFlash, updateDateFromMessages]
   );
 
-  // Track roomId transitions so senderFilter resets synchronously without stale fetch
+  // Track roomId / aroundId / senderFilter transitions atomically without racing or double-fetching.
   const prevRoomRef = useRef<string | null>(roomId);
+  const prevAroundRef = useRef<string | null>(aroundId);
+  const prevSenderRef = useRef<string | null>(senderFilter?.handle ?? null);
+  const skipNextFilterReloadRef = useRef(false);
+  const jumpNextLoadRef = useRef<{
+    jump: boolean;
+    jumpDir?: 'up' | 'down';
+    forceLatest?: boolean;
+  } | null>(null);
+
   useEffect(() => {
+    const roomChanged = prevRoomRef.current !== roomId;
+    const aroundChanged = prevAroundRef.current !== aroundId;
+    const curSenderHandle = senderFilter?.handle ?? null;
+    const senderChanged = prevSenderRef.current !== curSenderHandle;
+    prevRoomRef.current = roomId;
+    prevAroundRef.current = aroundId;
+    prevSenderRef.current = curSenderHandle;
+
+    if (!roomChanged && !aroundChanged && skipNextFilterReloadRef.current) {
+      skipNextFilterReloadRef.current = false;
+      return;
+    }
+
     setCalendarOpen(false);
     setMenu(null);
     setPop(null);
     setLoadedProfile(null);
-    const roomChanged = prevRoomRef.current !== roomId;
-    prevRoomRef.current = roomId;
-    if (roomChanged && senderFilter) {
-      setSenderFilter(null);
-      return;
-    }
+
     if (!roomId) {
+      settledRoomRef.current = null;
       setMessages([]);
+      setVisibleDateLabel('');
+      setVisibleDay(null);
+      setLoading(false);
       setLoadError(false);
       return;
     }
+
     const anchor = aroundId && /^\d+$/.test(aroundId) ? Number(aroundId) : null;
+    let effectiveSender: string | null = curSenderHandle;
+
+    if (roomChanged) {
+      settledRoomRef.current = null;
+      setVisibleDateLabel('');
+      setVisibleDay(null);
+      const nextFilter = getSavedSenderFilter(roomId, aroundId);
+      effectiveSender = nextFilter?.handle ?? null;
+      if (effectiveSender !== curSenderHandle) {
+        skipNextFilterReloadRef.current = true;
+        prevSenderRef.current = effectiveSender;
+        setSenderFilter(nextFilter);
+      }
+    } else if (aroundChanged && anchor != null && senderFilter) {
+      // Jumping via URL `around` clears any active sender filter so target message is always visible.
+      effectiveSender = null;
+      skipNextFilterReloadRef.current = true;
+      prevSenderRef.current = null;
+      savePageState(`chat:senderFilter:${roomId}`, null);
+      setSenderFilter(null);
+    }
+
+    const filterOnlyChanged = !roomChanged && !aroundChanged && senderChanged;
+    const nextJump = jumpNextLoadRef.current;
+    jumpNextLoadRef.current = null;
+    const targetAnchor = filterOnlyChanged ? null : anchor;
+
     void loadRoomWindow(roomId, {
-      around: anchor,
-      sender: senderFilter?.handle ?? null,
-      jump: Boolean(anchor),
+      around: targetAnchor,
+      sender: effectiveSender,
+      jump: nextJump ? nextJump.jump : Boolean(targetAnchor),
+      jumpDir: nextJump?.jumpDir,
+      forceLatest: nextJump?.forceLatest,
+      restoreScroll: !filterOnlyChanged && !targetAnchor && !nextJump?.forceLatest,
     });
   }, [roomId, aroundId, senderFilter?.handle, loadRoomWindow]);
 
@@ -396,15 +666,27 @@ export function ChatPage({
   // Keep latest message pinned at bottom on viewport resize or image load (spec/01-chat.md)
   useEffect(() => {
     const sc = timelineRef.current;
-    if (!sc || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
-      if (pinnedToBottomRef.current && !pendingScrollRef.current) {
-        sc.scrollTop = sc.scrollHeight;
-      }
-    });
-    ro.observe(sc);
-    if (sc.firstElementChild) ro.observe(sc.firstElementChild);
-    return () => ro.disconnect();
+    if (!sc) return;
+    const cancelScrollToBottom = () => {
+      scrollingToBottomRef.current = 0;
+    };
+    sc.addEventListener('wheel', cancelScrollToBottom, { passive: true });
+    sc.addEventListener('touchstart', cancelScrollToBottom, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        if (pinnedToBottomRef.current && !pendingScrollRef.current) {
+          sc.scrollTop = sc.scrollHeight;
+        }
+      });
+      ro.observe(sc);
+      if (sc.firstElementChild) ro.observe(sc.firstElementChild);
+    }
+    return () => {
+      sc.removeEventListener('wheel', cancelScrollToBottom);
+      sc.removeEventListener('touchstart', cancelScrollToBottom);
+      ro?.disconnect();
+    };
   }, [roomId, messages.length > 0]);
 
   useLayoutEffect(() => {
@@ -412,10 +694,22 @@ export function ChatPage({
     const pend = pendingScrollRef.current;
     if (!sc || !pend) return;
     pendingScrollRef.current = null;
+    settledRoomRef.current = roomId;
 
     if (pend.kind === 'bottom') {
       pinnedToBottomRef.current = true;
       sc.scrollTop = sc.scrollHeight;
+      persistTimelineScroll(roomId, true, SCROLL_AT_BOTTOM);
+      return;
+    }
+    if (pend.kind === 'top') {
+      const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      sc.scrollTop = Math.min(pend.top, maxTop);
+      const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      const atBottom = !hasNewerRef.current && distBottom <= 48;
+      pinnedToBottomRef.current = atBottom;
+      setAwayFromBottom(hasNewerRef.current || distBottom > 220);
+      syncVisibleDateFromScroll(sc, messages, atBottom);
       return;
     }
     pinnedToBottomRef.current = false;
@@ -427,6 +721,9 @@ export function ChatPage({
           sc.getBoundingClientRect().top -
           sc.clientHeight * pend.ratio;
       }
+      if (!aroundId) {
+        persistTimelineScroll(roomId, false, sc.scrollTop);
+      }
       return;
     }
     if (pend.kind === 'day') {
@@ -434,6 +731,7 @@ export function ChatPage({
       if (el) {
         sc.scrollTop += el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 68;
       }
+      persistTimelineScroll(roomId, false, sc.scrollTop);
       return;
     }
     if (pend.kind === 'keep') {
@@ -444,8 +742,13 @@ export function ChatPage({
       } else {
         sc.scrollTop = pend.prevTop + (sc.scrollHeight - pend.prevHeight);
       }
+      const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      const atBottom = !hasNewerRef.current && distBottom <= 48;
+      if (!aroundIdRef.current) {
+        persistTimelineScroll(roomId, atBottom, sc.scrollTop);
+      }
     }
-  }, [messages]);
+  }, [messages, scrollNonce, loading, roomId, aroundId, persistTimelineScroll, syncVisibleDateFromScroll]);
 
   const handlePickCalendarDay = useCallback(
     async (ym: string, d: number) => {
@@ -457,7 +760,12 @@ export function ChatPage({
       const seq = ++reqSeqRef.current;
       const dir = ymd > (visibleDay || '') ? 'down' : 'up';
       setLoading(true);
-      setSenderFilter(null);
+      if (senderFilter) {
+        skipNextFilterReloadRef.current = true;
+        prevSenderRef.current = null;
+        savePageState(`chat:senderFilter:${roomId}`, null);
+        setSenderFilter(null);
+      }
       try {
         const afterRows = await apiJson<WebMessageRow[]>(
           `/api/rooms/${encodeURIComponent(roomId)}/messages${qs({
@@ -485,16 +793,25 @@ export function ChatPage({
         if (seq !== reqSeqRef.current) return;
 
         const merged = [...prevRows, ...afterRows];
-        pendingScrollRef.current = { kind: 'day', id: firstTarget.id };
-        setHasOlder(prevRows.length >= 16);
-        setHasNewer(afterRows.length >= PAGE_LIMIT);
-        setAwayFromBottom(afterRows.length >= PAGE_LIMIT);
+        const nextHasOlder = prevRows.length >= 16;
+        const nextHasNewer = afterRows.length >= PAGE_LIMIT;
+        scheduleScroll({ kind: 'day', id: firstTarget.id });
+        setHasOlder(nextHasOlder);
+        setHasNewer(nextHasNewer);
+        hasOlderRef.current = nextHasOlder;
+        hasNewerRef.current = nextHasNewer;
+        setAwayFromBottom(nextHasNewer);
         setJumpDirY(dir === 'up' ? '-22px' : '22px');
         setJumpKey((k) => k + 1);
         setVisibleDay(ymd);
         setVisibleYm(ym);
         setVisibleDateLabel(fmtFullDate(firstTarget.sent_ts));
         setLoadError(false);
+        roomMessageCache.set(roomCacheKey(roomId, null), {
+          messages: merged,
+          hasOlder: nextHasOlder,
+          hasNewer: nextHasNewer,
+        });
         setMessages(merged);
       } catch {
         if (seq === reqSeqRef.current) fail('没有跳转成功');
@@ -502,7 +819,7 @@ export function ChatPage({
         if (seq === reqSeqRef.current) setLoading(false);
       }
     },
-    [roomId, visibleDay]
+    [roomId, visibleDay, senderFilter, scheduleScroll]
   );
 
   const loadOlder = useCallback(async () => {
@@ -525,6 +842,7 @@ export function ChatPage({
       if (seq !== reqSeqRef.current) return;
       if (!older.length) {
         setHasOlder(false);
+        hasOlderRef.current = false;
         return;
       }
       if (sc) {
@@ -532,25 +850,34 @@ export function ChatPage({
         const anchors = Array.from(sc.querySelectorAll<HTMLElement>('[data-mid]'));
         const visibleAnchor =
           anchors.find((a) => a.getBoundingClientRect().top >= scTop + 40) || anchors[0];
-        pendingScrollRef.current = {
+        scheduleScroll({
           kind: 'keep',
           anchorId: visibleAnchor ? Number(visibleAnchor.dataset.mid) : first.id,
           anchorOffset: visibleAnchor ? visibleAnchor.getBoundingClientRect().top - scTop : 0,
           prevHeight: sc.scrollHeight,
           prevTop: sc.scrollTop,
-        };
+        });
       }
-      setHasOlder(older.length >= PAGE_LIMIT);
-      setMessages((prev) => {
-        const seen = new Set(prev.map((m) => m.id));
-        return [...older.filter((m) => !seen.has(m.id)), ...prev];
-      });
+      const nextHasOlder = older.length >= PAGE_LIMIT;
+      setHasOlder(nextHasOlder);
+      hasOlderRef.current = nextHasOlder;
+      const prev = messagesRef.current;
+      const seen = new Set(prev.map((m) => m.id));
+      const merged = [...older.filter((m) => !seen.has(m.id)), ...prev];
+      if (!aroundIdRef.current) {
+        roomMessageCache.set(roomCacheKey(roomId, senderFilter?.handle), {
+          messages: merged,
+          hasOlder: nextHasOlder,
+          hasNewer: hasNewerRef.current,
+        });
+      }
+      setMessages(merged);
     } catch {
       if (seq === reqSeqRef.current) setOlderError(true);
     } finally {
       if (seq === reqSeqRef.current) setLoadingOlder(false);
     }
-  }, [roomId, loadingOlder, hasOlder, messages, senderFilter?.handle]);
+  }, [roomId, loadingOlder, hasOlder, messages, senderFilter?.handle, scheduleScroll]);
 
   const loadNewer = useCallback(async () => {
     if (!roomId || loadingNewer || !hasNewer || messages.length === 0) return;
@@ -569,12 +896,23 @@ export function ChatPage({
         })}`
       );
       if (seq !== reqSeqRef.current) return;
-      if (newer.length < PAGE_LIMIT) setHasNewer(false);
+      const nextHasNewer = newer.length >= PAGE_LIMIT;
+      if (!nextHasNewer) {
+        setHasNewer(false);
+        hasNewerRef.current = false;
+      }
       if (newer.length > 0) {
-        setMessages((prev) => {
-          const seen = new Set(prev.map((m) => m.id));
-          return [...prev, ...newer.filter((m) => !seen.has(m.id))];
-        });
+        const prev = messagesRef.current;
+        const seen = new Set(prev.map((m) => m.id));
+        const merged = [...prev, ...newer.filter((m) => !seen.has(m.id))];
+        if (!aroundIdRef.current) {
+          roomMessageCache.set(roomCacheKey(roomId, senderFilter?.handle), {
+            messages: merged,
+            hasOlder: hasOlderRef.current,
+            hasNewer: nextHasNewer,
+          });
+        }
+        setMessages(merged);
       }
     } catch {
       if (seq === reqSeqRef.current) setNewerError(true);
@@ -586,42 +924,27 @@ export function ChatPage({
   const handleTimelineScroll = useCallback(() => {
     const sc = timelineRef.current;
     if (!sc || pendingScrollRef.current) return;
+    settledRoomRef.current = roomId;
 
     const distBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
     const atBottom = !hasNewer && distBottom <= 48;
-    pinnedToBottomRef.current = atBottom;
-    setAwayFromBottom(hasNewer || distBottom > 220);
+    const settlingToBottom = scrollingToBottomRef.current > performance.now();
 
-    if (atBottom && messages.length > 0) {
-      const latest = messages[messages.length - 1];
-      const latestDay = fmtDateKey(latest.sent_ts);
-      if (latestDay !== visibleDay || !visibleDateLabel) {
-        setVisibleDay(latestDay);
-        setVisibleYm(fmtMonthKey(latest.sent_ts));
-        setVisibleDateLabel(fmtFullDate(latest.sent_ts));
+    if (settlingToBottom) {
+      if (atBottom) {
+        scrollingToBottomRef.current = 0;
+        pinnedToBottomRef.current = true;
+        setAwayFromBottom(false);
       }
     } else {
-      const top = sc.getBoundingClientRect().top;
-      const anchors = sc.querySelectorAll<HTMLElement>('[data-day]');
-      let foundDay: string | null = null;
-      let foundYm: string | null = null;
-      let foundTs = 0;
-      for (let i = 0; i < anchors.length; i++) {
-        const a = anchors[i];
-        if (a.getBoundingClientRect().top - top <= 150) {
-          foundDay = a.dataset.day || null;
-          foundYm = a.dataset.ym || null;
-          foundTs = Number(a.dataset.ts || 0);
-        } else {
-          break;
-        }
-      }
-      if (foundDay && foundDay !== visibleDay) {
-        setVisibleDay(foundDay);
-        if (foundYm) setVisibleYm(foundYm);
-        if (foundTs) setVisibleDateLabel(fmtFullDate(foundTs));
+      pinnedToBottomRef.current = atBottom;
+      setAwayFromBottom(hasNewer || distBottom > 220);
+      if (!aroundIdRef.current) {
+        persistTimelineScroll(roomId, atBottom, sc.scrollTop);
       }
     }
+
+    syncVisibleDateFromScroll(sc, messages, atBottom);
 
     if (!isOffline && !olderError && sc.scrollTop < 160 && hasOlder && !loadingOlder) {
       void loadOlder();
@@ -629,8 +952,7 @@ export function ChatPage({
       void loadNewer();
     }
   }, [
-    visibleDay,
-    visibleDateLabel,
+    roomId,
     messages,
     hasOlder,
     hasNewer,
@@ -641,6 +963,47 @@ export function ChatPage({
     isOffline,
     loadOlder,
     loadNewer,
+    persistTimelineScroll,
+    syncVisibleDateFromScroll,
+  ]);
+
+  const handleBackToLatest = useCallback(() => {
+    if (!roomId) return;
+    persistTimelineScroll(roomId, true, SCROLL_AT_BOTTOM);
+    if (!hasNewer && !aroundId) {
+      pinnedToBottomRef.current = true;
+      setAwayFromBottom(false);
+      scrollingToBottomRef.current = performance.now() + 800;
+      updateDateFromMessages(messages, true);
+      const sc = timelineRef.current;
+      if (sc) {
+        sc.scrollTo({
+          top: sc.scrollHeight,
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+        });
+      }
+      return;
+    }
+    if (aroundId) {
+      jumpNextLoadRef.current = { jump: true, jumpDir: 'down', forceLatest: true };
+      navigate(`/chat/${encodeURIComponent(roomId)}`, { replace: true });
+      return;
+    }
+    void loadRoomWindow(roomId, {
+      sender: senderFilter?.handle ?? null,
+      jump: true,
+      jumpDir: 'down',
+      forceLatest: true,
+    });
+  }, [
+    roomId,
+    hasNewer,
+    aroundId,
+    messages,
+    senderFilter?.handle,
+    persistTimelineScroll,
+    updateDateFromMessages,
+    loadRoomWindow,
   ]);
 
   const handleJumpToMessage = useCallback(
@@ -658,6 +1021,12 @@ export function ChatPage({
         return;
       }
       if (roomId) {
+        if (senderFilter) {
+          skipNextFilterReloadRef.current = true;
+          prevSenderRef.current = null;
+          savePageState(`chat:senderFilter:${roomId}`, null);
+          setSenderFilter(null);
+        }
         void loadRoomWindow(roomId, {
           around: targetId,
           sender: null,
@@ -665,7 +1034,7 @@ export function ChatPage({
         });
       }
     },
-    [nar, roomId, loadRoomWindow, triggerFlash]
+    [nar, roomId, senderFilter, loadRoomWindow, triggerFlash]
   );
 
   // Open viewer immediately, then enrich with full room image/video gallery in background
@@ -673,51 +1042,34 @@ export function ChatPage({
     async (clicked: LightboxMedia, triggerContainer: HTMLElement | null) => {
       const seq = ++viewerSeqRef.current;
 
-      const isVisibleThumb = (el: HTMLElement, box: HTMLElement | null): AnchorRect | null => {
-        const r = el.getBoundingClientRect();
-        if (r.width <= 4 || r.height <= 4) return null;
-        if (box) {
-          const br = box.getBoundingClientRect();
-          if (r.bottom <= br.top + 40 || r.top >= br.bottom - 20) return null;
-        }
-        if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) {
-          return null;
-        }
-        return r;
-      };
-
-      const findThumb = (scope: ParentNode, clipBox: HTMLElement | null, item: LightboxMedia) => {
+      const findInBox = (box: HTMLElement | null, item: LightboxMedia): AnchorRect | null => {
+        if (!box || !box.isConnected) return null;
         const shas = [item.sha256, item.thumbSha256].filter((s): s is string => Boolean(s));
+        if (shas.length === 0) return null;
+        const shaSet = new Set(shas);
         if (item.messageId != null) {
-          for (const sha of shas) {
-            const els = scope.querySelectorAll<HTMLElement>(
-              `[data-thumb-mid="${item.messageId}"][data-thumb-sha="${CSS.escape(sha)}"]`
-            );
-            for (const el of els) {
-              const r = isVisibleThumb(el, clipBox);
-              if (r) return r;
-            }
-          }
-        }
-        for (const sha of shas) {
-          const els = scope.querySelectorAll<HTMLElement>(
-            `[data-thumb-sha="${CSS.escape(sha)}"]`
+          const mid = String(item.messageId);
+          const exact = thumbIn(
+            box,
+            '[data-thumb-sha]',
+            (el) =>
+              el.dataset.thumbMid === mid &&
+              Boolean(el.dataset.thumbSha && shaSet.has(el.dataset.thumbSha))
           );
-          for (const el of els) {
-            const r = isVisibleThumb(el, clipBox);
-            if (r) return r;
-          }
+          if (exact) return exact.getBoundingClientRect();
         }
-        return null;
+        const bySha = thumbIn(
+          box,
+          '[data-thumb-sha]',
+          (el) => Boolean(el.dataset.thumbSha && shaSet.has(el.dataset.thumbSha))
+        );
+        return bySha ? bySha.getBoundingClientRect() : null;
       };
 
-      const getThumbRect = (item: LightboxMedia): AnchorRect | null => {
-        if (triggerContainer && triggerContainer.isConnected) {
-          const inside = findThumb(triggerContainer, triggerContainer, item);
-          if (inside) return inside;
-        }
-        return findThumb(document, null, item);
-      };
+      const getThumbRect = (item: LightboxMedia): AnchorRect | null =>
+        findInBox(triggerContainer, item) ||
+        findInBox(timelineRef.current, item) ||
+        findInBox(drawerScrRef.current, item);
 
       onOpenViewer({ ...clicked, getThumbRect });
       if (!roomId) return;
@@ -741,13 +1093,20 @@ export function ChatPage({
 
         const gallery: LightboxMedia[] = [];
         for (const { it, kind } of combined) {
+          const blobGone = it.blob_status === 'missing' || it.blob_status === 'purged';
           const playable = kind === 'video' ? isPlayableVideo(it) : false;
           const sha =
             kind === 'video'
               ? playable
                 ? it.blob_sha256
-                : it.thumb_sha256 || it.blob_sha256
-              : it.blob_sha256 || it.thumb_sha256;
+                : it.thumb_sha256 && (!blobGone || it.thumb_sha256 !== it.blob_sha256)
+                  ? it.thumb_sha256
+                  : !blobGone
+                    ? it.blob_sha256
+                    : null
+              : blobGone
+                ? null
+                : it.blob_sha256 || it.thumb_sha256;
           if (!sha) continue;
           const loadedMsg = loadedById.get(it.message_id);
           const pairedLiveSha =
@@ -803,17 +1162,27 @@ export function ChatPage({
     [roomId, messages, onOpenViewer]
   );
 
-  const handleCopyMessage = useCallback((m: WebMessageRow) => {
-    const txt =
-      m.text || m.attachments?.[0]?.ocr_text || m.attachments?.[0]?.transcript_text || '';
+  const handleCopyMessage = useCallback(async (m: WebMessageRow) => {
+    const rawText = (m.text || '').trim();
+    const usableText = rawText && !MEDIA_PLACEHOLDERS.has(rawText) ? m.text : '';
+    const ocrTexts = (m.attachments || [])
+      .map((a) => (a.ocr_text || '').trim())
+      .filter(Boolean)
+      .join('\n\n');
+    const transcriptTexts = (m.attachments || [])
+      .map((a) => (a.transcript_text || '').trim())
+      .filter(Boolean)
+      .join('\n\n');
+    const txt = usableText || ocrTexts || transcriptTexts || '';
     if (!txt) {
       fail('这条消息没有文字');
       return;
     }
-    navigator.clipboard
-      ?.writeText(txt)
-      .then(() => say('已复制'))
-      .catch(() => fail('没有复制'));
+    if (await copyText(txt)) {
+      say('已复制');
+    } else {
+      fail('没有复制');
+    }
   }, []);
 
   const fallbackRoom: RoomSummary | null = useMemo(() => {
@@ -857,25 +1226,26 @@ export function ChatPage({
   }, [activeRoom, roomId, pinOverrides]);
 
   const isGroup = fallbackRoom?.kind === 'group';
+  const headerRoom = fallbackRoom;
   const dateBtnText =
     visibleDateLabel || (fallbackRoom?.last_ts ? fmtFullDate(fallbackRoom.last_ts) : '跳转日期');
 
   const openMsgContextMenu = useCallback(
     (m: WebMessageRow, anchor: At) => {
       const items: Act[] = [
-        { n: '复制', go: () => handleCopyMessage(m) },
+        { n: '复制', go: () => void handleCopyMessage(m) },
         { n: '备注与标签', go: () => setPop({ kind: 'note', message: m, at: anchor }) },
       ];
       if (fallbackRoom?.kind === 'group' && !m.outgoing && !senderFilter) {
         const name = m.sender_name || m.sender;
         items.push({
           n: `只看${name}`,
-          go: () => setSenderFilter({ handle: m.sender, name }),
+          go: () => applySenderFilter({ handle: m.sender, name }),
         });
       }
       setMenu({ at: anchor, items });
     },
-    [fallbackRoom?.kind, senderFilter, handleCopyMessage]
+    [fallbackRoom?.kind, senderFilter, handleCopyMessage, applySenderFilter]
   );
 
   const openRoomContextMenu = useCallback(
@@ -920,51 +1290,59 @@ export function ChatPage({
     ];
   }, [fallbackRoom, dateBtnText, isGroup, infoOpen]);
 
+  // Verify group membership when opening a profile from a contact card inside a group chat.
+  const { data: groupMembers } = useQuery<RoomMemberRow[]>(
+    isGroup && roomId && pop?.kind === 'person' && !pop.knownMember
+      ? `/api/rooms/${encodeURIComponent(roomId)}/members`
+      : null,
+    (signal) =>
+      apiJson<RoomMemberRow[]>(`/api/rooms/${encodeURIComponent(roomId!)}/members`, { signal }),
+    { staleTimeMs: 60_000 }
+  );
+
   // Build Person popover actions per spec/00-shared.md
   const personActions: PersonAction[] = useMemo(() => {
     if (!pop || pop.kind !== 'person') return [];
     const h = pop.handle;
+    const activeProfile = loadedProfile && loadedProfile.handle === h ? loadedProfile : null;
     const acts: PersonAction[] = [];
     const displayName =
-      loadedProfile?.remark || loadedProfile?.nickname || fallbackRoom?.title || h;
-    if (isGroup) {
+      activeProfile?.remark || activeProfile?.nickname || pop.fallbackName || h;
+    const isCurrentGroupMember =
+      isGroup &&
+      (pop.knownMember ||
+        Boolean(groupMembers?.some((m) => m.member_id === h)) ||
+        Boolean(activeProfile?.shared_rooms?.some(([rid]) => rid === roomId)));
+
+    if (isCurrentGroupMember) {
       acts.push({
         n: '只看 TA',
-        main: true,
         go: () => {
           setPop(null);
-          setSenderFilter({ handle: h, name: displayName });
-        },
-      });
-      if (loadedProfile?.dm_room_id && loadedProfile.dm_room_id !== roomId) {
-        const dm = loadedProfile.dm_room_id;
-        acts.push({
-          n: '打开会话',
-          go: () => {
-            setPop(null);
-            navigate(`/chat/${encodeURIComponent(dm)}`);
-          },
-        });
-      }
-      acts.push({
-        n: '检索 TA',
-        go: () => {
-          setPop(null);
-          navigate(`/search${qs({ sender: h })}`);
-        },
-      });
-    } else {
-      acts.push({
-        n: '检索 TA',
-        main: true,
-        go: () => {
-          setPop(null);
-          navigate(`/search${qs({ sender: h })}`);
+          applySenderFilter({ handle: h, name: displayName });
         },
       });
     }
+    if (activeProfile?.dm_room_id && activeProfile.dm_room_id !== roomId) {
+      const dm = activeProfile.dm_room_id;
+      acts.push({
+        n: '打开会话',
+        go: () => {
+          setPop(null);
+          navigate(`/chat/${encodeURIComponent(dm)}`);
+        },
+      });
+    }
+    acts.push({
+      n: '检索 TA',
+      go: () => {
+        setPop(null);
+        navigate(`/search${qs({ sender: h })}`);
+      },
+    });
+    if (acts.length > 0) acts[0].main = true;
     return acts;
-  }, [pop, isGroup, loadedProfile, fallbackRoom?.title, roomId]);
+  }, [pop, isGroup, groupMembers, loadedProfile, roomId, applySenderFilter]);
 
   const popLabel = !pop
     ? ''
@@ -974,7 +1352,11 @@ export function ChatPage({
         ? pop.title
         : pop.kind === 'room'
           ? fallbackRoom?.title || '会话信息'
-          : '资料';
+          : (loadedProfile?.handle === pop.handle
+              ? loadedProfile.remark || loadedProfile.nickname
+              : null) ||
+            pop.fallbackName ||
+            '资料';
 
   const popSide: 'right' | 'bottom' =
     !pop ? 'right' : pop.kind === 'note' ? 'bottom' : pop.kind === 'forward' ? 'right' : pop.side;
@@ -988,6 +1370,7 @@ export function ChatPage({
           activeRoomId={roomId}
           pinOverrides={pinOverrides}
           isOffline={isOffline}
+          onRetryLink={onRetryLink}
           onRegisterFlipPrep={handleRegisterFlipPrep}
           onSelectRoom={(r) => {
             setActiveRoom(r);
@@ -1034,29 +1417,29 @@ export function ChatPage({
                 }}
                 onRetryOlder={() => void loadOlder()}
                 onRetryNewer={() => void loadNewer()}
-                onBackToLatest={() => {
-                  if (!roomId) return;
-                  if (aroundId) navigate(`/chat/${encodeURIComponent(roomId)}`, { replace: true });
-                  void loadRoomWindow(roomId, {
-                    sender: senderFilter?.handle ?? null,
-                    jump: hasNewer,
-                    jumpDir: 'down',
-                  });
-                }}
+                onBackToLatest={handleBackToLatest}
                 onToggleOcr={(k) => setOcrOpen((prev) => ({ ...prev, [k]: !prev[k] }))}
                 onOpenViewer={(m) => void handleOpenRoomViewer(m, timelineRef.current)}
-                onOpenProfile={(handle, anchor) => {
-                  setLoadedProfile(null);
-                  setPop({ kind: 'person', handle, fromHeader: false, at: anchor, side: 'right' });
+                onOpenProfile={(handle, anchor, fallbackName, knownMember = true) => {
+                  setLoadedProfile((prev) => (prev?.handle === handle ? prev : null));
+                  setPop({
+                    kind: 'person',
+                    handle,
+                    fallbackName,
+                    knownMember,
+                    fromHeader: false,
+                    at: anchor,
+                    side: 'right',
+                  });
                 }}
                 onOpenRoomProfile={(anchor) =>
                   setPop({ kind: 'room', fromHeader: false, at: anchor, side: 'right' })
                 }
                 onOpenMenu={openMsgContextMenu}
-                onCopy={handleCopyMessage}
+                onCopy={(m) => void handleCopyMessage(m)}
                 onOpenNote={(m, anchor) => setPop({ kind: 'note', message: m, at: anchor })}
                 onOnlySender={(m) =>
-                  setSenderFilter({ handle: m.sender, name: m.sender_name || m.sender })
+                  applySenderFilter({ handle: m.sender, name: m.sender_name || m.sender })
                 }
                 onOpenForward={(title, items, anchor, attachments, messageId) =>
                   setPop({ kind: 'forward', title, items, attachments, messageId, at: anchor })
@@ -1076,32 +1459,36 @@ export function ChatPage({
                     }}
                   />
                 </div>
-                {activeRoom && (
+                {headerRoom && (
                   <Button
-                    text={activeRoom.title}
+                    text={headerRoom.title}
                     sub={
-                      activeRoom.kind === 'group' && activeRoom.member_count > 0
-                        ? `${activeRoom.member_count} 人`
-                        : undefined
+                      isGroup && headerRoom.member_count > 0
+                        ? `${headerRoom.member_count} 人`
+                        : ''
                     }
                     after="more"
                     label="会话信息"
                     onPress={(e) => {
                       const anchor = at(e);
-                      if (activeRoom.kind === 'person') {
-                        setLoadedProfile(null);
+                      if (headerRoom.kind === 'person') {
+                        setLoadedProfile((prev) =>
+                          prev?.handle === headerRoom.room_id ? prev : null
+                        );
                         setPop({
                           kind: 'person',
-                          handle: activeRoom.room_id,
-                        fromHeader: true,
-                        at: anchor,
-                        side: 'bottom',
-                      });
-                    } else {
-                      setPop({ kind: 'room', fromHeader: true, at: anchor, side: 'bottom' });
-                    }
-                  }}
-                />
+                          handle: headerRoom.room_id,
+                          fallbackName: headerRoom.title,
+                          knownMember: false,
+                          fromHeader: true,
+                          at: anchor,
+                          side: 'bottom',
+                        });
+                      } else {
+                        setPop({ kind: 'room', fromHeader: true, at: anchor, side: 'bottom' });
+                      }
+                    }}
+                  />
                 )}
                 {senderFilter && (
                   <div className="onlyc">
@@ -1110,7 +1497,7 @@ export function ChatPage({
                       text={`只看${senderFilter.name}`}
                       after="close"
                       label="显示全部"
-                      onPress={() => setSenderFilter(null)}
+                      onPress={() => applySenderFilter(null)}
                     />
                   </div>
                 )}
@@ -1129,10 +1516,19 @@ export function ChatPage({
               nar={nar}
               isOffline={isOffline}
               scrollRef={drawerScrRef}
+              onRetryLink={onRetryLink}
               onOpenViewer={(m) => void handleOpenRoomViewer(m, drawerScrRef.current)}
-              onOpenProfile={(handle, anchor) => {
-                setLoadedProfile(null);
-                setPop({ kind: 'person', handle, fromHeader: false, at: anchor, side: 'right' });
+              onOpenProfile={(handle, anchor, fallbackName, knownMember = true) => {
+                setLoadedProfile((prev) => (prev?.handle === handle ? prev : null));
+                setPop({
+                  kind: 'person',
+                  handle,
+                  fallbackName,
+                  knownMember,
+                  fromHeader: false,
+                  at: anchor,
+                  side: 'right',
+                });
               }}
               onJumpToMessage={handleJumpToMessage}
             />
@@ -1173,6 +1569,7 @@ export function ChatPage({
         {pop?.kind === 'person' && (
           <Person
             handle={pop.handle}
+            fallbackName={pop.fallbackName}
             room={pop.fromHeader ? fallbackRoom : null}
             pinned={pop.fromHeader ? roomPinned : null}
             onTogglePin={
@@ -1208,22 +1605,25 @@ export function ChatPage({
             }}
             onSaved={(note, tags) => {
               const id = pop.message.id;
-              setMessages((prev) => {
-                const next = prev.map((m) =>
-                  m.id === id
-                    ? { ...m, note, tags_json: tags.length ? JSON.stringify(tags) : null }
-                    : m
-                );
-                if (roomId && !senderFilter && !aroundId) {
-                  roomMessageCache.set(roomId, next);
-                }
-                return next;
-              });
+              const next = messagesRef.current.map((m) =>
+                m.id === id
+                  ? { ...m, note, tags_json: tags.length ? JSON.stringify(tags) : null }
+                  : m
+              );
+              setMessages(next);
+              if (roomId && next.length > 0 && next[0].room_id === roomId) {
+                roomMessageCache.set(roomCacheKey(roomId, senderFilter?.handle), {
+                  messages: next,
+                  hasOlder: hasOlderRef.current,
+                  hasNewer: hasNewerRef.current,
+                });
+              }
             }}
           />
         )}
         {pop?.kind === 'forward' && (
           <ForwardContent
+            key={pop.messageId}
             title={pop.title}
             items={pop.items}
             attachments={pop.attachments}

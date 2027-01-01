@@ -9,7 +9,12 @@ import type {
 } from '../lib/ui-types';
 import { ArticleLinkCard, MusicCard } from './rich/ArticleLinkCards';
 import { RedPacketCard, TransferCard } from './rich/FinanceCards';
-import { MessageAttachments, StickerCard } from './rich/MediaAttachments';
+import {
+  GoneMediaCard,
+  MessageAttachments,
+  StickerCard,
+  UnsavedFileCard,
+} from './rich/MediaAttachments';
 import {
   ChannelsCard,
   ContactCard,
@@ -45,7 +50,7 @@ export {
   parseSolitaireText,
 };
 
-const MEDIA_PLACEHOLDERS = new Set([
+export const MEDIA_PLACEHOLDERS = new Set([
   '[图片]',
   '[视频]',
   '[语音]',
@@ -58,6 +63,7 @@ const MEDIA_PLACEHOLDERS = new Set([
 export interface RichMessageBodyProps {
   message: WebMessageRow;
   roomId: string;
+  roomKind?: string;
   isOcrOpen: boolean;
   onToggleOcr: (key: string) => void;
   onOpenViewer: (media: LightboxMedia) => void;
@@ -68,7 +74,12 @@ export interface RichMessageBodyProps {
     attachments: AttachmentRow[],
     messageId: number
   ) => void;
-  onOpenProfile?: (handle: string, anchor: At) => void;
+  onOpenProfile?: (
+    handle: string,
+    anchor: At,
+    fallbackName?: string,
+    knownMember?: boolean
+  ) => void;
   onJumpToMessage?: (msgId: number) => void;
 }
 
@@ -78,6 +89,7 @@ export interface RichMessageBodyProps {
 export function RichMessageBody({
   message: m,
   roomId,
+  roomKind,
   isOcrOpen,
   onToggleOcr,
   onOpenViewer,
@@ -170,7 +182,19 @@ export function RichMessageBody({
       rich?.kind === 'link_card' ||
       (m.msg_type === 49 && [4, 5, 24, 44, 53, 68, 92, 135].includes(m.sub_type))
     ) {
-      return <ArticleLinkCard message={m} />;
+      return <ArticleLinkCard message={m} roomKind={roomKind} />;
+    }
+
+    if (m.msg_type === 3 && !hasRenderableAttachment) {
+      return <GoneMediaCard label="图片未保存" />;
+    }
+    if (m.msg_type === 43 && !hasRenderableAttachment) {
+      return <GoneMediaCard label="视频未保存" />;
+    }
+    if (m.msg_type === 49 && m.sub_type === 6) {
+      if (hasRenderableAttachment) return null;
+      const fname = (m.text || '').trim().replace(/^\[文件\]\s*/, '') || '文件';
+      return <UnsavedFileCard filename={fname} />;
     }
 
     const trimmed = (m.text || '').trim();

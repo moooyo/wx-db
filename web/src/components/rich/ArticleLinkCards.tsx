@@ -34,11 +34,17 @@ export function MusicCard({ message: m }: { message: WebMessageRow }) {
   return <div className="rm rm-vinyl">{inner}</div>;
 }
 
-export function ArticleLinkCard({ message: m }: { message: WebMessageRow }) {
+export function ArticleLinkCard({
+  message: m,
+  roomKind,
+}: {
+  message: WebMessageRow;
+  roomKind?: string;
+}) {
   const rich = m.rich || null;
   const arts: MessageArticleRef[] = m.articles || [];
 
-  if (arts.length > 1) {
+  if (arts.length > 1 || (roomKind === 'biz' && arts.length === 1)) {
     const hero = arts[0];
     const rest = arts.slice(1);
     return (

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Button, Switch } from '../glass/ui';
 import { apiJson, fmtMonthKey, fmtMonthLabel, parseJsonSafe, qs } from '../lib/api';
 import { useQuery } from '../lib/query';
@@ -52,18 +53,29 @@ export function Person({
   const isRoomCard = Boolean(room && (room.kind === 'group' || room.kind === 'biz' || room.kind === 'service'));
   const contactHandle = !isRoomCard ? handle || room?.room_id || null : null;
 
-  const { data: profile } = useQuery<ContactProfile>(
+  const { data: rawProfile } = useQuery<ContactProfile>(
     contactHandle ? `/api/contacts/${encodeURIComponent(contactHandle)}/profile` : null,
-    async (signal) => {
-      const p = await apiJson<ContactProfile>(
+    (signal) =>
+      apiJson<ContactProfile>(
         `/api/contacts/${encodeURIComponent(contactHandle!)}/profile`,
         { signal }
-      );
-      onProfileLoaded?.(p);
-      return p;
-    },
+      ),
     { staleTimeMs: 60_000 }
   );
+
+  const profile =
+    rawProfile && (!rawProfile.handle || rawProfile.handle === contactHandle)
+      ? rawProfile
+      : undefined;
+
+  const onProfileLoadedRef = useRef(onProfileLoaded);
+  onProfileLoadedRef.current = onProfileLoaded;
+
+  useEffect(() => {
+    if (profile && contactHandle) {
+      onProfileLoadedRef.current?.(profile);
+    }
+  }, [profile, contactHandle]);
 
   const isGroup = Boolean(isRoomCard && room?.kind === 'group');
   const { data: members } = useQuery<{ items?: RoomMemberRow[] } | RoomMemberRow[]>(
@@ -72,10 +84,10 @@ export function Person({
     { staleTimeMs: 60_000 }
   );
 
-  const { data: solitaireData } = useQuery<{ items?: SolitaireRow[] }>(
+  const { data: solitaireData } = useQuery<SolitaireRow[] | { items?: SolitaireRow[] }>(
     isGroup && room ? `/api/solitaires${qs({ room: room.room_id, limit: 1 })}` : null,
     (signal) =>
-      apiJson<{ items?: SolitaireRow[] }>(
+      apiJson<SolitaireRow[] | { items?: SolitaireRow[] }>(
         `/api/solitaires${qs({ room: room!.room_id, limit: 1 })}`,
         { signal }
       ),
@@ -84,7 +96,8 @@ export function Person({
 
   const memberList = Array.isArray(members) ? members : members?.items || [];
   const ownerRow = memberList.find((m) => m.is_owner) || null;
-  const latestSolitaire = solitaireData?.items?.[0] || null;
+  const solitaireList = Array.isArray(solitaireData) ? solitaireData : solitaireData?.items || [];
+  const latestSolitaire = solitaireList[0] || null;
 
   let displayName = fallbackName || room?.title || contactHandle || '';
   let avatarSha = fallbackAvatar ?? room?.avatar_sha256 ?? null;
@@ -100,7 +113,8 @@ export function Person({
       const ownerName = ownerRow?.display_name || room.owner || '';
       if (ownerName) kv.push({ k: '群主', v: ownerName });
       if (room.announcement) kv.push({ k: '公告', v: room.announcement });
-      if (latestSolitaire?.title) kv.push({ k: '群接龙', v: latestSolitaire.title });
+      const solitaireTitle = latestSolitaire?.title || latestSolitaire?.header || '';
+      if (solitaireTitle) kv.push({ k: '群接龙', v: solitaireTitle });
     } else if (room.signature) {
       kv.push({ k: '签名', v: room.signature });
     }

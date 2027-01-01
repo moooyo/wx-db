@@ -14,6 +14,7 @@ import {
   Tabs,
   Toolbar,
   fail,
+  place as placeToaster,
   say,
   type Item,
   type Tool,
@@ -51,6 +52,7 @@ import type {
   LightboxMedia,
   MomentSearchResponse,
   RecentSearchEntry,
+  SavedSearchFilters,
   SearchCountsResponse,
   SearchOverviewResponse,
   StructuredFacets,
@@ -60,6 +62,7 @@ import type {
   WebSavedSearchRow,
   WebSearchHit,
   WebSearchResponse,
+  WebTransferRow,
 } from '../lib/ui-types';
 import { Calendar } from '../components/Calendar';
 import { Avatar, HighlightText, InfiniteSentinel, KIND_LABELS, KindChip } from '../components/Common';
@@ -141,6 +144,48 @@ function fmtDayShort(ymd: string): string {
   return ts != null ? fmtDate(ts) : ymd;
 }
 
+function buildQueryInputWithExclude(
+  q: string | null | undefined,
+  exclude: string[] | null | undefined
+): string {
+  const parts: string[] = [];
+  const base = (q || '').trim();
+  if (base) parts.push(base);
+  for (const raw of exclude || []) {
+    const term = raw.trim();
+    if (!term) continue;
+    parts.push(/\s/.test(term) ? `-"${term}"` : `-${term}`);
+  }
+  return parts.join(' ');
+}
+
+function savedSearchSignature(
+  q: string | null | undefined,
+  filters: SavedSearchFilters | null | undefined,
+  scope: SearchScope
+): string {
+  const parsedInput = parseQueryInput(q || '');
+  const mergedExclude = Array.from(
+    new Set(
+      [...parsedInput.exclude, ...(filters?.exclude || [])]
+        .map((x) => x.trim())
+        .filter(Boolean)
+    )
+  ).sort();
+  return JSON.stringify({
+    q: parsedInput.q,
+    room: filters?.room || null,
+    sender: filters?.sender || null,
+    kind: filters?.kind || null,
+    tag: filters?.tag || null,
+    after: filters?.after ?? null,
+    before: filters?.before ?? null,
+    has_image: Boolean(filters?.has_image),
+    exclude: mergedExclude,
+    scope: scope || 'all',
+  });
+}
+
 interface SavedState {
   q: string;
   room: string | null;
@@ -158,7 +203,7 @@ interface SavedState {
 export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: SearchPageProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const { nar, slim, low, pageRef } = useFit();
+  const { nar, slim, pageRef } = useFit();
 
   const hasUrlParams = Boolean(
     params.get('q') ||
@@ -191,12 +236,23 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   const [previewClosed, setPreviewClosed] = useState(false);
   const [recentList, setRecentList] = useState<RecentSearchEntry[]>(loadRecentSearches);
 
-  // Sync URL query params when navigated externally (Chat / Archive / Back button)
+  const resetResultView = useCallback(() => {
+    setSelected(null);
+    setPreviewClosed(false);
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+    saveScroll('search:res', 0);
+  }, []);
+
+  // Sync URL query params when navigated externally (Chat / Archive / Nav / Back button)
   const paramsStr = params.toString();
-  const lastWrittenUrlRef = useRef<string>('');
+  const prevParamsStrRef = useRef<string>(paramsStr);
+  const lastWrittenUrlRef = useRef<string>(paramsStr);
   useEffect(() => {
+    if (paramsStr === prevParamsStrRef.current) return;
+    prevParamsStrRef.current = paramsStr;
     if (paramsStr === lastWrittenUrlRef.current) return;
-    if (!paramsStr) return;
     const uq = params.get('q');
     const ur = params.get('room');
     const us = params.get('sender');
@@ -215,9 +271,9 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     setToDate('');
     setHasImage(false);
     setScope(usc || 'all');
-    setSelected(null);
-    setPreviewClosed(false);
-  }, [paramsStr]);
+    setFilterOpen(false);
+    resetResultView();
+  }, [paramsStr, resetResultView]);
 
   // Write current criteria back to the URL so reload & browser back preserve state
   useEffect(() => {
@@ -280,10 +336,8 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   }, []);
 
   const parsed = useMemo(() => parseQueryInput(debouncedQ), [debouncedQ]);
-  const browseMedia = scope === 'images' || scope === 'files';
-  const isActive = Boolean(
-    browseMedia ||
-      parsed.q ||
+  const hasCriteria = Boolean(
+    parsed.q ||
       parsed.exclude.length > 0 ||
       room ||
       sender ||
@@ -294,6 +348,8 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
       toDate ||
       hasImage
   );
+  const isEmptyMediaBrowse = (scope === 'images' || scope === 'files') && !hasCriteria;
+  const isActive = hasCriteria || isEmptyMediaBrowse;
 
   // Auto-focus search input when landing in idle state
   useEffect(() => {
@@ -374,16 +430,75 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     data: overview,
     loading: overviewLoading,
     error: overviewError,
+    refetch: refetchOverview,
   } = useQuery<SearchOverviewResponse>(
     overviewUrl,
     (signal) => apiJson<SearchOverviewResponse>(overviewUrl!, { signal }),
-    { staleTimeMs: 20_000, keepPreviousData: true }
+    { staleTimeMs: 20_000 }
+  );
+  // Prevent transition renders from evaluating fallback against the previous query key's overview counts.
+  const [settledOverviewUrl, setSettledOverviewUrl] = useState<string | null>(overviewUrl);
+  useEffect(() => {
+    setSettledOverviewUrl(overviewUrl);
+  }, [overviewUrl]);
+
+  const rawCounts = settledOverviewUrl === overviewUrl ? overview?.counts : undefined;
+  const isScopeBlocked =
+    (scope === 'contacts' && hideContacts) ||
+    (scope === 'moments' && hideMoments) ||
+    (scope === 'articles' && hideArticles) ||
+    (scope === 'ledger' && hideLedger) ||
+    (scope === 'images' && Boolean(kind && kind !== 'ocr')) ||
+    (scope === 'files' && Boolean(kind && kind !== 'file'));
+
+  const preCounts = useMemo(
+    () => ({
+      messages: rawCounts?.messages || 0,
+      contacts: hideContacts ? 0 : rawCounts?.contacts || 0,
+      images: kind && kind !== 'ocr' ? 0 : rawCounts?.images || 0,
+      files: kind && kind !== 'file' ? 0 : rawCounts?.files || 0,
+      moments: hideMoments ? 0 : rawCounts?.moments || 0,
+      articles: hideArticles ? 0 : rawCounts?.articles || 0,
+      ledger: hideLedger ? 0 : rawCounts?.ledger || 0,
+    }),
+    [rawCounts, hideContacts, hideMoments, hideArticles, hideLedger, kind]
   );
 
-  const msgFacetsUrl = isActive
-    ? `/api/search${qs({ ...commonParams, limit: 1, facets: true })}`
-    : null;
-  const { data: msgFacetsData, isFetching: msgFacetsFetching } = useQuery<WebSearchResponse>(
+  const countsReady = Boolean(rawCounts);
+  const shouldFallbackToAll = Boolean(
+    isActive &&
+      scope !== 'all' &&
+      !isEmptyMediaBrowse &&
+      (isScopeBlocked || (countsReady && (preCounts[scope] || 0) === 0))
+  );
+  const effectiveScope: SearchScope = shouldFallbackToAll ? 'all' : scope;
+
+  // Reset scope back to 'all' when active filters/query leave the selected scope empty or blocked.
+  useEffect(() => {
+    if (shouldFallbackToAll) {
+      setScope('all');
+    }
+  }, [shouldFallbackToAll]);
+
+  const isMediaFacetsScope =
+    (effectiveScope === 'images' && !parsed.q && (!kind || kind === 'ocr')) ||
+    (effectiveScope === 'files' && !parsed.q && (!kind || kind === 'file'));
+  const msgFacetsParams = useMemo(() => {
+    if (effectiveScope === 'images' && !parsed.q && (!kind || kind === 'ocr')) {
+      return { ...commonParams, has_image: true, limit: 1, facets: 'true' };
+    }
+    if (effectiveScope === 'files' && !parsed.q && (!kind || kind === 'file')) {
+      return { ...commonParams, kind: 'file', limit: 1, facets: 'true' };
+    }
+    return { ...commonParams, limit: 1, facets: 'true' };
+  }, [commonParams, effectiveScope, parsed.q, kind]);
+  const msgFacetsUrl = isActive ? `/api/search${qs(msgFacetsParams)}` : null;
+  const {
+    data: msgFacetsData,
+    isFetching: msgFacetsFetching,
+    error: msgFacetsError,
+    refetch: refetchMsgFacets,
+  } = useQuery<WebSearchResponse>(
     msgFacetsUrl,
     (signal) => apiJson<WebSearchResponse>(msgFacetsUrl!, { signal }),
     { staleTimeMs: 20_000, keepPreviousData: true }
@@ -397,60 +512,60 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
           exclude: parsed.exclude.length ? parsed.exclude.join(' ') : undefined,
           tag: tag || undefined,
           limit: 1,
-          facets: true,
+          facets: 'true',
         })}`
       : null;
-  const { data: baseFacetsData } = useQuery<WebSearchResponse>(
+  const {
+    data: baseFacetsData,
+    error: baseFacetsError,
+    refetch: refetchBaseFacets,
+  } = useQuery<WebSearchResponse>(
     baseFacetsUrl,
     (signal) => apiJson<WebSearchResponse>(baseFacetsUrl!, { signal }),
     { staleTimeMs: 20_000, keepPreviousData: true }
   );
 
-  const frozenFilterOnlyFacetsRef = useRef<StructuredFacets | null>(null);
-  if (!isActive || hasBaseTextOrTag) {
-    frozenFilterOnlyFacetsRef.current = null;
-  } else if (!frozenFilterOnlyFacetsRef.current && !msgFacetsFetching && msgFacetsData?.facets) {
-    frozenFilterOnlyFacetsRef.current = msgFacetsData.facets;
-  }
+  // Scope-specific paginated queries (gated on effectiveScope so blocked/empty scopes never fire)
+  const msgQueryBaseParams = useMemo(() => {
+    if (effectiveScope === 'images') {
+      return {
+        ...commonParams,
+        kind: parsed.q ? 'ocr' : commonParams.kind,
+        has_image: parsed.q ? commonParams.has_image : true,
+        limit: 40,
+      };
+    }
+    if (effectiveScope === 'files') {
+      return {
+        ...commonParams,
+        kind: commonParams.kind || 'file',
+        limit: 30,
+      };
+    }
+    return {
+      ...commonParams,
+      limit: 30,
+    };
+  }, [commonParams, effectiveScope, parsed.q]);
 
-  // Scope-specific paginated queries
+  const msgNeedsFirstPageFacets = effectiveScope === 'images' || effectiveScope === 'files';
   const msgPageKey =
-    isActive && (scope === 'messages' || scope === 'images' || scope === 'files')
+    isActive &&
+    (effectiveScope === 'messages' || effectiveScope === 'images' || effectiveScope === 'files')
       ? `/api/search${qs({
-          ...commonParams,
-          kind:
-            scope === 'images'
-              ? parsed.q
-                ? 'ocr'
-                : undefined
-              : scope === 'files'
-                ? 'file'
-                : commonParams.kind,
-          has_image: scope === 'images' ? true : commonParams.has_image,
-          limit: scope === 'images' ? 40 : 30,
-          facets: scope === 'images' || scope === 'files' ? true : false,
+          ...msgQueryBaseParams,
+          facets: msgNeedsFirstPageFacets ? 'true' : 'false',
         })}`
       : null;
 
   const msgInfinite = useInfiniteQuery<WebSearchResponse, WebSearchHit, string>({
     key: msgPageKey,
     enabled: Boolean(msgPageKey),
-    keepPreviousData: true,
     fetchPage: (cursor, signal) =>
       apiJson<WebSearchResponse>(
         `/api/search${qs({
-          ...commonParams,
-          kind:
-            scope === 'images'
-              ? parsed.q
-                ? 'ocr'
-                : undefined
-              : scope === 'files'
-                ? 'file'
-                : commonParams.kind,
-          has_image: scope === 'images' ? true : commonParams.has_image,
-          limit: scope === 'images' ? 40 : 30,
-          facets: cursor ? false : true,
+          ...msgQueryBaseParams,
+          facets: !cursor && msgNeedsFirstPageFacets ? 'true' : 'false',
           cursor: cursor ?? undefined,
         })}`,
         { signal }
@@ -460,18 +575,66 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     getItemKey: (h) => h.id,
   });
 
+  const [settledFacetsUrl, setSettledFacetsUrl] = useState<string | null>(msgFacetsUrl);
+  useEffect(() => {
+    setSettledFacetsUrl(msgFacetsUrl);
+  }, [msgFacetsUrl]);
+
+  const activeFacets = isMediaFacetsScope
+    ? msgFacetsData?.facets || msgInfinite.firstPage?.facets
+    : msgFacetsData?.facets;
+
+  const [frozenFilterOnlyFacets, setFrozenFilterOnlyFacets] = useState<{
+    scopeKey: string;
+    facets: StructuredFacets;
+  } | null>(null);
+  const facetsScopeKey = isMediaFacetsScope ? effectiveScope : 'default';
+
+  useEffect(() => {
+    if (!isActive || hasBaseTextOrTag) {
+      setFrozenFilterOnlyFacets(null);
+      return;
+    }
+    if (frozenFilterOnlyFacets && frozenFilterOnlyFacets.scopeKey !== facetsScopeKey) {
+      setFrozenFilterOnlyFacets(null);
+      return;
+    }
+    if (
+      !frozenFilterOnlyFacets &&
+      settledFacetsUrl === msgFacetsUrl &&
+      !msgFacetsFetching &&
+      activeFacets
+    ) {
+      setFrozenFilterOnlyFacets({ scopeKey: facetsScopeKey, facets: activeFacets });
+    }
+  }, [
+    isActive,
+    hasBaseTextOrTag,
+    facetsScopeKey,
+    frozenFilterOnlyFacets,
+    settledFacetsUrl,
+    msgFacetsUrl,
+    msgFacetsFetching,
+    activeFacets,
+  ]);
+
   const contactsUrl =
-    isActive && scope === 'contacts' && !hideContacts
+    isActive && effectiveScope === 'contacts' && !hideContacts
       ? `/api/directory${qs({ q: parsed.q || '', limit: 60 })}`
       : null;
-  const { data: contactsFull } = useQuery<DirectoryResponse>(
+  const {
+    data: contactsFull,
+    loading: contactsLoading,
+    error: contactsError,
+    refetch: refetchContacts,
+  } = useQuery<DirectoryResponse>(
     contactsUrl,
     (signal) => apiJson<DirectoryResponse>(contactsUrl!, { signal }),
-    { staleTimeMs: 30_000, keepPreviousData: true }
+    { staleTimeMs: 30_000 }
   );
 
   const momentsPageKey =
-    isActive && scope === 'moments' && !hideMoments
+    isActive && effectiveScope === 'moments' && !hideMoments
       ? `/api/moments/search${qs({
           q: parsed.q || undefined,
           author: sender || undefined,
@@ -484,7 +647,6 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   const momentsInfinite = useInfiniteQuery<MomentSearchResponse, WebMomentRow, string>({
     key: momentsPageKey,
     enabled: Boolean(momentsPageKey),
-    keepPreviousData: true,
     fetchPage: (cursor, signal) =>
       apiJson<MomentSearchResponse>(
         `/api/moments/search${qs({
@@ -504,7 +666,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   });
 
   const articlesPageKey =
-    isActive && scope === 'articles' && !hideArticles
+    isActive && effectiveScope === 'articles' && !hideArticles
       ? `/api/articles/search${qs({
           q: parsed.q || undefined,
           tag: tag || undefined,
@@ -516,7 +678,6 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   const articlesInfinite = useInfiniteQuery<ArticleSearchResponse, ArticleHit, string>({
     key: articlesPageKey,
     enabled: Boolean(articlesPageKey),
-    keepPreviousData: true,
     fetchPage: (cursor, signal) =>
       apiJson<ArticleSearchResponse>(
         `/api/articles/search${qs({
@@ -534,93 +695,103 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     getItemKey: (a) => a.id,
   });
 
-  const ledgerEntriesUrl =
-    isActive && scope === 'ledger' && !hideLedger
+  const ledgerEntriesKey =
+    isActive && effectiveScope === 'ledger' && !hideLedger
       ? `/api/ledger/entries${qs({
           q: parsed.q || undefined,
           after: timeRange.after ?? undefined,
           before: timeRange.before ?? undefined,
-          limit: 100,
+          limit: 50,
         })}`
       : null;
-  const { data: ledgerEntriesFull } = useQuery<LedgerEntriesResponse>(
-    ledgerEntriesUrl,
-    (signal) => apiJson<LedgerEntriesResponse>(ledgerEntriesUrl!, { signal }),
-    { staleTimeMs: 30_000, keepPreviousData: true }
-  );
+  const ledgerEntriesInfinite = useInfiniteQuery<LedgerEntriesResponse, LedgerEntry, string>({
+    key: ledgerEntriesKey,
+    enabled: Boolean(ledgerEntriesKey),
+    fetchPage: (cursor, signal) =>
+      apiJson<LedgerEntriesResponse>(
+        `/api/ledger/entries${qs({
+          q: parsed.q || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          cursor: cursor ?? undefined,
+          limit: 50,
+        })}`,
+        { signal }
+      ),
+    getItems: (p) => p.items || [],
+    getNextCursor: (p) => p.next_cursor,
+    getItemKey: (e) => e.id,
+  });
 
-  const transfersUrl =
-    isActive && scope === 'ledger' && !hideLedger
+  const transfersKey =
+    isActive && effectiveScope === 'ledger' && !hideLedger
       ? `/api/transfers${qs({
           q: parsed.q || undefined,
           after: timeRange.after ?? undefined,
           before: timeRange.before ?? undefined,
-          limit: 100,
+          limit: 50,
         })}`
       : null;
-  const { data: transfersFull } = useQuery<TransfersResponse>(
-    transfersUrl,
-    (signal) => apiJson<TransfersResponse>(transfersUrl!, { signal }),
-    { staleTimeMs: 30_000, keepPreviousData: true }
-  );
+  const transfersInfinite = useInfiniteQuery<TransfersResponse, WebTransferRow, string>({
+    key: transfersKey,
+    enabled: Boolean(transfersKey),
+    fetchPage: (cursor, signal) =>
+      apiJson<TransfersResponse>(
+        `/api/transfers${qs({
+          q: parsed.q || undefined,
+          after: timeRange.after ?? undefined,
+          before: timeRange.before ?? undefined,
+          cursor: cursor ?? undefined,
+          limit: 50,
+        })}`,
+        { signal }
+      ),
+    getItems: (p) => p.items || [],
+    getNextCursor: (p) => p.next_cursor,
+    getItemKey: (t) => t.transfer_id,
+  });
 
-  const rawCounts = overview?.counts;
   const counts: SearchCountsResponse = useMemo(
     () => ({
-      messages: rawCounts?.messages || 0,
-      contacts: hideContacts ? 0 : rawCounts?.contacts || 0,
+      messages: preCounts.messages,
+      contacts: preCounts.contacts,
       images:
         rawCounts?.images ??
-        (scope === 'images' ? msgInfinite.firstPage?.total || msgInfinite.items.length : 0),
+        (effectiveScope === 'images'
+          ? msgInfinite.firstPage?.total || msgInfinite.items.length
+          : 0),
       files:
         rawCounts?.files ??
-        (scope === 'files' ? msgInfinite.firstPage?.total || msgInfinite.items.length : 0),
-      moments: hideMoments ? 0 : rawCounts?.moments || 0,
-      articles: hideArticles ? 0 : rawCounts?.articles || 0,
-      ledger: hideLedger ? 0 : rawCounts?.ledger || 0,
+        (effectiveScope === 'files'
+          ? msgInfinite.firstPage?.total || msgInfinite.items.length
+          : 0),
+      moments: preCounts.moments,
+      articles: preCounts.articles,
+      ledger: preCounts.ledger,
     }),
     [
-      rawCounts,
-      hideContacts,
-      hideMoments,
-      hideArticles,
-      hideLedger,
-      scope,
+      preCounts,
+      rawCounts?.images,
+      rawCounts?.files,
+      effectiveScope,
       msgInfinite.firstPage?.total,
       msgInfinite.items.length,
     ]
   );
 
+  // `counts.messages` already includes `kind='file'` messages; do not double-count `counts.files`.
   const totalAll =
     (counts.messages || 0) +
     (counts.contacts || 0) +
     (counts.images || 0) +
-    (counts.files || 0) +
     (counts.moments || 0) +
     (counts.articles || 0) +
     (counts.ledger || 0);
-
-  const effectiveScope: SearchScope =
-    scope === 'all' || browseMedia || (counts[scope] || 0) > 0 ? scope : 'all';
 
   const fmtCount = (n: number | undefined) => {
     if (!n) return undefined;
     return n > 9999 ? '9999+' : n;
   };
-
-  const scopeItems: Item[] = useMemo(
-    () => [
-      { v: 'all', n: '全部', k: fmtCount(totalAll) },
-      { v: 'messages', n: '消息', k: fmtCount(counts.messages), dim: !counts.messages },
-      { v: 'contacts', n: '联系人与群', k: fmtCount(counts.contacts), dim: !counts.contacts },
-      { v: 'images', n: '图片', k: fmtCount(counts.images), dim: !counts.images },
-      { v: 'files', n: '文件', k: fmtCount(counts.files), dim: !counts.files },
-      { v: 'moments', n: '朋友圈', k: fmtCount(counts.moments), dim: !counts.moments },
-      { v: 'articles', n: '文章', k: fmtCount(counts.articles), dim: !counts.articles },
-      { v: 'ledger', n: '账单', k: fmtCount(counts.ledger), dim: !counts.ledger },
-    ],
-    [counts, totalAll]
-  );
 
   // Shared 12..24 month axis across scopes
   const monthAxis = useMemo(() => {
@@ -631,7 +802,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
         if (v > 0 && /^\d{4}-\d{2}$/.test(k)) yms.push(k);
       }
     };
-    collect(msgFacetsData?.facets?.month);
+    collect(activeFacets?.month);
     if (!hideMoments) collect(overview?.moments?.month_facets);
     if (!hideArticles) collect(overview?.articles?.month_facets);
     if (!hideLedger) collect(overview?.ledger?.month_facets);
@@ -648,7 +819,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     const endYm = maxTotal > nowTotal || nowTotal - maxTotal >= 12 ? maxYm : nowYm;
     return { earliestYm, endYm };
   }, [
-    msgFacetsData?.facets?.month,
+    activeFacets?.month,
     overview?.moments?.month_facets,
     overview?.articles?.month_facets,
     overview?.ledger?.month_facets,
@@ -678,13 +849,13 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     } else if (effectiveScope === 'ledger') {
       map = hideLedger
         ? {}
-        : pick(overview?.ledger?.month_facets, ledgerEntriesFull?.month_facets) || {};
+        : pick(overview?.ledger?.month_facets, ledgerEntriesInfinite.firstPage?.month_facets) || {};
     } else if (effectiveScope === 'images' || effectiveScope === 'files') {
       map = msgInfinite.firstPage
         ? msgInfinite.firstPage.facets?.month || {}
-        : msgFacetsData?.facets?.month || {};
+        : activeFacets?.month || {};
     } else {
-      const msgMap = msgFacetsData?.facets?.month;
+      const msgMap = activeFacets?.month;
       if (msgMap && Object.keys(msgMap).length > 0) {
         map = msgMap;
       } else if (effectiveScope === 'all') {
@@ -715,49 +886,55 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     articlesInfinite.firstPage?.month_facets,
     overview?.articles?.month_facets,
     overview?.ledger?.month_facets,
-    ledgerEntriesFull?.month_facets,
+    ledgerEntriesInfinite.firstPage?.month_facets,
     msgInfinite.firstPage,
-    msgFacetsData?.facets?.month,
+    activeFacets?.month,
   ]);
 
-  // Calendar months across all available years in facets
+  // Calendar months across available years clamped to <= nowYm, preferring disjunctive month facets
   const calendarMonths: MonthBarEntry[] = useMemo(() => {
-    const map = baseFacetsData?.facets?.month || msgFacetsData?.facets?.month || {};
-    const keys = Object.keys(map)
-      .filter((k) => /^\d{4}-\d{2}$/.test(k))
+    const map = activeFacets?.month ?? baseFacetsData?.facets?.month ?? {};
+    const now = new Date();
+    const nowY = now.getFullYear();
+    const nowM = now.getMonth() + 1;
+    const nowYm = `${nowY}-${String(nowM).padStart(2, '0')}`;
+    const keys = [
+      ...Object.keys(map),
+      ...Object.keys(baseFacetsData?.facets?.month || {}),
+    ]
+      .filter((k) => /^\d{4}-\d{2}$/.test(k) && k <= nowYm)
       .sort();
-    const years = new Set<number>();
-    const nowY = new Date().getFullYear();
-    if (keys.length === 0) {
-      years.add(nowY);
-    } else {
-      const minY = Number(keys[0].slice(0, 4));
-      const maxY = Math.max(nowY, Number(keys[keys.length - 1].slice(0, 4)));
-      for (let y = minY; y <= maxY; y++) years.add(y);
-    }
+    const minY = keys.length > 0 ? Number(keys[0].slice(0, 4)) : nowY;
     const out: MonthBarEntry[] = [];
-    for (const y of Array.from(years).sort((a, b) => a - b)) {
-      for (let m = 1; m <= 12; m++) {
+    for (let y = minY; y <= nowY; y++) {
+      const endM = y === nowY ? nowM : 12;
+      for (let m = 1; m <= endM; m++) {
         const k = `${y}-${String(m).padStart(2, '0')}`;
         out.push({ key: k, value: map[k] ?? 0 });
       }
     }
     return out;
-  }, [baseFacetsData?.facets?.month, msgFacetsData?.facets?.month]);
+  }, [activeFacets?.month, baseFacetsData?.facets?.month]);
 
   const showSec = (k: SearchScope) => effectiveScope === 'all' || effectiveScope === k;
-  const peopleList =
-    !hideContacts && showSec('contacts')
-      ? (effectiveScope === 'contacts'
-          ? contactsFull?.people
-          : overview?.directory?.people?.slice(0, 3)) || []
-      : [];
-  const roomsList =
-    !hideContacts && showSec('contacts')
-      ? (effectiveScope === 'contacts'
-          ? contactsFull?.rooms
-          : overview?.directory?.rooms?.slice(0, 3)) || []
-      : [];
+  // Combined cap of 3 items for contacts & rooms in overview (`all`)
+  const peopleList = useMemo(() => {
+    if (hideContacts || !showSec('contacts')) return [];
+    if (effectiveScope === 'contacts') return contactsFull?.people || [];
+    return (overview?.directory?.people || []).slice(0, 3);
+  }, [hideContacts, effectiveScope, contactsFull?.people, overview?.directory?.people]);
+  const roomsList = useMemo(() => {
+    if (hideContacts || !showSec('contacts')) return [];
+    if (effectiveScope === 'contacts') return contactsFull?.rooms || [];
+    const remaining = Math.max(0, 3 - peopleList.length);
+    return (overview?.directory?.rooms || []).slice(0, remaining);
+  }, [
+    hideContacts,
+    effectiveScope,
+    contactsFull?.rooms,
+    overview?.directory?.rooms,
+    peopleList.length,
+  ]);
   const fileHits = showSec('files')
     ? (effectiveScope === 'files' ? msgInfinite.items : overview?.files?.hits?.slice(0, 3)) || []
     : [];
@@ -769,7 +946,11 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
       (effectiveScope === 'messages' ? msgInfinite.items : overview?.messages?.hits) || [];
     if (effectiveScope === 'all') {
       return raw
-        .filter((h) => !fileHitIds.has(h.id) && !h.snippets?.every((s) => s.kind === 'file'))
+        .filter(
+          (h) =>
+            !fileHitIds.has(h.id) &&
+            !(h.snippets && h.snippets.length > 0 && h.snippets.every((s) => s.kind === 'file'))
+        )
         .slice(0, 6);
     }
     return raw;
@@ -793,18 +974,193 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
           ? momentsInfinite.items
           : overview?.moments?.hits?.slice(0, 3)) || []
       : [];
-  const ledgerEntryHits =
-    !hideLedger && showSec('ledger')
-      ? (effectiveScope === 'ledger'
-          ? ledgerEntriesFull?.items
-          : overview?.ledger?.entries?.slice(0, 3)) || []
-      : [];
-  const transferHits =
-    !hideLedger && showSec('ledger')
-      ? (effectiveScope === 'ledger'
-          ? transfersFull?.items
-          : overview?.ledger?.transfers?.slice(0, 3)) || []
-      : [];
+  // Combined cap of 3 items for ledger in overview (`all`)
+  const ledgerEntryHits = useMemo(() => {
+    if (hideLedger || !showSec('ledger')) return [];
+    if (effectiveScope === 'ledger') return ledgerEntriesInfinite.items;
+    return (overview?.ledger?.entries || []).slice(0, 3);
+  }, [hideLedger, effectiveScope, ledgerEntriesInfinite.items, overview?.ledger?.entries]);
+  const transferHits = useMemo(() => {
+    if (hideLedger || !showSec('ledger')) return [];
+    if (effectiveScope === 'ledger') return transfersInfinite.items;
+    const remaining = Math.max(0, 3 - ledgerEntryHits.length);
+    return (overview?.ledger?.transfers || []).slice(0, remaining);
+  }, [
+    hideLedger,
+    effectiveScope,
+    transfersInfinite.items,
+    overview?.ledger?.transfers,
+    ledgerEntryHits.length,
+  ]);
+
+  const activeScopeMiss = (() => {
+    if (!isActive) return false;
+    if (effectiveScope === 'all') {
+      return Boolean(overviewError && !overview);
+    }
+    if (
+      effectiveScope === 'messages' ||
+      effectiveScope === 'images' ||
+      effectiveScope === 'files'
+    ) {
+      return Boolean(
+        msgInfinite.error && !msgInfinite.firstPage && msgInfinite.items.length === 0
+      );
+    }
+    if (effectiveScope === 'contacts') {
+      return Boolean(contactsError && !contactsFull);
+    }
+    if (effectiveScope === 'moments') {
+      return Boolean(
+        momentsInfinite.error && !momentsInfinite.firstPage && momentsInfinite.items.length === 0
+      );
+    }
+    if (effectiveScope === 'articles') {
+      return Boolean(
+        articlesInfinite.error &&
+          !articlesInfinite.firstPage &&
+          articlesInfinite.items.length === 0
+      );
+    }
+    if (effectiveScope === 'ledger') {
+      return Boolean(
+        (ledgerEntriesInfinite.error && transfersInfinite.error) ||
+          ((ledgerEntriesInfinite.error || transfersInfinite.error) &&
+            ledgerEntryHits.length === 0 &&
+            transferHits.length === 0 &&
+            !ledgerEntriesInfinite.loading &&
+            !transfersInfinite.loading)
+      );
+    }
+    return false;
+  })();
+
+  const activeScopeLoading = (() => {
+    if (!isActive) return false;
+    if (effectiveScope === 'all') {
+      return Boolean(overviewLoading && !overview);
+    }
+    if (
+      effectiveScope === 'messages' ||
+      effectiveScope === 'images' ||
+      effectiveScope === 'files'
+    ) {
+      return Boolean(
+        msgInfinite.loading && !msgInfinite.firstPage && msgInfinite.items.length === 0
+      );
+    }
+    if (effectiveScope === 'contacts') {
+      return Boolean(contactsLoading && !contactsFull);
+    }
+    if (effectiveScope === 'moments') {
+      return Boolean(
+        momentsInfinite.loading &&
+          !momentsInfinite.firstPage &&
+          momentsInfinite.items.length === 0
+      );
+    }
+    if (effectiveScope === 'articles') {
+      return Boolean(
+        articlesInfinite.loading &&
+          !articlesInfinite.firstPage &&
+          articlesInfinite.items.length === 0
+      );
+    }
+    if (effectiveScope === 'ledger') {
+      return Boolean(
+        (ledgerEntriesInfinite.loading || transfersInfinite.loading) &&
+          ledgerEntryHits.length === 0 &&
+          transferHits.length === 0
+      );
+    }
+    return false;
+  })();
+
+  const showLandingSkeleton = !isActive && savedLoading && tagsLoading && recentList.length === 0;
+  const showActiveMiss = activeScopeMiss;
+  const showActiveSkeleton = Boolean(isActive && !showActiveMiss && activeScopeLoading);
+
+  const scopeItems: Item[] = useMemo(
+    () => [
+      { v: 'all', n: '全部', k: showActiveMiss ? undefined : fmtCount(totalAll) },
+      {
+        v: 'messages',
+        n: '消息',
+        k: showActiveMiss ? undefined : fmtCount(counts.messages),
+        dim: !showActiveMiss && !counts.messages,
+      },
+      {
+        v: 'contacts',
+        n: '联系人与群',
+        k: showActiveMiss ? undefined : fmtCount(counts.contacts),
+        dim: !showActiveMiss && !counts.contacts,
+      },
+      {
+        v: 'images',
+        n: '图片',
+        k: showActiveMiss ? undefined : fmtCount(counts.images),
+        dim: !showActiveMiss && !counts.images,
+      },
+      {
+        v: 'files',
+        n: '文件',
+        k: showActiveMiss ? undefined : fmtCount(counts.files),
+        dim: !showActiveMiss && !counts.files,
+      },
+      {
+        v: 'moments',
+        n: '朋友圈',
+        k: showActiveMiss ? undefined : fmtCount(counts.moments),
+        dim: !showActiveMiss && !counts.moments,
+      },
+      {
+        v: 'articles',
+        n: '文章',
+        k: showActiveMiss ? undefined : fmtCount(counts.articles),
+        dim: !showActiveMiss && !counts.articles,
+      },
+      {
+        v: 'ledger',
+        n: '账单',
+        k: showActiveMiss ? undefined : fmtCount(counts.ledger),
+        dim: !showActiveMiss && !counts.ledger,
+      },
+    ],
+    [counts, totalAll, showActiveMiss]
+  );
+
+  const handleRetryActive = useCallback(() => {
+    onRetryLink();
+    if (overviewError) void refetchOverview();
+    if (msgFacetsError) void refetchMsgFacets();
+    if (baseFacetsError) void refetchBaseFacets();
+    if (msgInfinite.error) void msgInfinite.refetch();
+    if (contactsError) void refetchContacts();
+    if (momentsInfinite.error) void momentsInfinite.refetch();
+    if (articlesInfinite.error) void articlesInfinite.refetch();
+    if (ledgerEntriesInfinite.error) void ledgerEntriesInfinite.refetch();
+    if (transfersInfinite.error) void transfersInfinite.refetch();
+  }, [
+    onRetryLink,
+    overviewError,
+    refetchOverview,
+    msgFacetsError,
+    refetchMsgFacets,
+    baseFacetsError,
+    refetchBaseFacets,
+    msgInfinite.error,
+    msgInfinite.refetch,
+    contactsError,
+    refetchContacts,
+    momentsInfinite.error,
+    momentsInfinite.refetch,
+    articlesInfinite.error,
+    articlesInfinite.refetch,
+    ledgerEntriesInfinite.error,
+    ledgerEntriesInfinite.refetch,
+    transfersInfinite.error,
+    transfersInfinite.refetch,
+  ]);
 
   const roomAvatars = useMemo(() => {
     const map: Record<string, string | null> = {};
@@ -864,11 +1220,25 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   }, [navItems, effectiveScope]);
 
   const effectivePreview: PreviewTarget | null = useMemo(() => {
-    if (!isActive || previewClosed) return null;
+    if (!isActive || previewClosed || showActiveMiss || showActiveSkeleton) return null;
     if (nar && !selected) return null;
     if (selected && navItems.some((n) => n.id === selected.id)) return selected;
     return nar ? null : defaultPreview;
-  }, [isActive, previewClosed, nar, selected, navItems, defaultPreview]);
+  }, [
+    isActive,
+    previewClosed,
+    showActiveMiss,
+    showActiveSkeleton,
+    nar,
+    selected,
+    navItems,
+    defaultPreview,
+  ]);
+
+  const previewOpen = Boolean(effectivePreview);
+  useEffect(() => {
+    placeToaster();
+  }, [previewOpen, nar, showActiveMiss]);
 
   const openTargetPage = useCallback((t: PreviewTarget) => {
     if (t.kind === 'msg' || t.kind === 'img') {
@@ -885,10 +1255,18 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     } else if (t.kind === 'entry') {
       navigate(`/ledger${qs({ month: fmtMonthKey(t.entry.occurred_at), highlight: String(t.entry.id) })}`);
     } else if (t.kind === 'transfer') {
-      if (t.transfer.room_id && t.transfer.message_id) {
-        navigate(`/chat/${encodeURIComponent(t.transfer.room_id)}?around=${t.transfer.message_id}`);
+      const tr = t.transfer;
+      if (tr.room_id && tr.message_id) {
+        navigate(`/chat/${encodeURIComponent(tr.room_id)}?around=${tr.message_id}`);
       } else {
-        navigate(t.transfer.kind === 'red_envelope' ? '/ledger/red-packets' : '/ledger/transfers');
+        const isRedPacket = tr.kind === 'red_envelope' || Boolean(tr.is_group_split);
+        const base = isRedPacket ? '/ledger/red-packets' : '/ledger/transfers';
+        navigate(
+          `${base}${qs({
+            month: tr.begin_ts ? fmtMonthKey(tr.begin_ts) : undefined,
+            highlight: tr.transfer_id,
+          })}`
+        );
       }
     }
   }, []);
@@ -931,8 +1309,15 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     if (msgFacetsData?.facet_titles) {
       Object.assign(facetTitleCacheRef.current, msgFacetsData.facet_titles);
     }
+    if (msgInfinite.firstPage?.facet_titles) {
+      Object.assign(facetTitleCacheRef.current, msgInfinite.firstPage.facet_titles);
+    }
     return { ...facetTitleCacheRef.current };
-  }, [baseFacetsData?.facet_titles, msgFacetsData?.facet_titles]);
+  }, [
+    baseFacetsData?.facet_titles,
+    msgFacetsData?.facet_titles,
+    msgInfinite.firstPage?.facet_titles,
+  ]);
 
   const rangeLabel = !fromDate
     ? '日期'
@@ -948,31 +1333,61 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
       list.push({
         key: 'room',
         label: facetTitles[room] || room,
-        remove: () => setRoom(null),
+        remove: () => {
+          setRoom(null);
+          resetResultView();
+        },
       });
     }
     if (sender) {
       list.push({
         key: 'sender',
         label: `来自 ${facetTitles[sender] || sender}`,
-        remove: () => setSender(null),
+        remove: () => {
+          setSender(null);
+          resetResultView();
+        },
       });
     }
     if (tag) {
-      list.push({ key: 'tag', label: `#${tag}`, remove: () => setTag(null) });
+      list.push({
+        key: 'tag',
+        label: `#${tag}`,
+        remove: () => {
+          setTag(null);
+          resetResultView();
+        },
+      });
     }
     if (kind) {
       list.push({
         key: 'kind',
         label: KIND_LABELS[kind] || kind,
-        remove: () => setKind(null),
+        remove: () => {
+          setKind(null);
+          resetResultView();
+        },
       });
     }
     if (month) {
-      list.push({ key: 'month', label: fmtMonthLabel(month), remove: () => setMonth(null) });
+      list.push({
+        key: 'month',
+        label: fmtMonthLabel(month),
+        remove: () => {
+          setMonth(null);
+          resetResultView();
+        },
+      });
     }
     if (hasImage) {
-      list.push({ key: 'img', label: '仅含图片', remove: () => setHasImage(false) });
+      list.push({
+        key: 'img',
+        label: '仅含图片',
+        remove: () => {
+          setHasImage(false);
+          resetResultView();
+        },
+      });
     }
     if (fromDate) {
       list.push({
@@ -981,11 +1396,12 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
         remove: () => {
           setFromDate('');
           setToDate('');
+          resetResultView();
         },
       });
     }
     return list;
-  }, [room, sender, tag, kind, month, hasImage, fromDate, rangeLabel, facetTitles]);
+  }, [room, sender, tag, kind, month, hasImage, fromDate, rangeLabel, facetTitles, resetResultView]);
 
   const clearAll = useCallback(() => {
     setQInput('');
@@ -999,13 +1415,13 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     setToDate('');
     setHasImage(false);
     setScope('all');
-    setSelected(null);
-    setPreviewClosed(false);
     setFilterOpen(false);
+    resetResultView();
     inputRef.current?.focus();
-  }, []);
+  }, [resetResultView]);
 
   const handleSaveSearch = useCallback(async () => {
+    const liveParsed = parseQueryInput(qInput);
     const parts = [
       qInput.trim(),
       ...tokens.map((t) => t.label),
@@ -1014,30 +1430,58 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
         : [SCOPE_LABELS[effectiveScope]]),
     ].filter(Boolean);
     const label = parts.join('，') || '检索';
+    const nextFilters: SavedSearchFilters = {
+      room: room || undefined,
+      sender: sender || undefined,
+      kind: kind || undefined,
+      tag: tag || undefined,
+      after: timeRange.after ?? undefined,
+      before: timeRange.before ?? undefined,
+      has_image: hasImage || undefined,
+      exclude: liveParsed.exclude,
+    };
+    const savedScopes = readSavedScopeMap();
+    const targetSig = savedSearchSignature(liveParsed.q, nextFilters, effectiveScope);
+    const existing = (savedSearches || []).find(
+      (s) => savedSearchSignature(s.q, s.filters, savedScopes[String(s.id)] || 'all') === targetSig
+    );
     try {
-      const created = await apiPost<WebSavedSearchRow>('/api/saved-searches', {
-        name: label,
-        q: qInput.trim(),
-        filters: {
-          room: room || undefined,
-          sender: sender || undefined,
-          kind: kind || undefined,
-          tag: tag || undefined,
-          after: timeRange.after ?? undefined,
-          before: timeRange.before ?? undefined,
-          has_image: hasImage || undefined,
-          exclude: parsed.exclude,
-        },
-      });
-      if (created?.id != null) {
-        writeSavedScope(created.id, effectiveScope);
+      if (existing) {
+        await apiJson(`/api/saved-searches/${existing.id}`, {
+          method: 'PATCH',
+          body: {
+            name: label,
+            last_seen_ts: Math.floor(Date.now() / 1000),
+          },
+        });
+        writeSavedScope(existing.id, effectiveScope);
+      } else {
+        const created = await apiPost<WebSavedSearchRow>('/api/saved-searches', {
+          name: label,
+          q: liveParsed.q,
+          filters: nextFilters,
+        });
+        if (created?.id != null) {
+          writeSavedScope(created.id, effectiveScope);
+        }
       }
       queryClient.invalidate('/api/saved-searches');
       say('已保存');
     } catch {
       fail('没有保存', () => void handleSaveSearch());
     }
-  }, [qInput, tokens, effectiveScope, room, sender, kind, tag, timeRange, hasImage, parsed.exclude]);
+  }, [
+    qInput,
+    tokens,
+    effectiveScope,
+    room,
+    sender,
+    kind,
+    tag,
+    timeRange,
+    hasImage,
+    savedSearches,
+  ]);
 
   const handleDeleteSaved = async (id: number) => {
     try {
@@ -1050,10 +1494,11 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   };
 
   // Facet columns (zero-count options remain in place with `.nil`)
-  const facets = msgFacetsData?.facets;
+  const facets = activeFacets;
   const candidateFacets = hasBaseTextOrTag
     ? baseFacetsData?.facets || facets
-    : frozenFilterOnlyFacetsRef.current || facets;
+    : (frozenFilterOnlyFacets?.scopeKey === facetsScopeKey ? frozenFilterOnlyFacets.facets : null) ||
+      facets;
 
   const kindFacetList = useMemo(() => {
     const baseMap = candidateFacets?.kind || {};
@@ -1139,13 +1584,8 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     }
   };
 
-  const showLandingSkeleton = !isActive && savedLoading && tagsLoading && recentList.length === 0;
-  const showActiveMiss = Boolean(isActive && overviewError && !overview && !msgInfinite.items.length);
-  const showActiveSkeleton = Boolean(
-    isActive && !showActiveMiss && overviewLoading && !overview && msgInfinite.items.length === 0
-  );
   const showEmptyResults = Boolean(
-    isActive && !showActiveSkeleton && !showActiveMiss && navItems.length === 0 && !msgInfinite.loading
+    isActive && !showActiveSkeleton && !showActiveMiss && navItems.length === 0
   );
 
   const selectAndOpen = (t: PreviewTarget) => {
@@ -1199,8 +1639,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                             setToDate(r.filters?.to || '');
                             setHasImage(Boolean(r.filters?.has_image));
                             setScope((r.filters?.scope as SearchScope) || 'all');
-                            setSelected(null);
-                            setPreviewClosed(false);
+                            resetResultView();
                           }}
                         >
                           <span className="truncate">
@@ -1229,8 +1668,12 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                                 return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
                               };
                               const savedScopes = readSavedScopeMap();
-                              setQInput(s.q || '');
-                              setDebouncedQ(s.q || '');
+                              const restoredQ = buildQueryInputWithExclude(
+                                s.q,
+                                s.filters?.exclude
+                              );
+                              setQInput(restoredQ);
+                              setDebouncedQ(restoredQ);
                               setRoom(s.filters?.room || null);
                               setSender(s.filters?.sender || null);
                               setKind(s.filters?.kind || null);
@@ -1242,8 +1685,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               );
                               setHasImage(Boolean(s.filters?.has_image));
                               setScope(savedScopes[String(s.id)] || 'all');
-                              setSelected(null);
-                              setPreviewClosed(false);
+                              resetResultView();
                               void apiJson(`/api/saved-searches/${s.id}`, {
                                 method: 'PATCH',
                                 body: { last_seen_ts: Math.floor(Date.now() / 1000) },
@@ -1287,8 +1729,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                             className="tok"
                             onClick={() => {
                               setTag(t.tag);
-                              setSelected(null);
-                              setPreviewClosed(false);
+                              resetResultView();
                             }}
                           >
                             #{t.tag}
@@ -1301,7 +1742,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                 </div>
               )
             ) : showActiveMiss ? (
-              <Status kind="miss" onRetry={onRetryLink} />
+              <Status kind="miss" onRetry={handleRetryActive} />
             ) : showActiveSkeleton ? (
               <div className="res">
                 <Skeleton kind="hits" />
@@ -1317,7 +1758,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                         setMonth((prev) => (prev === ym ? null : ym));
                         setFromDate('');
                         setToDate('');
-                        setSelected(null);
+                        resetResultView();
                       }}
                       unit="条"
                     />
@@ -1337,7 +1778,10 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                     {isAll && <h2 className="sec">联系人与群</h2>}
                     {peopleList.map((p) => {
                       const target: PreviewTarget = { kind: 'person', id: `p:${p.handle}`, person: p };
-                      const sub = p.matched?.text || '联系人';
+                      const sub =
+                        p.matched?.text && p.matched.text !== p.display_name
+                          ? p.matched.text
+                          : '联系人';
                       return (
                         <div
                           key={target.id}
@@ -1365,7 +1809,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               setQInput('');
                               setDebouncedQ('');
                               setScope('all');
-                              setSelected(null);
+                              resetResultView();
                             }}
                           >
                             只搜 TA
@@ -1405,7 +1849,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               setQInput('');
                               setDebouncedQ('');
                               setScope('all');
-                              setSelected(null);
+                              resetResultView();
                             }}
                           >
                             只搜这里
@@ -1429,7 +1873,10 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               { v: 'rel', n: '最相关' },
                             ]}
                             value={relevance ? 'rel' : 'new'}
-                            onPick={(v) => setRelevance(v === 'rel')}
+                            onPick={(v) => {
+                              setRelevance(v === 'rel');
+                              resetResultView();
+                            }}
                             label="排序"
                             inline
                             small
@@ -1479,7 +1926,10 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                       <button
                         type="button"
                         className="txb go more"
-                        onClick={() => setScope('messages')}
+                        onClick={() => {
+                          setScope('messages');
+                          resetResultView();
+                        }}
                       >
                         全部 {counts.messages} 条
                       </button>
@@ -1725,6 +2175,16 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                         </button>
                       );
                     })}
+                    {effectiveScope === 'ledger' && (
+                      <InfiniteSentinel
+                        hasMore={ledgerEntriesInfinite.hasMore}
+                        loading={ledgerEntriesInfinite.loadingMore}
+                        error={Boolean(ledgerEntriesInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={ledgerEntriesInfinite.nextCursor}
+                        onLoadMore={() => void ledgerEntriesInfinite.loadMore()}
+                      />
+                    )}
                     {transferHits.map((t) => {
                       const target: PreviewTarget = {
                         kind: 'transfer',
@@ -1759,6 +2219,16 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                         </button>
                       );
                     })}
+                    {effectiveScope === 'ledger' && (
+                      <InfiniteSentinel
+                        hasMore={transfersInfinite.hasMore}
+                        loading={transfersInfinite.loadingMore}
+                        error={Boolean(transfersInfinite.moreError)}
+                        offline={isOffline}
+                        cursor={transfersInfinite.nextCursor}
+                        onLoadMore={() => void transfersInfinite.loadMore()}
+                      />
+                    )}
                   </>
                 )}
               </div>
@@ -1774,8 +2244,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                     value={qInput}
                     onChange={(v) => {
                       setQInput(v);
-                      setSelected(null);
-                      setPreviewClosed(false);
+                      resetResultView();
                     }}
                     onClear={clearAll}
                     onKeyDown={handleFieldKeyDown}
@@ -1822,7 +2291,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               aria-pressed={on}
                               onClick={() => {
                                 setKind(on ? null : f.key);
-                                setSelected(null);
+                                resetResultView();
                               }}
                             >
                               <span className="truncate">{f.label}</span>
@@ -1844,7 +2313,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               aria-pressed={on}
                               onClick={() => {
                                 setRoom(on ? null : f.key);
-                                setSelected(null);
+                                resetResultView();
                               }}
                             >
                               <span className="truncate">{f.label}</span>
@@ -1866,7 +2335,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               aria-pressed={on}
                               onClick={() => {
                                 setSender(on ? null : f.key);
-                                setSelected(null);
+                                resetResultView();
                               }}
                             >
                               <span className="truncate">{f.label}</span>
@@ -1886,6 +2355,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                               onClick={() => {
                                 setFromDate('');
                                 setToDate('');
+                                resetResultView();
                               }}
                             >
                               清除
@@ -1900,7 +2370,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                             setFromDate(r.from);
                             setToDate(r.to);
                             setMonth(null);
-                            setSelected(null);
+                            resetResultView();
                           }}
                         />
                       </section>
@@ -1915,13 +2385,24 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                     items={scopeItems}
                     value={effectiveScope}
                     onPick={(v) => {
-                      setScope(v as SearchScope);
-                      setSelected(null);
-                      setPreviewClosed(false);
+                      const next = v as SearchScope;
+                      const nextEmptyBrowse = (next === 'images' || next === 'files') && !hasCriteria;
+                      const nextBlocked =
+                        (next === 'contacts' && hideContacts) ||
+                        (next === 'moments' && hideMoments) ||
+                        (next === 'articles' && hideArticles) ||
+                        (next === 'ledger' && hideLedger) ||
+                        (next === 'images' && Boolean(kind && kind !== 'ocr')) ||
+                        (next === 'files' && Boolean(kind && kind !== 'file'));
+                      const nextZero =
+                        next !== 'all' &&
+                        !nextEmptyBrowse &&
+                        (nextBlocked || (countsReady && (preCounts[next] || 0) === 0));
+                      setScope(nextZero ? 'all' : next);
+                      resetResultView();
                     }}
                     label="检索范围"
                     fill={!slim}
-                    small={low}
                   />
                 </div>
               )}

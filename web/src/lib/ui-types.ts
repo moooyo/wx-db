@@ -2,12 +2,9 @@ export * from './types';
 
 import type {
   ArticleSearchResponse,
-  AttachmentRow,
   MessageSearchResponse,
   MomentRow,
   RoomSummary,
-  SavedSearchRow,
-  WebMessageRow,
   WebSearchHit,
 } from './types';
 
@@ -23,16 +20,6 @@ export type AppRoute =
   | { page: 'articles'; articleId: string | null }
   | { page: 'ledger'; subroute: LedgerSubroute }
   | { page: 'archive' };
-
-export type ToastTone = 'default' | 'success' | 'error';
-
-export interface ToastItem {
-  id: number;
-  message: string;
-  tone: ToastTone;
-}
-
-export type ShowToastFn = (msg: string, tone?: ToastTone) => void;
 
 export interface AnchorRect {
   top: number;
@@ -81,24 +68,6 @@ export interface ForwardItem {
   datatype?: string;
   dataid?: string;
   items?: ForwardItem[];
-}
-
-export interface ForwardPopoverState {
-  title: string;
-  items: ForwardItem[];
-  attachments: AttachmentRow[];
-  messageId: number;
-  rect: AnchorRect;
-}
-
-export interface ProfilePopoverState {
-  handle: string;
-  rect: AnchorRect;
-}
-
-export interface MessageDetailPopoverState {
-  message: WebMessageRow;
-  rect: AnchorRect;
 }
 
 export interface VoiceTranscriptSegment {
@@ -194,9 +163,16 @@ export interface SavedSearchFilters {
   exclude?: string[];
 }
 
-export interface WebSavedSearchRow extends SavedSearchRow {
+export interface WebSavedSearchRow {
+  id: number;
+  name: string;
+  q: string;
   filters?: SavedSearchFilters;
+  last_seen_ts: number;
   new_count?: number;
+  filters_json?: string;
+  created_ms?: number;
+  updated_ms?: number;
 }
 
 export interface WebMomentMediaItem {
@@ -332,6 +308,7 @@ export interface LedgerIssueItem {
   kind?: string;
   message?: string;
   entry_ref?: LedgerIssueEntryRef;
+  settlement_ids?: string[];
 }
 
 export interface LedgerPendingRefund {
@@ -345,6 +322,8 @@ export interface LedgerMatchCandidate {
   kind?: string;
   reason?: string;
   entry_ref?: LedgerIssueEntryRef;
+  left_settlement_id?: string;
+  right_settlement_id?: string;
 }
 
 export interface LedgerIssuesResponse {
@@ -455,7 +434,7 @@ export interface SearchOverviewResponse {
 }
 
 export interface ArchiveIndexStatus {
-  state: 'ready' | 'dirty' | 'missing' | string;
+  state: 'ready' | 'dirty' | 'unavailable' | string;
   dirty_count?: number;
 }
 

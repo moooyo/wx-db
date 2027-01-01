@@ -1,7 +1,25 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Button, Page, Popup, Surface, Tabs, at, type At } from '../glass/ui';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
+import {
+  Button,
+  Page,
+  Popup,
+  Surface,
+  Tabs,
+  at,
+  place as placeToaster,
+  type At,
+} from '../glass/ui';
 import { useFit } from '../hooks/useFit';
-import { glide } from '../hooks/useGlide';
+import { glide, thumbIn } from '../hooks/useGlide';
 import {
   apiJson,
   blobUrl,
@@ -34,6 +52,29 @@ import { Person, type PersonAction } from '../components/Person';
 import { Skeleton } from '../components/Skeleton';
 import { Status } from '../components/Status';
 
+const SCROLL_KEY = 'moments:feed';
+
+const SIDE_STATUS_STYLE = {
+  position: 'relative',
+  minHeight: '100%',
+  '--l': '0px',
+  '--b': '0px',
+} as CSSProperties;
+
+const VIDEO_THUMB_STYLE: CSSProperties = {
+  width: '100%',
+  height: '100%',
+  objectFit: 'cover',
+  display: 'block',
+  pointerEvents: 'none',
+};
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError'
+  );
+}
+
 interface MomentMediaItem extends WebMomentMediaItem {
   width?: number | null;
   height?: number | null;
@@ -64,15 +105,20 @@ export function MomentsPage({
   isOffline,
 }: MomentsPageProps) {
   const scrRef = useRef<HTMLDivElement>(null);
-  const mem = !aroundId && !authorParam ? getPageState<MomentsMemState>('moments:state') : undefined;
+  const mem =
+    !aroundId && !authorParam ? getPageState<MomentsMemState>('moments:state') : undefined;
 
   const nowYear = new Date().getFullYear();
   const nowMonth = `${nowYear}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
   const parsedAround = aroundId && Number.isFinite(Number(aroundId)) ? Number(aroundId) : null;
 
-  const [side, setSide] = useState<boolean>(
-    mem?.side ?? (typeof window !== 'undefined' ? window.innerWidth > 1180 : true)
-  );
+  // Always start collapsed on narrow viewports so desktop memory never covers phone/tablet feeds.
+  const [side, setSide] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 1180) {
+      return false;
+    }
+    return mem?.side ?? true;
+  });
   const [sideMoved, setSideMoved] = useState(false);
 
   const { nar, pageRef } = useFit((isNar) => {
@@ -82,10 +128,15 @@ export function MomentsPage({
   const [author, setAuthor] = useState<string | null>(authorParam ?? mem?.author ?? null);
   const [authorName, setAuthorName] = useState<string | null>(mem?.authorName ?? null);
   const [jumpBeforeTs, setJumpBeforeTs] = useState<number | null>(null);
+  const [newerMoments, setNewerMoments] = useState<WebMomentRow[]>([]);
+  const [hasNewerSlice, setHasNewerSlice] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  const [newerError, setNewerError] = useState(false);
   const [stab, setStab] = useState<'b' | 'n'>(mem?.stab ?? 'b');
   const [cy, setCy] = useState<number>(mem?.cy ?? nowYear);
   const [curMonth, setCurMonth] = useState<string>(mem?.curMonth ?? nowMonth);
-  const [flashId, setFlashId] = useState<number | null>(parsedAround);
+  const [pendingScopeSync, setPendingScopeSync] = useState<boolean>(() => parsedAround == null);
+  const [flash, setFlash] = useState<{ id: number; seq: number } | null>(null);
   const [jumpTargetId, setJumpTargetId] = useState<number | null>(parsedAround);
   const [mediaDims, setMediaDims] = useState<Record<string, [number, number]>>({});
   const [profilePop, setProfilePop] = useState<{
@@ -96,31 +147,48 @@ export function MomentsPage({
   } | null>(null);
   const [loadedProfile, setLoadedProfile] = useState<ContactProfile | null>(null);
 
+  const flashId = flash?.id ?? null;
   const tz = useMemo(() => getLocalTzOffsetMins(), []);
-  const flashTimerRef = useRef<number | null>(null);
   const pendingJumpYmRef = useRef<string | null>(null);
   const programmaticScrollUntilRef = useRef<number>(0);
+  const initialMemMonthRef = useRef<string | null>(mem?.curMonth ?? null);
+  const restoredRef = useRef<boolean>(Boolean(parsedAround != null || authorParam));
+  const lastScrollTopRef = useRef<number | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const newerAbortRef = useRef<AbortController | null>(null);
+  const jumpTargetIdRef = useRef<number | null>(jumpTargetId);
+  jumpTargetIdRef.current = jumpTargetId;
 
   const clearFlash = useCallback(() => {
-    if (flashTimerRef.current !== null) {
-      window.clearTimeout(flashTimerRef.current);
-      flashTimerRef.current = null;
-    }
-    setFlashId(null);
+    setFlash(null);
   }, []);
 
   const triggerFlash = useCallback((id: number) => {
-    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
-    setFlashId(id);
-    flashTimerRef.current = window.setTimeout(() => {
-      flashTimerRef.current = null;
-      setFlashId(null);
-    }, 2400);
+    setFlash((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const resetNewerSlice = useCallback(() => {
+    newerAbortRef.current?.abort();
+    newerAbortRef.current = null;
+    prependAnchorRef.current = null;
+    setNewerMoments([]);
+    setHasNewerSlice(false);
+    setLoadingNewer(false);
+    setNewerError(false);
   }, []);
 
   useEffect(() => {
+    if (!flash) return;
+    const timer = window.setTimeout(() => {
+      setFlash((cur) => (cur && cur.seq === flash.seq ? null : cur));
+    }, 2400);
+    return () => window.clearTimeout(timer);
+  }, [flash]);
+
+  useEffect(() => {
     return () => {
-      if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+      newerAbortRef.current?.abort();
+      newerAbortRef.current = null;
     };
   }, []);
 
@@ -134,27 +202,60 @@ export function MomentsPage({
   const authorRef = useRef(author);
   authorRef.current = author;
   const prevAuthorParamRef = useRef<string | null>(authorParam);
+  const prevParsedAroundRef = useRef<number | null>(parsedAround);
+  const settledTargetRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (prevAuthorParamRef.current === authorParam) return;
     prevAuthorParamRef.current = authorParam;
     if (authorParam !== authorRef.current) {
       clearFlash();
       pendingJumpYmRef.current = null;
+      settledTargetRef.current = null;
+      resetNewerSlice();
       setAuthor(authorParam);
       setAuthorName(null);
       setJumpBeforeTs(null);
       setJumpTargetId(null);
+      initialMemMonthRef.current = null;
+      setPendingScopeSync(true);
+      restoredRef.current = true;
+      lastScrollTopRef.current = 0;
+      saveScroll(SCROLL_KEY, 0);
+      programmaticScrollUntilRef.current = Date.now() + 400;
+      if (scrRef.current) scrRef.current.scrollTop = 0;
     }
-  }, [authorParam, clearFlash]);
+  }, [authorParam, clearFlash, resetNewerSlice]);
 
-  const settledTargetRef = useRef<number | null>(null);
   useEffect(() => {
+    const prev = prevParsedAroundRef.current;
+    if (prev === parsedAround) return;
+    prevParsedAroundRef.current = parsedAround;
     if (parsedAround != null) {
       settledTargetRef.current = null;
+      pendingJumpYmRef.current = null;
+      clearFlash();
+      resetNewerSlice();
+      setJumpBeforeTs(null);
       setJumpTargetId(parsedAround);
-      triggerFlash(parsedAround);
+      setPendingScopeSync(false);
+    } else if (prev != null) {
+      // Restore main timeline when `around` is removed (browser back or clicking Moments nav).
+      settledTargetRef.current = null;
+      pendingJumpYmRef.current = null;
+      clearFlash();
+      resetNewerSlice();
+      setJumpTargetId(null);
+      setJumpBeforeTs(null);
+      initialMemMonthRef.current = null;
+      setPendingScopeSync(true);
+      restoredRef.current = true;
+      lastScrollTopRef.current = 0;
+      saveScroll(SCROLL_KEY, 0);
+      programmaticScrollUntilRef.current = Date.now() + 400;
+      if (scrRef.current) scrRef.current.scrollTop = 0;
     }
-  }, [parsedAround, triggerFlash]);
+  }, [parsedAround, clearFlash, resetNewerSlice]);
 
   useEffect(() => {
     savePageState<MomentsMemState>('moments:state', {
@@ -173,21 +274,40 @@ export function MomentsPage({
     { staleTimeMs: 60_000 }
   );
 
-  const statsUrl = `/api/moments/stats${qs({ author: author || undefined, tz })}`;
-  const { data: stats } = useQuery<MomentStatsResponse>(
-    statsUrl,
-    (signal) => apiJson<MomentStatsResponse>(statsUrl, { signal }),
-    { staleTimeMs: 30_000, keepPreviousData: true }
-  );
-
   const allStatsUrl = `/api/moments/stats${qs({ tz })}`;
-  const { data: allStats } = useQuery<MomentStatsResponse>(
+  const {
+    data: allStats,
+    loading: allStatsLoading,
+    error: allStatsError,
+    refetch: refetchAllStats,
+  } = useQuery<MomentStatsResponse>(
     allStatsUrl,
     (signal) => apiJson<MomentStatsResponse>(allStatsUrl, { signal }),
     { staleTimeMs: 60_000 }
   );
 
-  const { data: notisData, loading: notisLoading } = useQuery<MomentNotificationPage>(
+  const authorStatsUrl = author ? `/api/moments/stats${qs({ author, tz })}` : null;
+  const { data: authorStatsEntry, refetch: refetchAuthorStats } = useQuery<{
+    url: string;
+    data: MomentStatsResponse;
+  }>(
+    authorStatsUrl ? `moments-author-stats:${authorStatsUrl}` : null,
+    async (signal) => ({
+      url: authorStatsUrl!,
+      data: await apiJson<MomentStatsResponse>(authorStatsUrl!, { signal }),
+    }),
+    { staleTimeMs: 30_000, keepPreviousData: true }
+  );
+
+  const stats = author ? (authorStatsEntry?.data ?? allStats) : allStats;
+  const statsReady = author ? authorStatsEntry?.url === authorStatsUrl : Boolean(allStats);
+
+  const {
+    data: notisData,
+    loading: notisLoading,
+    error: notisError,
+    refetch: refetchNotis,
+  } = useQuery<MomentNotificationPage>(
     stab === 'n' ? '/api/moment-notifications?limit=60' : null,
     (signal) => apiJson<MomentNotificationPage>('/api/moment-notifications?limit=60', { signal }),
     { staleTimeMs: 60_000 }
@@ -197,7 +317,12 @@ export function MomentsPage({
     jumpTargetId != null
       ? `/api/moments${qs({ around: jumpTargetId, author: author || undefined, limit: 21 })}`
       : null;
-  const { data: ctxMoments, error: ctxError } = useQuery<WebMomentRow[]>(
+  const {
+    data: ctxMoments,
+    loading: ctxLoading,
+    error: ctxError,
+    refetch: refetchCtx,
+  } = useQuery<WebMomentRow[]>(
     ctxUrl,
     (signal) => apiJson<WebMomentRow[]>(ctxUrl!, { signal }),
     { staleTimeMs: 15_000 }
@@ -237,7 +362,30 @@ export function MomentsPage({
     getItemKey: (m) => m.id,
   });
 
-  const moments = jumpTargetId != null && ctxMoments ? ctxMoments : feed.items;
+  const moments = useMemo(() => {
+    if (jumpTargetId != null) return ctxMoments ?? [];
+    if (newerMoments.length === 0) return feed.items;
+    const seen = new Set<number>(newerMoments.map((m) => m.id));
+    const rest = feed.items.filter((m) => !seen.has(m.id));
+    return [...newerMoments, ...rest];
+  }, [jumpTargetId, ctxMoments, newerMoments, feed.items]);
+
+  const isCtxPending =
+    jumpTargetId != null && (ctxLoading || (ctxMoments === undefined && !ctxError));
+  const isFeedLoading = jumpTargetId != null ? isCtxPending : feed.loading;
+  const isNotisPending =
+    stab === 'n' && (notisLoading || (notisData === undefined && !notisError));
+
+  const hasMissError = Boolean(
+    (jumpTargetId != null ? ctxError : feed.error) && moments.length === 0
+  );
+
+  // Re-center active toasts whenever the side panel or full-page miss layout changes.
+  useEffect(() => {
+    placeToaster();
+    const timer = window.setTimeout(() => placeToaster(), 360);
+    return () => window.clearTimeout(timer);
+  }, [side, hasMissError]);
 
   const scrollToMomentEl = useCallback((el: HTMLElement, smooth = false) => {
     const sc = scrRef.current;
@@ -254,22 +402,51 @@ export function MomentsPage({
     }
   }, []);
 
+  // Scroll to target moment once rendered, sync month/year bars, and start the 2400ms highlight.
   useLayoutEffect(() => {
     if (jumpTargetId == null || !ctxMoments || !scrRef.current) return;
     if (settledTargetRef.current === jumpTargetId) return;
     const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${jumpTargetId}"]`);
-    if (el) {
-      settledTargetRef.current = jumpTargetId;
-      programmaticScrollUntilRef.current = Date.now() + 260;
-      scrollToMomentEl(el, false);
+    if (!el) return;
+
+    settledTargetRef.current = jumpTargetId;
+    programmaticScrollUntilRef.current = Date.now() + 260;
+    scrollToMomentEl(el, false);
+    triggerFlash(jumpTargetId);
+
+    const targetMoment = ctxMoments.find((m) => m.id === jumpTargetId);
+    const targetYm = targetMoment ? fmtMonthKey(targetMoment.posted_ts) : el.dataset.ym;
+    if (targetYm) {
+      setCurMonth(targetYm);
+      const y = Number(targetYm.slice(0, 4));
+      if (Number.isFinite(y)) setCy(y);
     }
-  }, [jumpTargetId, ctxMoments, scrollToMomentEl]);
+  }, [jumpTargetId, ctxMoments, scrollToMomentEl, triggerFlash]);
+
+  // Preserve viewport position when prepending newer moments above an earlier-month slice.
+  useLayoutEffect(() => {
+    const snap = prependAnchorRef.current;
+    const sc = scrRef.current;
+    if (!snap || !sc) return;
+    prependAnchorRef.current = null;
+    const delta = sc.scrollHeight - snap.scrollHeight;
+    if (delta > 0) {
+      programmaticScrollUntilRef.current = Date.now() + 260;
+      sc.scrollTop = snap.scrollTop + delta;
+    }
+  }, [newerMoments]);
 
   useLayoutEffect(() => {
     const targetYm = pendingJumpYmRef.current;
     if (!targetYm || jumpTargetId != null || feed.loading || !scrRef.current) return;
     const target = feed.items.find((m) => fmtMonthKey(m.posted_ts) <= targetYm);
     if (target) {
+      if (jumpBeforeTs != null && target === feed.items[0]) {
+        pendingJumpYmRef.current = null;
+        programmaticScrollUntilRef.current = Date.now() + 260;
+        scrRef.current.scrollTop = 0;
+        return;
+      }
       const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${target.id}"]`);
       if (el) {
         pendingJumpYmRef.current = null;
@@ -281,20 +458,43 @@ export function MomentsPage({
       programmaticScrollUntilRef.current = Date.now() + 200;
       scrRef.current.scrollTop = 0;
     }
-  }, [feed.items, feed.loading, jumpTargetId, scrollToMomentEl]);
+  }, [feed.items, feed.loading, jumpBeforeTs, jumpTargetId, scrollToMomentEl]);
 
-  const restoredRef = useRef(false);
+  // Restore saved scroll offset only after real moments are rendered in the DOM.
   useLayoutEffect(() => {
-    if (restoredRef.current || jumpTargetId != null || !scrRef.current) return;
+    if (
+      restoredRef.current ||
+      jumpTargetId != null ||
+      isFeedLoading ||
+      moments.length === 0 ||
+      !scrRef.current
+    ) {
+      return;
+    }
     restoredRef.current = true;
-    const y = getSavedScroll('moments:feed');
-    if (y > 0) scrRef.current.scrollTop = y;
-  }, [jumpTargetId]);
+    const y = getSavedScroll(SCROLL_KEY);
+    if (y > 0) {
+      programmaticScrollUntilRef.current = Date.now() + 200;
+      scrRef.current.scrollTop = y;
+      lastScrollTopRef.current = y;
+    }
+  }, [jumpTargetId, isFeedLoading, moments.length]);
+
+  // Persist current scroll position on unmount without clobbering saved offset before restore.
+  useLayoutEffect(() => {
+    const el = scrRef.current;
+    return () => {
+      if (restoredRef.current && jumpTargetIdRef.current == null) {
+        const top = el ? el.scrollTop : lastScrollTopRef.current;
+        if (top != null) saveScroll(SCROLL_KEY, top);
+      }
+    };
+  }, [hasMissError]);
 
   const availableYears = useMemo(() => {
-    const ys = allStats?.years || [];
+    const ys = allStats?.years?.length ? allStats.years : stats?.years || [];
     return ys.length > 0 ? ys : [nowYear];
-  }, [allStats?.years, nowYear]);
+  }, [allStats?.years, stats?.years, nowYear]);
 
   const activeYearsSet = useMemo(() => {
     const ys = stats?.years ?? allStats?.years ?? [];
@@ -309,11 +509,41 @@ export function MomentsPage({
     return keys.length > 0 ? keys[keys.length - 1] : null;
   }, [stats?.months]);
 
+  // Clear initialMemMonthRef only after pendingScopeSync commits to false (StrictMode-safe).
   useEffect(() => {
-    if (availableYears.length > 0 && !availableYears.includes(cy)) {
-      setCy(availableYears[availableYears.length - 1]);
+    if (!pendingScopeSync && initialMemMonthRef.current !== null) {
+      initialMemMonthRef.current = null;
     }
-  }, [availableYears, cy]);
+  }, [pendingScopeSync]);
+
+  // Sync active month and year to the latest active month on initial load and scope switches.
+  useEffect(() => {
+    if (!pendingScopeSync || !statsReady || jumpTargetId != null) return;
+    const savedYm = initialMemMonthRef.current;
+    setPendingScopeSync(false);
+
+    if (savedYm && (stats?.months?.[savedYm] ?? 0) > 0) {
+      setCurMonth(savedYm);
+      const y = Number(savedYm.slice(0, 4));
+      if (Number.isFinite(y)) setCy(y);
+      return;
+    }
+
+    if (latestActiveYm) {
+      setCurMonth(latestActiveYm);
+      const y = Number(latestActiveYm.slice(0, 4));
+      if (Number.isFinite(y)) setCy(y);
+    } else {
+      setCurMonth('');
+    }
+  }, [pendingScopeSync, statsReady, jumpTargetId, stats?.months, latestActiveYm]);
+
+  useEffect(() => {
+    if (!allStats?.years?.length) return;
+    if (!allStats.years.includes(cy)) {
+      setCy(allStats.years[allStats.years.length - 1]);
+    }
+  }, [allStats?.years, cy]);
 
   const activeWhoLabel = useMemo(() => {
     if (!author || author === 'self' || author === 'me') return null;
@@ -334,39 +564,127 @@ export function MomentsPage({
     (handle: string | null, name: string | null) => {
       clearFlash();
       pendingJumpYmRef.current = null;
+      settledTargetRef.current = null;
+      resetNewerSlice();
       setAuthor(handle);
       setAuthorName(name);
       setJumpBeforeTs(null);
       setJumpTargetId(null);
       setProfilePop(null);
+      initialMemMonthRef.current = null;
+      setPendingScopeSync(true);
+      restoredRef.current = true;
+      lastScrollTopRef.current = 0;
+      saveScroll(SCROLL_KEY, 0);
+      prevAuthorParamRef.current = handle;
+      prevParsedAroundRef.current = null;
       navigate(handle ? `/moments${qs({ author: handle })}` : '/moments', { replace: true });
       if (nar) setSide(false);
+      programmaticScrollUntilRef.current = Date.now() + 400;
       if (scrRef.current) scrRef.current.scrollTop = 0;
     },
-    [clearFlash, nar]
+    [clearFlash, nar, resetNewerSlice]
   );
+
+  const returnToLatest = useCallback(() => {
+    clearFlash();
+    pendingJumpYmRef.current = null;
+    settledTargetRef.current = null;
+    resetNewerSlice();
+    setJumpBeforeTs(null);
+    setJumpTargetId(null);
+    if (aroundId) {
+      prevParsedAroundRef.current = null;
+      navigate(author ? `/moments${qs({ author })}` : '/moments', { replace: true });
+    }
+    initialMemMonthRef.current = null;
+    setPendingScopeSync(true);
+    restoredRef.current = true;
+    lastScrollTopRef.current = 0;
+    saveScroll(SCROLL_KEY, 0);
+    programmaticScrollUntilRef.current = Date.now() + 400;
+    if (scrRef.current) scrRef.current.scrollTop = 0;
+  }, [aroundId, author, clearFlash, resetNewerSlice]);
+
+  const loadNewerMoments = useCallback(async () => {
+    if (loadingNewer || jumpTargetId != null || jumpBeforeTs == null || moments.length === 0) {
+      return;
+    }
+    const newest = moments[0];
+    newerAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    newerAbortRef.current = ctrl;
+    setLoadingNewer(true);
+    setNewerError(false);
+
+    try {
+      const rows = await apiJson<WebMomentRow[]>(
+        `/api/moments${qs({
+          author: author || undefined,
+          after_ts: newest.posted_ts,
+          after_id: newest.id,
+          limit: 25,
+        })}`,
+        { signal: ctrl.signal }
+      );
+      if (ctrl.signal.aborted) return;
+      if (rows.length > 0) {
+        if (scrRef.current) {
+          prependAnchorRef.current = {
+            scrollHeight: scrRef.current.scrollHeight,
+            scrollTop: scrRef.current.scrollTop,
+          };
+        }
+        setNewerMoments((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const fresh = rows.filter((m) => !seen.has(m.id));
+          return [...fresh, ...prev];
+        });
+      }
+      if (rows.length < 25) {
+        setHasNewerSlice(false);
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted || isAbortError(err)) return;
+      setNewerError(true);
+    } finally {
+      if (newerAbortRef.current === ctrl) {
+        newerAbortRef.current = null;
+        setLoadingNewer(false);
+      }
+    }
+  }, [author, jumpBeforeTs, jumpTargetId, loadingNewer, moments]);
 
   const handlePickMonth = useCallback(
     (targetYm: string) => {
       clearFlash();
+      restoredRef.current = true;
+      setPendingScopeSync(false);
       setCurMonth(targetYm);
       const y = Number(targetYm.slice(0, 4));
       if (availableYears.includes(y)) setCy(y);
       if (nar) setSide(false);
       if (aroundId) {
+        prevParsedAroundRef.current = null;
         navigate(author ? `/moments${qs({ author })}` : '/moments', { replace: true });
       }
 
       const targetBefore = monthToUnixRange(targetYm).before;
+      const topLoadedYm = moments.length > 0 ? fmtMonthKey(moments[0].posted_ts) : null;
+      const coveredAtTop =
+        jumpBeforeTs == null ||
+        !hasNewerSlice ||
+        (targetBefore != null && targetBefore <= jumpBeforeTs) ||
+        (topLoadedYm != null && targetYm < topLoadedYm);
       const isCovered =
         jumpTargetId == null &&
         !feed.loading &&
-        feed.items.length > 0 &&
-        (jumpBeforeTs == null || (targetBefore != null && targetBefore <= jumpBeforeTs)) &&
-        feed.items.some((m) => fmtMonthKey(m.posted_ts) <= targetYm);
+        moments.length > 0 &&
+        coveredAtTop &&
+        moments.some((m) => fmtMonthKey(m.posted_ts) <= targetYm);
 
       if (isCovered && scrRef.current) {
-        const target = feed.items.find((m) => fmtMonthKey(m.posted_ts) <= targetYm);
+        const target = moments.find((m) => fmtMonthKey(m.posted_ts) <= targetYm);
         if (target) {
           const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${target.id}"]`);
           if (el) {
@@ -378,21 +696,27 @@ export function MomentsPage({
         }
       }
 
+      settledTargetRef.current = null;
       setJumpTargetId(null);
+      resetNewerSlice();
       pendingJumpYmRef.current = targetYm;
-      setJumpBeforeTs(latestActiveYm && targetYm >= latestActiveYm ? null : targetBefore);
+      const nextBeforeTs = latestActiveYm && targetYm >= latestActiveYm ? null : targetBefore;
+      setJumpBeforeTs(nextBeforeTs);
+      setHasNewerSlice(nextBeforeTs != null);
     },
     [
       aroundId,
       author,
       availableYears,
       clearFlash,
-      feed.items,
       feed.loading,
+      hasNewerSlice,
       jumpBeforeTs,
       jumpTargetId,
       latestActiveYm,
+      moments,
       nar,
+      resetNewerSlice,
       scrollToMomentEl,
     ]
   );
@@ -400,15 +724,18 @@ export function MomentsPage({
   const handleScroll = () => {
     const sc = scrRef.current;
     if (!sc) return;
-    saveScroll('moments:feed', sc.scrollTop);
-    if (Date.now() >= programmaticScrollUntilRef.current) {
+    if (jumpTargetId == null) {
+      lastScrollTopRef.current = sc.scrollTop;
+      saveScroll(SCROLL_KEY, sc.scrollTop);
+    }
+    if (!pendingScopeSync && !isFeedLoading && Date.now() >= programmaticScrollUntilRef.current) {
       const top = sc.getBoundingClientRect().top;
       let cur = curMonth;
       for (const el of sc.querySelectorAll<HTMLElement>('[data-ym]')) {
         if (el.getBoundingClientRect().top - top <= 160) cur = el.dataset.ym || cur;
         else break;
       }
-      if (cur !== curMonth) {
+      if (cur && cur !== curMonth) {
         setCurMonth(cur);
         const y = Number(cur.slice(0, 4));
         if (availableYears.includes(y)) setCy(y);
@@ -426,12 +753,14 @@ export function MomentsPage({
     const gallery: LightboxMedia[] = valid.map((it) => {
       const s = (it.blob_sha256 || it.thumb_sha256)!;
       const vid = it.kind === 'video';
+      const coverOnly = vid && !it.blob_sha256;
       const dims = mediaDims[s];
       return {
         sha256: s,
         thumbSha256: it.thumb_sha256,
         kind: vid ? 'video' : 'image',
-        coverOnly: vid && !it.blob_sha256,
+        coverOnly,
+        notice: coverOnly ? '视频未保存，只有封面' : undefined,
         width: it.width ?? dims?.[0] ?? null,
         height: it.height ?? dims?.[1] ?? null,
         senderName: m.author_name,
@@ -441,23 +770,21 @@ export function MomentsPage({
     });
     const picked = gallery[idx];
     if (!picked) return;
-    const imgEl = el.querySelector('img') || el;
+    const mediaEl = el.querySelector('img, video') || el;
     const box = scrRef.current;
     onOpenViewer({
       ...picked,
-      originRect: imgEl.getBoundingClientRect(),
+      originRect: mediaEl.getBoundingClientRect(),
       items: gallery,
       index: idx,
       getThumbRect: (item) => {
-        if (!box) return null;
-        const found = box.querySelector<HTMLElement>(
-          `[data-id="${m.id}"] [data-thumb-sha="${CSS.escape(item.sha256)}"]`
+        const found = thumbIn(
+          box,
+          `[data-id="${m.id}"] [data-thumb-sha]`,
+          (node) => node.dataset.thumbSha === item.sha256
         );
         if (!found) return null;
-        const r = found.getBoundingClientRect();
-        const b = box.getBoundingClientRect();
-        if (r.bottom < b.top || r.top > b.bottom) return null;
-        return r;
+        return (found.querySelector('img, video') || found).getBoundingClientRect();
       },
     });
   };
@@ -473,9 +800,11 @@ export function MomentsPage({
     if (n.moment_id == null) return;
     const targetId = n.moment_id;
     pendingJumpYmRef.current = null;
+    restoredRef.current = true;
+    setPendingScopeSync(false);
     if (nar) setSide(false);
 
-    if (jumpTargetId == null && !author && feed.items.some((m) => m.id === targetId) && scrRef.current) {
+    if (!author && moments.some((m) => m.id === targetId) && scrRef.current) {
       const el = scrRef.current.querySelector<HTMLElement>(`[data-id="${targetId}"]`);
       if (el) {
         const ym = el.dataset.ym;
@@ -491,16 +820,30 @@ export function MomentsPage({
       }
     }
 
-    if (author) {
-      setAuthor(null);
-      setAuthorName(null);
+    if (author || aroundId) {
+      if (author) {
+        setAuthor(null);
+        setAuthorName(null);
+        prevAuthorParamRef.current = null;
+      }
+      if (aroundId) {
+        prevParsedAroundRef.current = null;
+      }
       navigate('/moments', { replace: true });
     }
+    clearFlash();
+    resetNewerSlice();
     setJumpBeforeTs(null);
     settledTargetRef.current = null;
     setJumpTargetId(targetId);
-    triggerFlash(targetId);
   };
+
+  const activeLoadedProfile =
+    loadedProfile &&
+    profilePop &&
+    (!loadedProfile.handle || loadedProfile.handle === profilePop.handle)
+      ? loadedProfile
+      : null;
 
   const personActions: PersonAction[] = useMemo(() => {
     if (!profilePop) return [];
@@ -511,8 +854,8 @@ export function MomentsPage({
         go: () => selectAuthor(profilePop.handle, profilePop.name),
       },
     ];
-    if (loadedProfile?.dm_room_id) {
-      const dm = loadedProfile.dm_room_id;
+    if (activeLoadedProfile?.dm_room_id) {
+      const dm = activeLoadedProfile.dm_room_id;
       acts.push({
         n: '打开会话',
         go: () => {
@@ -522,19 +865,56 @@ export function MomentsPage({
       });
     }
     return acts;
-  }, [profilePop, loadedProfile?.dm_room_id, selectAuthor]);
+  }, [profilePop, activeLoadedProfile?.dm_room_id, selectAuthor]);
 
-  const hasMissError = Boolean(
-    (feed.error || ctxError) && moments.length === 0
-  );
+  const handleRetryPage = useCallback(() => {
+    onRetryLink();
+    if (jumpTargetId != null) {
+      void refetchCtx();
+    } else {
+      void feed.refetch();
+    }
+    void refetchAllStats();
+    if (authorStatsUrl) {
+      void refetchAuthorStats();
+    }
+  }, [
+    onRetryLink,
+    jumpTargetId,
+    refetchCtx,
+    feed.refetch,
+    refetchAllStats,
+    authorStatsUrl,
+    refetchAuthorStats,
+  ]);
+
+  const handleRetryBrowse = useCallback(() => {
+    onRetryLink();
+    void refetchAllStats();
+    if (authorStatsUrl) {
+      void refetchAuthorStats();
+    }
+  }, [onRetryLink, refetchAllStats, authorStatsUrl, refetchAuthorStats]);
+
+  const handleRetryNotis = useCallback(() => {
+    onRetryLink();
+    void refetchNotis();
+  }, [onRetryLink, refetchNotis]);
+
+  const showNewerBar =
+    jumpTargetId == null &&
+    jumpBeforeTs != null &&
+    hasNewerSlice &&
+    !isFeedLoading &&
+    moments.length > 0;
 
   return (
     <Page ref={pageRef} className="solo">
-      <div className={`stage${sideMoved ? ' mv' : ''}`}>
-        <main className={`main hasp${side ? '' : ' off'}`} aria-label="朋友圈">
-          {hasMissError ? (
-            <Status kind="miss" onRetry={onRetryLink} />
-          ) : (
+      {hasMissError ? (
+        <Status kind="miss" onRetry={handleRetryPage} />
+      ) : (
+        <div className={`stage${sideMoved ? ' mv' : ''}`}>
+          <main className={`main hasp${side ? '' : ' off'}`} aria-label="朋友圈">
             <div
               ref={scrRef}
               className="scr flow"
@@ -543,7 +923,29 @@ export function MomentsPage({
               onScroll={handleScroll}
             >
               <div className="feed">
-                {feed.loading && moments.length === 0 ? (
+                {showNewerBar && (
+                  <p className="sys">
+                    {loadingNewer ? (
+                      <span className="spin" role="img" aria-label="正在加载" />
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="lnk"
+                          onClick={() => void loadNewerMoments()}
+                        >
+                          {newerError ? '重试加载更新动态' : '加载更新动态'}
+                        </button>
+                        <span> · </span>
+                        <button type="button" className="lnk" onClick={returnToLatest}>
+                          回到最新
+                        </button>
+                      </>
+                    )}
+                  </p>
+                )}
+
+                {isFeedLoading && moments.length === 0 ? (
                   <Skeleton kind="feed" />
                 ) : moments.length === 0 ? (
                   <div className="empty">
@@ -560,7 +962,9 @@ export function MomentsPage({
                   moments.map((m, idx) => {
                     const prev = moments[idx - 1];
                     const yr = String(new Date(m.posted_ts * 1000).getFullYear());
-                    const prevYr = prev ? String(new Date(prev.posted_ts * 1000).getFullYear()) : null;
+                    const prevYr = prev
+                      ? String(new Date(prev.posted_ts * 1000).getFullYear())
+                      : null;
                     const ym = fmtMonthKey(m.posted_ts);
                     const media = parseJsonSafe<MomentMediaItem[]>(m.media_json, []).filter(
                       (it) => it.blob_sha256 || it.thumb_sha256
@@ -570,14 +974,23 @@ export function MomentsPage({
                       hasLink && media.length === 1 && media[0].kind !== 'video';
                     const displayMedia = isLinkCoverOnly ? [] : media;
                     const one = displayMedia.length === 1;
-                    const gridCls = `n${Math.min(4, displayMedia.length)}`;
+                    const gridCls =
+                      displayMedia.length === 1
+                        ? 'n1'
+                        : displayMedia.length === 2
+                          ? 'n2'
+                          : displayMedia.length === 4
+                            ? 'n4'
+                            : 'n3';
                     const likes = m.like_names || [];
                     const comments = m.comments_resolved || [];
                     const hasSoc = likes.length > 0 || comments.length > 0;
                     const safeLink = safeHttpUrl(m.link_url);
 
                     const openProf = (e: { currentTarget: EventTarget & Element }) => {
-                      setLoadedProfile(null);
+                      setLoadedProfile((prevProf) =>
+                        prevProf?.handle === m.author ? prevProf : null
+                      );
                       setProfilePop({
                         handle: m.author,
                         name: m.author_name,
@@ -588,7 +1001,14 @@ export function MomentsPage({
 
                     return (
                       <Fragment key={m.id}>
-                        {yr !== prevYr && <h2 className="yr">{yr}</h2>}
+                        {yr !== prevYr && (
+                          <h2
+                            className="yr"
+                            style={idx === 0 && showNewerBar ? { marginTop: 6 } : undefined}
+                          >
+                            {yr}
+                          </h2>
+                        )}
                         <article
                           className={`mo${flashId === m.id ? ' fl' : ''}`}
                           data-ym={ym}
@@ -620,6 +1040,8 @@ export function MomentsPage({
                                 {displayMedia.map((it, j) => {
                                   const sha = (it.blob_sha256 || it.thumb_sha256)!;
                                   const isVid = it.kind === 'video';
+                                  const isPlayableVid = isVid && Boolean(it.blob_sha256);
+                                  const isCoverOnlyVid = isVid && !it.blob_sha256;
                                   const rawW = it.width || mediaDims[sha]?.[0];
                                   const rawH = it.height || mediaDims[sha]?.[1];
                                   const hasDims = Boolean(rawW && rawH && rawW > 0 && rawH > 0);
@@ -630,7 +1052,13 @@ export function MomentsPage({
                                       type="button"
                                       className="pic"
                                       data-thumb-sha={sha}
-                                      aria-label={isVid ? '播放视频' : '查看图片'}
+                                      aria-label={
+                                        isCoverOnlyVid
+                                          ? '查看视频封面'
+                                          : isPlayableVid
+                                            ? '播放视频'
+                                            : '查看图片'
+                                      }
                                       style={
                                         one
                                           ? {
@@ -646,27 +1074,54 @@ export function MomentsPage({
                                         openMomentMedia(m, displayMedia, j, e.currentTarget)
                                       }
                                     >
-                                      <img
-                                        src={blobUrl(it.thumb_sha256 || sha, {
-                                          thumb: one ? 800 : 480,
-                                        })}
-                                        alt=""
-                                        loading="lazy"
-                                        onLoad={
-                                          one && !hasDims
-                                            ? (e) => {
-                                                const nw = e.currentTarget.naturalWidth;
-                                                const nh = e.currentTarget.naturalHeight;
-                                                if (nw > 0 && nh > 0) {
-                                                  setMediaDims((prev) =>
-                                                    prev[sha] ? prev : { ...prev, [sha]: [nw, nh] }
-                                                  );
+                                      {isVid && !it.thumb_sha256 && it.blob_sha256 ? (
+                                        <video
+                                          src={blobUrl(it.blob_sha256)}
+                                          preload="metadata"
+                                          muted
+                                          playsInline
+                                          style={VIDEO_THUMB_STYLE}
+                                          onLoadedMetadata={
+                                            one && !hasDims
+                                              ? (e) => {
+                                                  const vw = e.currentTarget.videoWidth;
+                                                  const vh = e.currentTarget.videoHeight;
+                                                  if (vw > 0 && vh > 0) {
+                                                    setMediaDims((prevDims) =>
+                                                      prevDims[sha]
+                                                        ? prevDims
+                                                        : { ...prevDims, [sha]: [vw, vh] }
+                                                    );
+                                                  }
                                                 }
-                                              }
-                                            : undefined
-                                        }
-                                      />
-                                      {isVid && (
+                                              : undefined
+                                          }
+                                        />
+                                      ) : (
+                                        <img
+                                          src={blobUrl(it.thumb_sha256 || sha, {
+                                            thumb: one ? 800 : 480,
+                                          })}
+                                          alt=""
+                                          loading="lazy"
+                                          onLoad={
+                                            one && !hasDims
+                                              ? (e) => {
+                                                  const nw = e.currentTarget.naturalWidth;
+                                                  const nh = e.currentTarget.naturalHeight;
+                                                  if (nw > 0 && nh > 0) {
+                                                    setMediaDims((prevDims) =>
+                                                      prevDims[sha]
+                                                        ? prevDims
+                                                        : { ...prevDims, [sha]: [nw, nh] }
+                                                    );
+                                                  }
+                                                }
+                                              : undefined
+                                          }
+                                        />
+                                      )}
+                                      {isPlayableVid && (
                                         <Surface dark className="play">
                                           <svg
                                             viewBox="0 0 24 24"
@@ -684,25 +1139,33 @@ export function MomentsPage({
                                           </svg>
                                         </Surface>
                                       )}
+                                      {isCoverOnlyVid && (
+                                        <Surface dark className="tagc">
+                                          仅封面
+                                        </Surface>
+                                      )}
                                     </button>
                                   );
                                 })}
                               </div>
                             )}
 
-                            {hasLink && (
-                              <button
-                                type="button"
-                                className="lkc"
-                                onClick={() => {
-                                  if (safeLink) {
+                            {hasLink &&
+                              (safeLink ? (
+                                <button
+                                  type="button"
+                                  className="lkc"
+                                  onClick={() => {
                                     window.open(safeLink, '_blank', 'noopener,noreferrer');
-                                  }
-                                }}
-                              >
-                                <span className="t2">{m.link_title || m.link_url}</span>
-                              </button>
-                            )}
+                                  }}
+                                >
+                                  <span className="t2">{m.link_title || m.link_url}</span>
+                                </button>
+                              ) : (
+                                <div className="lkc" style={{ cursor: 'default' }}>
+                                  <span className="t2">{m.link_title || m.link_url}</span>
+                                </div>
+                              ))}
 
                             <p className="tm">
                               {m.location ? `${m.location} · ` : ''}
@@ -760,179 +1223,202 @@ export function MomentsPage({
                   />
                 )}
 
-                {jumpTargetId != null && (
+                {jumpTargetId != null && !isFeedLoading && moments.length > 0 && (
                   <p className="sys">
-                    <button
-                      type="button"
-                      className="lnk"
-                      onClick={() => {
-                        clearFlash();
-                        setJumpTargetId(null);
-                        if (aroundId) {
-                          navigate(author ? `/moments${qs({ author })}` : '/moments', {
-                            replace: true,
-                          });
-                        }
-                      }}
-                    >
+                    <button type="button" className="lnk" onClick={returnToLatest}>
                       返回完整时间线
                     </button>
                   </p>
                 )}
               </div>
             </div>
-          )}
 
-          <span className="fade" aria-hidden="true" />
-          <div className="fh">
-            <Tabs
-              items={[
-                { v: 'all', n: '全部' },
-                { v: 'me', n: '我发布的' },
-              ]}
-              value={isSelfFilter ? 'me' : 'all'}
-              onPick={(v) => selectAuthor(v === 'me' ? 'self' : null, null)}
-              label="范围"
-            />
-            {activeWhoLabel && (
-              <Button
-                text={`只看${activeWhoLabel}`}
-                after="close"
-                label="显示全部"
-                onPress={() => selectAuthor(null, null)}
-              />
-            )}
-          </div>
-        </main>
-
-        <aside className={`side${side ? '' : ' off'}`} aria-label="浏览、赞与评论">
-          <Surface glass={nar} panel className="side-in">
-            <div className="side-h one">
-              <Tabs
-                items={[
-                  { v: 'b', n: '浏览' },
-                  { v: 'n', n: '赞与评论' },
-                ]}
-                value={stab}
-                onPick={(v) => setStab(v as 'b' | 'n')}
-                label="类型"
-                inline
-                fill
-              />
+            <span className="fade" aria-hidden="true" />
+            <div className="fh">
+              <div
+                onClick={(e) => {
+                  const btn = (e.target as HTMLElement | null)?.closest('button');
+                  const isActiveBtn =
+                    Boolean(btn) &&
+                    (btn!.getAttribute('aria-checked') === 'true' ||
+                      Boolean(btn!.querySelector('[data-glass-highlight]')));
+                  if (!isActiveBtn) return;
+                  if (jumpBeforeTs != null || jumpTargetId != null || (!isSelfFilter && author)) {
+                    selectAuthor(isSelfFilter ? 'self' : null, null);
+                  }
+                }}
+              >
+                <Tabs
+                  items={[
+                    { v: 'all', n: '全部' },
+                    { v: 'me', n: '我发布的' },
+                  ]}
+                  value={isSelfFilter ? 'me' : 'all'}
+                  onPick={(v) => selectAuthor(v === 'me' ? 'self' : null, null)}
+                  label="范围"
+                />
+              </div>
+              {activeWhoLabel && (
+                <Button
+                  text={`只看${activeWhoLabel}`}
+                  after="close"
+                  label="显示全部"
+                  onPress={() => selectAuthor(null, null)}
+                />
+              )}
             </div>
+          </main>
 
-            <div className="scr" tabIndex={0} aria-label="面板内容">
-              {stab === 'b' ? (
+          <aside className={`side${side ? '' : ' off'}`} aria-label="浏览、赞与评论">
+            <Surface glass={nar} panel className="side-in">
+              {stab === 'b' && allStatsLoading && !allStats ? (
+                <div className="scr side-w">
+                  <Skeleton kind="people" />
+                </div>
+              ) : (
                 <>
-                  <div
-                    className="yrs"
-                    style={{
-                      gridTemplateColumns: `repeat(${yearsGridCols(availableYears.length)}, 1fr)`,
-                    }}
-                  >
-                    {availableYears.map((y) => (
-                      <button
-                        key={y}
-                        type="button"
-                        className={`${y === cy ? 'on' : ''}${activeYearsSet.has(y) ? '' : ' nil'}`.trim() || undefined}
-                        aria-pressed={y === cy}
-                        onClick={() => setCy(y)}
-                      >
-                        {y}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="mb">
-                    <MonthBars
-                      months={yearMonths}
-                      active={curMonth}
-                      onPick={handlePickMonth}
-                      unit="条"
+                  <div className="side-h one">
+                    <Tabs
+                      items={[
+                        { v: 'b', n: '浏览' },
+                        { v: 'n', n: '赞与评论' },
+                      ]}
+                      value={stab}
+                      onPick={(v) => setStab(v as 'b' | 'n')}
+                      label="类型"
+                      inline
+                      fill
                     />
                   </div>
 
-                  <h3>发布人</h3>
-                  {publishers.map((p) => {
-                    const on = author === p.handle;
-                    return (
-                      <button
-                        key={p.handle}
-                        type="button"
-                        className="pr"
-                        aria-pressed={on}
-                        onClick={() =>
-                          selectAuthor(on ? null : p.handle, on ? null : p.display_name)
-                        }
-                      >
-                        <Avatar
-                          id={p.handle}
-                          name={p.display_name}
-                          sha256={p.avatar_sha256}
-                          size={36}
-                        />
-                        <span className="grow truncate">{p.display_name}</span>
-                        <span className="mono meta">{p.count}</span>
-                      </button>
-                    );
-                  })}
-                </>
-              ) : notisLoading && !notisData ? (
-                <Skeleton kind="people" />
-              ) : !notisData || notisData.items.length === 0 ? (
-                <p className="empty">暂无赞与评论</p>
-              ) : (
-                notisData.items.map((n, i) => {
-                  const actorName = n.from_nick || n.from_user || '好友';
-                  const isLike = n.notif_type === 1;
-                  return (
-                    <button
-                      key={`${n.id}-${i}`}
-                      type="button"
-                      className="pr tall"
-                      onClick={() => jumpToNotification(n)}
-                    >
-                      <Avatar
-                        id={n.from_user || String(n.id)}
-                        name={actorName}
-                        sha256={n.from_avatar}
-                        size={36}
-                      />
-                      <span className="grow">
-                        <span className="truncate nt">
-                          <b>{actorName}</b> {isLike ? '赞了你' : n.content || '评论了你'}
-                        </span>
-                        <span className="micro">
-                          {fmtFullDateTime(n.ts, { compactThisYear: true })}
-                        </span>
-                      </span>
-                      {n.moment_thumb_sha256 && (
-                        <img
-                          src={blobUrl(n.moment_thumb_sha256, { thumb: 240 })}
-                          alt=""
-                          className="thumb"
-                        />
-                      )}
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </Surface>
-        </aside>
+                  <div className="scr" tabIndex={0} aria-label="面板内容">
+                    {stab === 'b' ? (
+                      allStatsError && !allStats ? (
+                        <div style={SIDE_STATUS_STYLE}>
+                          <Status kind="miss" onRetry={handleRetryBrowse} />
+                        </div>
+                      ) : (
+                        <>
+                          <div
+                            className="yrs"
+                            style={{
+                              gridTemplateColumns: `repeat(${yearsGridCols(availableYears.length)}, 1fr)`,
+                            }}
+                          >
+                            {availableYears.map((y) => (
+                              <button
+                                key={y}
+                                type="button"
+                                className={
+                                  `${y === cy ? 'on' : ''}${activeYearsSet.has(y) ? '' : ' nil'}`.trim() ||
+                                  undefined
+                                }
+                                aria-pressed={y === cy}
+                                onClick={() => setCy(y)}
+                              >
+                                {y}
+                              </button>
+                            ))}
+                          </div>
 
-        <div className="tools">
-          <Button
-            icon="panel"
-            label="浏览、赞与评论"
-            pressed={side}
-            onPress={() => {
-              setSide((v) => !v);
-              setSideMoved(true);
-            }}
-          />
+                          <div className="mb">
+                            <MonthBars
+                              months={yearMonths}
+                              active={curMonth}
+                              onPick={handlePickMonth}
+                              unit="条"
+                            />
+                          </div>
+
+                          <h3>发布人</h3>
+                          {publishers.map((p) => {
+                            const on = author === p.handle;
+                            return (
+                              <button
+                                key={p.handle}
+                                type="button"
+                                className="pr"
+                                aria-pressed={on}
+                                onClick={() =>
+                                  selectAuthor(on ? null : p.handle, on ? null : p.display_name)
+                                }
+                              >
+                                <Avatar
+                                  id={p.handle}
+                                  name={p.display_name}
+                                  sha256={p.avatar_sha256}
+                                  size={36}
+                                />
+                                <span className="grow truncate">{p.display_name}</span>
+                                <span className="mono meta">{p.count}</span>
+                              </button>
+                            );
+                          })}
+                        </>
+                      )
+                    ) : isNotisPending ? (
+                      <Skeleton kind="people" />
+                    ) : notisError && (!notisData || notisData.items.length === 0) ? (
+                      <div style={SIDE_STATUS_STYLE}>
+                        <Status kind="miss" onRetry={handleRetryNotis} />
+                      </div>
+                    ) : !notisData || notisData.items.length === 0 ? (
+                      <p className="empty">暂无赞与评论</p>
+                    ) : (
+                      notisData.items.map((n, i) => {
+                        const actorName = n.from_nick || n.from_user || '好友';
+                        const isLike = n.notif_type === 1;
+                        return (
+                          <button
+                            key={`${n.id}-${i}`}
+                            type="button"
+                            className="pr tall"
+                            onClick={() => jumpToNotification(n)}
+                          >
+                            <Avatar
+                              id={n.from_user || String(n.id)}
+                              name={actorName}
+                              sha256={n.from_avatar}
+                              size={36}
+                            />
+                            <span className="grow">
+                              <span className="truncate nt">
+                                <b>{actorName}</b> {isLike ? '赞了你' : n.content || '评论了你'}
+                              </span>
+                              <span className="micro">
+                                {fmtFullDateTime(n.ts, { compactThisYear: true })}
+                              </span>
+                            </span>
+                            {n.moment_thumb_sha256 && (
+                              <img
+                                src={blobUrl(n.moment_thumb_sha256, { thumb: 240 })}
+                                alt=""
+                                className="thumb"
+                              />
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+            </Surface>
+          </aside>
+
+          <div className="tools">
+            <Button
+              icon="panel"
+              label="浏览、赞与评论"
+              pressed={side}
+              onPress={() => {
+                setSide((v) => !v);
+                setSideMoved(true);
+              }}
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       <Popup
         at={profilePop ? profilePop.at : null}
@@ -942,6 +1428,7 @@ export function MomentsPage({
       >
         {profilePop && (
           <Person
+            key={profilePop.handle}
             handle={profilePop.handle}
             fallbackName={profilePop.name}
             fallbackAvatar={profilePop.avatar}

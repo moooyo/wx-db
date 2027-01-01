@@ -17,6 +17,7 @@ import {
   parseJsonSafe,
   qs,
   stripLinkCardPrefix,
+  subscribeReconnect,
 } from '../../lib/api';
 import { queryClient, useQuery } from '../../lib/query';
 import type {
@@ -31,6 +32,7 @@ import type {
   RoomMemberRow,
   RoomSummary,
   RoomsPageResponse,
+  SolitaireRow,
   WebMessageRow,
   WebMomentMediaItem,
   WebMomentRow,
@@ -222,7 +224,17 @@ export function SearchPreviewPane({
   const [ctxHasNewer, setCtxHasNewer] = useState(true);
   const ctxRowsRef = useRef<WebMessageRow[] | null>(null);
   ctxRowsRef.current = ctxRows;
+  const ctxLoadingMoreRef = useRef(false);
+  const ctxRetryAfterRef = useRef<{ older: number; newer: number }>({ older: 0, newer: 0 });
   const scrolledRef = useRef<{ key: string; group: string } | null>(null);
+
+  useEffect(
+    () =>
+      subscribeReconnect(() => {
+        ctxRetryAfterRef.current = { older: 0, newer: 0 };
+      }),
+    []
+  );
 
   const isMsgOrImg = target?.kind === 'msg' || target?.kind === 'img';
   const msgHit = isMsgOrImg ? target.hit : null;
@@ -280,10 +292,9 @@ export function SearchPreviewPane({
     { staleTimeMs: 60_000 }
   );
 
+  const isGroupRoom = target?.kind === 'room' && target.room.kind === 'group';
   const { data: roomMembers } = useQuery<RoomMemberRow[]>(
-    target?.kind === 'room' && target.room.kind === 'group'
-      ? `/api/rooms/${encodeURIComponent(target.room.room_id)}/members`
-      : null,
+    isGroupRoom ? `/api/rooms/${encodeURIComponent(target.room.room_id)}/members` : null,
     (signal) =>
       apiJson<RoomMemberRow[]>(
         `/api/rooms/${encodeURIComponent(target!.kind === 'room' ? target!.room.room_id : '')}/members`,
@@ -291,6 +302,26 @@ export function SearchPreviewPane({
       ),
     { staleTimeMs: 60_000 }
   );
+
+  const { data: roomSolitaireData } = useQuery<SolitaireRow[] | { items?: SolitaireRow[] }>(
+    isGroupRoom ? `/api/solitaires${qs({ room: target.room.room_id, limit: 1 })}` : null,
+    (signal) =>
+      apiJson<SolitaireRow[] | { items?: SolitaireRow[] }>(
+        `/api/solitaires${qs({
+          room: target!.kind === 'room' ? target!.room.room_id : '',
+          limit: 1,
+        })}`,
+        { signal }
+      ),
+    { staleTimeMs: 60_000 }
+  );
+
+  const latestSolitaire = useMemo(() => {
+    const list = Array.isArray(roomSolitaireData)
+      ? roomSolitaireData
+      : roomSolitaireData?.items || [];
+    return list[0] || null;
+  }, [roomSolitaireData]);
 
   const roomIdForSummary = target?.kind === 'room' ? target.room.room_id : null;
   const { data: roomSummaryResp, loading: roomSummaryLoading } = useQuery<RoomsPageResponse>(
@@ -337,6 +368,7 @@ export function SearchPreviewPane({
   );
 
   useEffect(() => {
+    ctxRetryAfterRef.current = { older: 0, newer: 0 };
     if (!msgHit) {
       setCtxRows(null);
       setCtxSettledMsgId(null);
@@ -360,8 +392,11 @@ export function SearchPreviewPane({
       const sameWindow =
         prev &&
         prev.length === rows.length &&
-        (rows.length === 0 ||
-          (prev[0]?.id === rows[0]?.id && prev[prev.length - 1]?.id === rows[rows.length - 1]?.id));
+        (rows.length === 0
+          ? prev.length === 0
+          : prev[0]?.room_id === rows[0]?.room_id &&
+            prev[0]?.id === rows[0]?.id &&
+            prev[prev.length - 1]?.id === rows[rows.length - 1]?.id);
       if (!sameWindow) {
         setCtxRows(rows);
       }
@@ -374,6 +409,12 @@ export function SearchPreviewPane({
     if (cached) {
       applyCtxRows(Array.isArray(cached) ? cached : []);
       return;
+    }
+
+    // Clear stale rows from a different room/window so the loading skeleton displays immediately.
+    if (hitIdx < 0) {
+      setCtxRows(null);
+      setCtxSettledMsgId(null);
     }
 
     let alive = true;
@@ -399,7 +440,16 @@ export function SearchPreviewPane({
     };
   }, [msgHit?.id, msgHit?.room_id]);
 
-  const hasTargetInCtx = Boolean(msgHit && ctxRows && ctxRows.some((r) => r.id === msgHit.id));
+  const ctxMatchesRoom = Boolean(
+    msgHit &&
+      ctxRows &&
+      (ctxRows.length === 0
+        ? ctxSettledMsgId === msgHit.id
+        : ctxRows[0].room_id === msgHit.room_id)
+  );
+  const hasTargetInCtx = Boolean(
+    ctxMatchesRoom && msgHit && ctxRows && ctxRows.some((r) => r.id === msgHit.id)
+  );
   const scrollKey = target
     ? isMsgOrImg
       ? `${target.id}:${otherImageRefs.length}`
@@ -413,7 +463,7 @@ export function SearchPreviewPane({
     const prev = scrolledRef.current;
     if (prev && prev.key === scrollKey) return;
     if (isMsgOrImg) {
-      if (!ctxRows) return;
+      if (!ctxMatchesRoom || !ctxRows) return;
       if (!hasTargetInCtx && ctxSettledMsgId !== target.hit.id) return;
       const getEl = () => sc.querySelector<HTMLElement>('.cx.on');
       const el = getEl();
@@ -439,6 +489,7 @@ export function SearchPreviewPane({
     scrollKey,
     scrollGroup,
     isMsgOrImg,
+    ctxMatchesRoom,
     ctxRows,
     hasTargetInCtx,
     ctxSettledMsgId,
@@ -448,10 +499,15 @@ export function SearchPreviewPane({
 
   const loadMoreContext = useCallback(
     async (dir: 'older' | 'newer') => {
-      if (!msgHit || !ctxRows || ctxRows.length === 0 || ctxLoadingMore) return;
+      if (!msgHit || !ctxRows || ctxRows.length === 0 || ctxLoadingMore || ctxLoadingMoreRef.current) {
+        return;
+      }
       if (ctxRows[0].room_id !== msgHit.room_id) return;
       if (dir === 'older' && !ctxHasOlder) return;
       if (dir === 'newer' && !ctxHasNewer) return;
+      if (Date.now() < ctxRetryAfterRef.current[dir]) return;
+      const roomId = msgHit.room_id;
+      ctxLoadingMoreRef.current = true;
       setCtxLoadingMore(true);
       const sc = scrRef.current;
       const prevHeight = sc?.scrollHeight ?? 0;
@@ -463,15 +519,16 @@ export function SearchPreviewPane({
             ? { before_ts: edge.sent_ts, before_seq: edge.sort_seq, before_id: edge.id, limit: 20 }
             : { after_ts: edge.sent_ts, after_seq: edge.sort_seq, after_id: edge.id, limit: 20 };
         const more = await apiJson<WebMessageRow[]>(
-          `/api/rooms/${encodeURIComponent(msgHit.room_id)}/messages${qs(params)}`
+          `/api/rooms/${encodeURIComponent(roomId)}/messages${qs(params)}`
         );
+        ctxRetryAfterRef.current[dir] = 0;
         if (!more.length) {
           if (dir === 'older') setCtxHasOlder(false);
           else setCtxHasNewer(false);
           return;
         }
         setCtxRows((prev) => {
-          if (!prev) return prev;
+          if (!prev || prev.length === 0 || prev[0].room_id !== roomId) return prev;
           const seen = new Set(prev.map((r) => r.id));
           const fresh = more.filter((r) => !seen.has(r.id));
           return dir === 'older' ? [...fresh, ...prev] : [...prev, ...fresh];
@@ -481,7 +538,11 @@ export function SearchPreviewPane({
             sc.scrollTop = prevTop + (sc.scrollHeight - prevHeight);
           });
         }
+      } catch {
+        // Back off briefly per direction so offline scrolling stops spamming failed requests.
+        ctxRetryAfterRef.current[dir] = Date.now() + 5_000;
       } finally {
+        ctxLoadingMoreRef.current = false;
         setCtxLoadingMore(false);
       }
     },
@@ -490,9 +551,15 @@ export function SearchPreviewPane({
 
   const handleCtxScroll = () => {
     const sc = scrRef.current;
-    if (!sc || !isMsgOrImg || ctxLoadingMore) return;
-    if (sc.scrollTop < 80 && ctxHasOlder) void loadMoreContext('older');
-    else if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120 && ctxHasNewer) {
+    if (!sc || !isMsgOrImg || ctxLoadingMore || ctxLoadingMoreRef.current) return;
+    const now = Date.now();
+    if (sc.scrollTop < 80 && ctxHasOlder && now >= ctxRetryAfterRef.current.older) {
+      void loadMoreContext('older');
+    } else if (
+      sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120 &&
+      ctxHasNewer &&
+      now >= ctxRetryAfterRef.current.newer
+    ) {
       void loadMoreContext('newer');
     }
   };
@@ -565,25 +632,31 @@ export function SearchPreviewPane({
     const ym = fmtMonthKey(target.entry.occurred_at);
     onOpen = () => navigate(`/ledger${qs({ month: ym, highlight: String(target.entry.id) })}`);
   } else if (target.kind === 'transfer') {
-    headerTitle = target.transfer.counterpart_name || target.transfer.room_title || '转账';
-    headerSub = fmtFullDateTime(target.transfer.begin_ts, { compactThisYear: true });
-    openLabel = target.transfer.room_id ? '打开会话' : '打开账单';
+    const tr = target.transfer;
+    const canOpenChat = Boolean(tr.room_id && tr.message_id);
+    headerTitle = tr.counterpart_name || tr.room_title || '转账';
+    headerSub = fmtFullDateTime(tr.begin_ts, { compactThisYear: true });
+    openLabel = canOpenChat ? '打开会话' : '打开账单';
     onOpen = () => {
-      if (target.transfer.room_id && target.transfer.message_id) {
-        navigate(
-          `/chat/${encodeURIComponent(target.transfer.room_id)}?around=${target.transfer.message_id}`
-        );
+      if (canOpenChat) {
+        navigate(`/chat/${encodeURIComponent(tr.room_id!)}?around=${tr.message_id}`);
       } else {
+        const isRedPacket = tr.kind === 'red_envelope' || Boolean(tr.is_group_split);
+        const base = isRedPacket ? '/ledger/red-packets' : '/ledger/transfers';
         navigate(
-          target.transfer.kind === 'red_envelope' ? '/ledger/red-packets' : '/ledger/transfers'
+          `${base}${qs({
+            month: tr.begin_ts ? fmtMonthKey(tr.begin_ts) : undefined,
+            highlight: tr.transfer_id,
+          })}`
         );
       }
     };
   }
 
-  const visibleCtxRows = ctxRows
-    ? ctxRows.filter((m) => !isSystemMessage(m) || Boolean(getSystemMessageText(m)))
-    : null;
+  const visibleCtxRows =
+    ctxMatchesRoom && ctxRows
+      ? ctxRows.filter((m) => !isSystemMessage(m) || Boolean(getSystemMessageText(m)))
+      : null;
 
   const roomFirstTs = roomSummary?.first_ts || roomContactProfile?.first_ts || null;
   const roomOwnerRow =
@@ -593,6 +666,7 @@ export function SearchPreviewPane({
       : undefined);
   const roomOwnerName = roomOwnerRow?.display_name || roomSummary?.owner || null;
   const roomSignature = roomSummary?.signature || roomContactProfile?.signature || null;
+  const roomSolitaireTitle = latestSolitaire?.title || latestSolitaire?.header || null;
   const artParagraphs = target.kind === 'art' ? extractArticleParagraphs(artDetail?.safe_html) : [];
 
   return (
@@ -795,12 +869,6 @@ export function SearchPreviewPane({
 
           {target.kind === 'person' && (
             <dl className="kv">
-              {personProfile?.nickname && (
-                <>
-                  <dt>昵称</dt>
-                  <dd>{personProfile.nickname}</dd>
-                </>
-              )}
               {(personProfile?.alias_id || target.person.handle) && (
                 <>
                   <dt>微信号</dt>
@@ -843,6 +911,18 @@ export function SearchPreviewPane({
                   <dd>{roomOwnerName}</dd>
                 </>
               )}
+              {target.room.kind === 'group' && roomSummary?.announcement && (
+                <>
+                  <dt>公告</dt>
+                  <dd>{roomSummary.announcement}</dd>
+                </>
+              )}
+              {target.room.kind === 'group' && roomSolitaireTitle && (
+                <>
+                  <dt>群接龙</dt>
+                  <dd>{roomSolitaireTitle}</dd>
+                </>
+              )}
               {target.room.kind === 'group' && roomMembers && roomMembers.length > 0 && (
                 <>
                   <dt>成员</dt>
@@ -855,29 +935,39 @@ export function SearchPreviewPane({
                   </dd>
                 </>
               )}
+              {target.room.kind !== 'group' && roomSignature && (
+                <>
+                  <dt>签名</dt>
+                  <dd>{roomSignature}</dd>
+                </>
+              )}
+              {target.room.kind !== 'group' && !roomFirstTs && roomContactProfile?.alias_id && (
+                <>
+                  <dt>微信号</dt>
+                  <dd>{roomContactProfile.alias_id}</dd>
+                </>
+              )}
               {roomFirstTs && roomFirstTs > 0 ? (
                 <>
                   <dt>最早一条</dt>
                   <dd>{fmtMonthLabel(fmtMonthKey(roomFirstTs))}</dd>
                 </>
-              ) : target.room.kind !== 'group' && !roomSummaryLoading && !roomContactLoading ? (
-                roomSignature ? (
-                  <>
-                    <dt>签名</dt>
-                    <dd>{roomSignature}</dd>
-                  </>
-                ) : roomContactProfile?.alias_id ? (
-                  <>
-                    <dt>微信号</dt>
-                    <dd>{roomContactProfile.alias_id}</dd>
-                  </>
-                ) : (
-                  <>
-                    <dt>最早一条</dt>
-                    <dd>暂无消息</dd>
-                  </>
-                )
+              ) : target.room.kind !== 'group' &&
+                !roomSummaryLoading &&
+                !roomContactLoading &&
+                !roomSignature &&
+                !roomContactProfile?.alias_id ? (
+                <>
+                  <dt>最早一条</dt>
+                  <dd>暂无消息</dd>
+                </>
               ) : null}
+              {roomSummary && roomSummary.message_count > 0 && (
+                <>
+                  <dt>消息</dt>
+                  <dd>{`${roomSummary.message_count.toLocaleString('en-US')} 条`}</dd>
+                </>
+              )}
             </dl>
           )}
 
@@ -905,27 +995,46 @@ export function SearchPreviewPane({
           {target.kind === 'mom' &&
             (() => {
               const media = parseJsonSafe<WebMomentMediaItem[]>(target.moment.media_json, []);
-              const firstSha = media[0]?.blob_sha256 || media[0]?.thumb_sha256 || null;
+              const first = media[0];
+              const isVideo = first?.kind === 'video';
+              const coverOnly = Boolean(isVideo && !first?.blob_sha256);
+              const thumbSha =
+                first?.thumb_sha256 || (isVideo ? null : first?.blob_sha256 || null);
+              const openSha = first?.blob_sha256 || first?.thumb_sha256 || null;
+              const openMomentViewer = (rect: DOMRect) => {
+                if (!openSha) return;
+                onOpenViewer({
+                  sha256: openSha,
+                  thumbSha256: first?.thumb_sha256 || null,
+                  kind: isVideo ? 'video' : 'image',
+                  coverOnly,
+                  senderName: target.moment.author_name,
+                  senderAvatar: target.moment.author_avatar,
+                  sentTs: target.moment.posted_ts,
+                  originRect: rect,
+                });
+              };
               return (
                 <>
-                  {firstSha && (
+                  {thumbSha ? (
                     <img
                       className="pvi"
-                      src={blobUrl(firstSha, { thumb: 800 })}
+                      src={blobUrl(thumbSha, { thumb: 800 })}
                       alt=""
                       style={{ cursor: 'zoom-in' }}
-                      onClick={(e) =>
-                        onOpenViewer({
-                          sha256: media[0]?.blob_sha256 || firstSha,
-                          kind: 'image',
-                          senderName: target.moment.author_name,
-                          senderAvatar: target.moment.author_avatar,
-                          sentTs: target.moment.posted_ts,
-                          originRect: e.currentTarget.getBoundingClientRect(),
-                        })
-                      }
+                      onClick={(e) => openMomentViewer(e.currentTarget.getBoundingClientRect())}
                     />
-                  )}
+                  ) : isVideo && first?.blob_sha256 ? (
+                    <video
+                      className="pvi"
+                      src={blobUrl(first.blob_sha256)}
+                      preload="metadata"
+                      muted
+                      playsInline
+                      style={{ cursor: 'zoom-in', display: 'block' }}
+                      onClick={(e) => openMomentViewer(e.currentTarget.getBoundingClientRect())}
+                    />
+                  ) : null}
                   <div className="pvb">
                     {target.moment.text && (
                       <p style={{ whiteSpace: 'pre-wrap' }}>{target.moment.text}</p>

@@ -80,7 +80,6 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
               focus={inputRef}
               fixed
               fill
-              inputClassName="!pr-11"
             />
             <button
               type="button"

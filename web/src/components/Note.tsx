@@ -83,7 +83,12 @@ export function Note({ kind, id, note: initialNote, tags: initialTags, onSaved, 
         });
         onSavedRef.current?.(payloadNote, nextTags);
         queryClient.invalidate('/api/tags');
-        queryClient.invalidate((k) => k.startsWith('/api/search'));
+        queryClient.invalidate(
+          (k) =>
+            k.startsWith('/api/search') ||
+            k.startsWith('/api/articles/search') ||
+            k.startsWith('/api/moments/search')
+        );
       } catch {
         dirtyRef.current = true;
         fail('没有保存', () => {

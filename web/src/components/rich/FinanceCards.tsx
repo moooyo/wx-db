@@ -47,6 +47,12 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
   const wish =
     (rich?.kind === 'red_packet' && rich.wish) ||
     (isGroupSplit ? '群收款' : '恭喜发财，大吉大利');
+  // Backend stores both red packets and group splits (49/2001) as kind="red_envelope",
+  // which is served under /ledger/red-packets.
+  const dest = `/ledger/red-packets${qs({
+    month: fmtMonthKey(m.sent_ts),
+    highlight: `msg:${m.id}`,
+  })}`;
 
   if (isGroupSplit) {
     const rawStatus = m.transfer_info?.status_text || m.transfer_status || '';
@@ -57,10 +63,6 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
           ? '已发起'
           : '查看';
     const statusCls = statusText === '待收款' ? 'chip warn' : 'chip';
-    const dest = `/ledger/transfers${qs({
-      month: fmtMonthKey(m.sent_ts),
-      highlight: `msg:${m.id}`,
-    })}`;
     return (
       <button type="button" className="rm rm-transfer" onClick={() => navigate(dest)}>
         <span className="row">
@@ -84,10 +86,6 @@ export function RedPacketCard({ message: m }: { message: WebMessageRow }) {
         ? '已发出'
         : '查看'
       : m.transfer_status;
-  const dest = `/ledger/red-packets${qs({
-    month: fmtMonthKey(m.sent_ts),
-    highlight: `msg:${m.id}`,
-  })}`;
 
   return (
     <button type="button" className="rm rm-redpacket" onClick={() => navigate(dest)}>
