@@ -144,6 +144,7 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
   const loadingMoreRef = useRef(false);
   const firstAbortRef = useRef<AbortController | null>(null);
   const moreAbortRef = useRef<AbortController | null>(null);
+  const loadMoreRef = useRef<() => Promise<void>>(() => Promise.resolve());
 
   const executeFirstPage = useCallback(
     async (force: boolean): Promise<TPage | undefined> => {
@@ -268,6 +269,8 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
     const unsubReconnect = subscribeReconnect(() => {
       if (stateRef.current.error) {
         void executeFirstPage(true);
+      } else if (stateRef.current.moreError) {
+        void loadMoreRef.current();
       }
     });
 
@@ -329,6 +332,8 @@ export function useInfiniteQuery<TPage, TItem, TCursor = string>(
       }
     }
   }, [activeKey]);
+
+  loadMoreRef.current = loadMore;
 
   const refetch = useCallback(() => executeFirstPage(true), [executeFirstPage]);
 

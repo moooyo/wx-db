@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { Surface, Tabs, type At, type Item } from '../../glass/ui';
 import {
   apiJson,
@@ -26,6 +26,7 @@ import type {
 } from '../../lib/ui-types';
 import { Avatar, InfiniteSentinel } from '../../components/Common';
 import { Skeleton } from '../../components/Skeleton';
+import { Status } from '../../components/Status';
 
 export type DrawerTab = 'members' | 'image' | 'video' | 'file' | 'link';
 
@@ -40,8 +41,14 @@ export interface RoomMediaDrawerProps {
   nar: boolean;
   isOffline: boolean;
   scrollRef?: RefObject<HTMLDivElement | null>;
+  onRetryLink?: () => void;
   onOpenViewer: (media: LightboxMedia) => void;
-  onOpenProfile: (handle: string, anchor: At) => void;
+  onOpenProfile: (
+    handle: string,
+    anchor: At,
+    fallbackName?: string,
+    knownMember?: boolean
+  ) => void;
   onJumpToMessage: (msgId: number) => void;
 }
 
@@ -59,6 +66,7 @@ export function RoomMediaDrawer({
   nar,
   isOffline,
   scrollRef,
+  onRetryLink,
   onOpenViewer,
   onOpenProfile,
   onJumpToMessage,
@@ -157,7 +165,12 @@ export function RoomMediaDrawer({
 
   const effectiveTab: DrawerTab = !isGroup && tab === 'members' ? 'image' : tab;
 
-  const { data: members, loading: membersLoading } = useQuery<RoomMemberRow[]>(
+  const {
+    data: members,
+    loading: membersLoading,
+    error: membersError,
+    refetch: refetchMembers,
+  } = useQuery<RoomMemberRow[]>(
     effectiveTab === 'members' && isGroup
       ? `/api/rooms/${encodeURIComponent(room.room_id)}/members`
       : null,
@@ -165,7 +178,7 @@ export function RoomMediaDrawer({
       apiJson<RoomMemberRow[]>(`/api/rooms/${encodeURIComponent(room.room_id)}/members`, {
         signal,
       }),
-    { staleTimeMs: 60_000, keepPreviousData: true }
+    { staleTimeMs: 60_000 }
   );
 
   const mediaQueryKey =
@@ -181,15 +194,16 @@ export function RoomMediaDrawer({
   const {
     items: mediaItems,
     loading: mediaLoading,
+    error: mediaError,
     loadingMore: mediaLoadingMore,
     hasMore: mediaHasMore,
     nextCursor: mediaCursor,
     moreError: mediaMoreError,
     loadMore: loadMoreMedia,
+    refetch: refetchMedia,
   } = useInfiniteQuery<RoomMediaPage, RoomMediaItem, string>({
     key: mediaQueryKey,
     enabled: Boolean(mediaQueryKey),
-    keepPreviousData: true,
     fetchPage: (cursor, signal) =>
       apiJson<RoomMediaPage>(
         `/api/rooms/${encodeURIComponent(room.room_id)}/media${qs({
@@ -337,6 +351,26 @@ export function RoomMediaDrawer({
           {effectiveTab === 'members' ? (
             membersLoading && !members?.length ? (
               <Skeleton kind="people" />
+            ) : membersError && !members?.length ? (
+              <div
+                style={
+                  {
+                    position: 'relative',
+                    minHeight: 260,
+                    height: '100%',
+                    '--l': '0px',
+                    '--b': '0px',
+                  } as CSSProperties
+                }
+              >
+                <Status
+                  kind="miss"
+                  onRetry={() => {
+                    onRetryLink?.();
+                    void refetchMembers();
+                  }}
+                />
+              </div>
             ) : !members?.length ? (
               <p className="empty">{EMPTY_LABELS.members}</p>
             ) : (
@@ -347,7 +381,12 @@ export function RoomMediaDrawer({
                   className="pr"
                   onClick={(e) => {
                     const r = e.currentTarget.getBoundingClientRect();
-                    onOpenProfile(m.member_id, { x: r.left, y: r.top, w: r.width, h: r.height });
+                    onOpenProfile(
+                      m.member_id,
+                      { x: r.left, y: r.top, w: r.width, h: r.height },
+                      m.display_name,
+                      true
+                    );
                   }}
                 >
                   <Avatar
@@ -368,6 +407,30 @@ export function RoomMediaDrawer({
             )
           ) : mediaLoading && mediaItems.length === 0 ? (
             <Skeleton kind="people" />
+          ) : mediaError && mediaItems.length === 0 ? (
+            <div
+              style={
+                {
+                  position: 'relative',
+                  minHeight: 260,
+                  height: '100%',
+                  '--l': '0px',
+                  '--b': '0px',
+                } as CSSProperties
+              }
+            >
+              <Status
+                kind="miss"
+                onRetry={() => {
+                  onRetryLink?.();
+                  void refetchMedia();
+                  if (effectiveTab === 'image') void imgQ.refetch();
+                  else if (effectiveTab === 'video') void vidQ.refetch();
+                  else if (effectiveTab === 'file') void fileQ.refetch();
+                  else if (effectiveTab === 'link') void linkQ.refetch();
+                }}
+              />
+            </div>
           ) : mediaItems.length === 0 ? (
             <p className="empty">{EMPTY_LABELS[effectiveTab]}</p>
           ) : effectiveTab === 'image' || effectiveTab === 'video' ? (

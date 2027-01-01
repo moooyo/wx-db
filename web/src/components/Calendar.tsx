@@ -84,22 +84,32 @@ export function Calendar({
 
   const canPickMonth = (ym: string) => (isRange ? ym in byMonth : Boolean(byMonth[ym]));
 
+  const hasRange = Boolean(from || to);
+
   const defaultYm = useMemo(() => {
     if (isRange && (to || from)) return (to || from).slice(0, 7);
     if (month && /^\d{4}-\d{2}$/.test(month)) return month;
+    if (isRange) {
+      if (nowYm in byMonth) return nowYm;
+      const pastOrNow = months
+        .map((m) => m.key)
+        .filter((k) => /^\d{4}-\d{2}$/.test(k) && k <= nowYm)
+        .sort();
+      return pastOrNow[pastOrNow.length - 1] || nowYm;
+    }
     const activeMonths = months
-      .filter((m) => (isRange ? true : m.value > 0))
+      .filter((m) => m.value > 0)
       .map((m) => m.key)
       .sort();
     return activeMonths[activeMonths.length - 1] || nowYm;
-  }, [isRange, from, to, month, months, nowYm]);
+  }, [isRange, from, to, month, months, byMonth, nowYm]);
 
   const [cm, setCm] = useState<string>(defaultYm);
 
-  // Sync displayed month when caller changes target month (e.g. room switched)
+  // Sync displayed month when caller changes target month (e.g. room switched) or clears range.
   useEffect(() => {
     setCm(defaultYm);
-  }, [defaultYm]);
+  }, [defaultYm, hasRange]);
 
   const cy = cm.slice(0, 4);
   const cyNum = Number(cy);
@@ -116,12 +126,14 @@ export function Calendar({
       .map((m) => m.key)
       .filter((k) => k.slice(0, 4) === y && canPickMonth(k))
       .sort();
-    if (canPickMonth(same)) {
+    const nonFuture = isRange ? candidates.filter((k) => k <= nowYm) : candidates;
+    const preferred = nonFuture.length > 0 ? nonFuture : candidates;
+    if (canPickMonth(same) && (!isRange || same <= nowYm || nonFuture.length === 0)) {
       setCm(same);
-    } else if (candidates.length > 0) {
-      setCm(candidates[candidates.length - 1]);
+    } else if (preferred.length > 0) {
+      setCm(preferred[preferred.length - 1]);
     } else {
-      setCm(`${y}-12`);
+      setCm(isRange && y === nowYm.slice(0, 4) ? nowYm : `${y}-12`);
     }
   };
 

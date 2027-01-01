@@ -1,5 +1,13 @@
-import { useRef, useState } from 'react';
-import { blobUrl, extractUrlHost, fmtBytes, safeHttpUrl } from '../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { Surface } from '../glass/ui';
+import {
+  blobUrl,
+  extractUrlHost,
+  fmtBytes,
+  fmtDuration,
+  isPlayableVideo,
+  safeHttpUrl,
+} from '../lib/api';
 import type { AttachmentRow, ForwardItem, LightboxMedia } from '../lib/ui-types';
 
 interface ForwardFrame {
@@ -34,6 +42,11 @@ export function ForwardContent({
   const [minHeight, setMinHeight] = useState(0);
   const wrapRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    setStack([{ title: title || '合并转发', items: items || [] }]);
+    setMinHeight(0);
+  }, [messageId, title, items]);
+
   const current = stack[stack.length - 1] || { title: '合并转发', items: [] };
   const depth = stack.length;
 
@@ -51,22 +64,44 @@ export function ForwardContent({
     });
   };
 
+  const matchesDataId = (raw: string | null | undefined, target: string): boolean => {
+    if (!raw) return false;
+    const s = raw.toLowerCase();
+    if (s === target || s === `fwd_${target}` || s.endsWith(`_${target}`)) {
+      return true;
+    }
+    const dot = s.lastIndexOf('.');
+    if (dot > 0) {
+      const stem = s.slice(0, dot);
+      if (stem === target || stem === `fwd_${target}` || stem.endsWith(`_${target}`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const findItemAtt = (it: ForwardItem): AttachmentRow | null => {
     if (!attachments.length || !it.dataid) return null;
-    const target = String(it.dataid).toLowerCase();
+    const target = String(it.dataid).trim().toLowerCase();
+    if (!target) return null;
     return (
-      attachments.find((a) => {
-        const slot = (a.slot || '').toLowerCase();
-        return slot === `fwd_${target}` || slot === target || slot.endsWith(`_${target}`);
-      }) || null
+      attachments.find(
+        (a) => matchesDataId(a.slot, target) || matchesDataId(a.filename, target)
+      ) || null
     );
   };
 
   const matchedSlots = new Set<string>();
-  current.items.forEach((it) => {
-    const a = findItemAtt(it);
-    if (a?.slot) matchedSlots.add(a.slot);
-  });
+  const collectMatchedSlots = (list: ForwardItem[]) => {
+    for (const it of list) {
+      const a = findItemAtt(it);
+      if (a?.slot) matchedSlots.add(a.slot);
+      if (Array.isArray(it.items) && it.items.length > 0) {
+        collectMatchedSlots(it.items);
+      }
+    }
+  };
+  collectMatchedSlots(current.items);
 
   const extraMedia =
     depth === 1
@@ -100,7 +135,35 @@ export function ForwardContent({
         const safeUrl = safeHttpUrl(it.url);
         const att = findItemAtt(it);
         const imgSha = att?.blob_sha256 || att?.thumb_sha256;
+        const isVideoAtt = Boolean(att && att.role === 'video');
+        const videoUnavailable = Boolean(
+          isVideoAtt && (att!.blob_status === 'missing' || att!.blob_status === 'purged')
+        );
+        const videoPlayable = isVideoAtt && !videoUnavailable && isPlayableVideo(att);
+        const videoDistinctThumb =
+          isVideoAtt && att!.thumb_sha256 && (!videoUnavailable || att!.thumb_sha256 !== att!.blob_sha256)
+            ? att!.thumb_sha256
+            : null;
+        const videoPoster = isVideoAtt
+          ? videoDistinctThumb || (!videoPlayable && !videoUnavailable ? att!.blob_sha256 : null)
+          : null;
+        const videoOpenSha = isVideoAtt
+          ? videoPlayable
+            ? att!.blob_sha256
+            : videoPoster
+          : null;
         const isLink = Boolean(safeUrl || it.datatype === '5' || (it.title && it.desc));
+        const attFilenameMatchesDataId = Boolean(
+          att?.filename &&
+            it.dataid &&
+            att.filename.toLowerCase() === String(it.dataid).trim().toLowerCase()
+        );
+        const fileLabel =
+          it.title ||
+          (!attFilenameMatchesDataId && att?.filename ? att.filename : '') ||
+          it.text ||
+          att?.filename ||
+          '[文件]';
 
         return (
           <div key={i} className="fwd-row">
@@ -136,27 +199,86 @@ export function ForwardContent({
               <button
                 type="button"
                 className="pic"
+                aria-label="查看图片"
                 style={{ width: 160, marginTop: 4 }}
                 onClick={(e) =>
                   onOpenViewer?.({
                     sha256: imgSha,
+                    thumbSha256: att.thumb_sha256,
                     kind: 'image',
+                    width: att.width,
+                    height: att.height,
                     roomId,
                     messageId,
                     originRect: e.currentTarget.getBoundingClientRect(),
                   })
                 }
               >
-                <img src={blobUrl(imgSha, { thumb: 480 })} alt="" loading="lazy" />
+                <img src={blobUrl(att.thumb_sha256 || imgSha, { thumb: 480 })} alt="" loading="lazy" />
+              </button>
+            ) : att && att.role === 'video' && videoOpenSha ? (
+              <button
+                type="button"
+                className="pic"
+                aria-label={videoPlayable ? '播放视频' : '查看视频封面'}
+                style={{
+                  width: 180,
+                  aspectRatio:
+                    att.width && att.height && att.width > 0 && att.height > 0
+                      ? String(att.width / att.height)
+                      : '16 / 10',
+                  marginTop: 4,
+                }}
+                onClick={(e) =>
+                  onOpenViewer?.({
+                    sha256: videoOpenSha,
+                    thumbSha256: att.thumb_sha256,
+                    kind: 'video',
+                    coverOnly: !videoPlayable,
+                    notice: videoPlayable ? undefined : '视频未保存，只有封面',
+                    durationMs: att.duration_ms,
+                    width: att.width,
+                    height: att.height,
+                    roomId,
+                    messageId,
+                    originRect: e.currentTarget.getBoundingClientRect(),
+                  })
+                }
+              >
+                {videoPoster ? (
+                  <img src={blobUrl(videoPoster, { thumb: 480 })} alt="" loading="lazy" />
+                ) : (
+                  <div style={{ width: '100%', height: '100%', background: '#1D1D1F' }} />
+                )}
+                {videoPlayable && (
+                  <Surface dark className="play">
+                    <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+                      <path
+                        fill="currentColor"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinejoin="round"
+                        d="M9.200 6.800v10.400l8-5.200Z"
+                      />
+                    </svg>
+                  </Surface>
+                )}
+                <Surface dark className="tagc">
+                  {videoPlayable
+                    ? att.duration_ms
+                      ? fmtDuration(att.duration_ms)
+                      : '视频'
+                    : '仅封面'}
+                </Surface>
               </button>
             ) : att && att.role === 'file' && att.blob_sha256 ? (
               <a
                 className="fwd-nested"
                 href={blobUrl(att.blob_sha256, { raw: true })}
-                download={att.filename || 'file'}
+                download={fileLabel || 'file'}
                 style={{ fontWeight: 500 }}
               >
-                <span className="grow truncate">{att.filename || it.text || '[文件]'}</span>
+                <span className="grow truncate">{fileLabel}</span>
                 {att.bytes != null && <span className="micro mono">{fmtBytes(att.bytes)}</span>}
               </a>
             ) : (
@@ -173,15 +295,33 @@ export function ForwardContent({
           </div>
           <div className="media-grid">
             {extraMedia.map((a, idx) => {
-              const sha = a.blob_sha256 || a.thumb_sha256;
-              if (!sha) return null;
+              const isVid = a.role === 'video';
+              const unavailable = a.blob_status === 'missing' || a.blob_status === 'purged';
+              const playable = isVid && !unavailable && isPlayableVideo(a);
+              const distinctThumb =
+                a.thumb_sha256 && (!unavailable || a.thumb_sha256 !== a.blob_sha256)
+                  ? a.thumb_sha256
+                  : null;
+              const posterSha = isVid
+                ? distinctThumb || (!playable && !unavailable ? a.blob_sha256 : null)
+                : unavailable
+                  ? distinctThumb
+                  : a.thumb_sha256 || a.blob_sha256;
+              const openSha = isVid
+                ? playable
+                  ? a.blob_sha256
+                  : posterSha
+                : unavailable
+                  ? distinctThumb
+                  : a.blob_sha256 || a.thumb_sha256;
+              if (!openSha) return null;
               if (a.role === 'file') {
                 return (
                   <a
                     key={a.slot || idx}
                     className="fwd-nested"
                     style={{ gridColumn: '1 / -1', fontWeight: 500 }}
-                    href={blobUrl(sha, { raw: true })}
+                    href={blobUrl(openSha, { raw: true })}
                     download={a.filename || 'file'}
                   >
                     <span className="grow truncate">{a.filename || '文件'}</span>
@@ -193,18 +333,33 @@ export function ForwardContent({
                   key={a.slot || idx}
                   type="button"
                   className="media-thumb"
+                  aria-label={isVid ? (playable ? '播放视频' : '查看视频封面') : '查看图片'}
                   onClick={(e) =>
                     onOpenViewer?.({
-                      sha256: sha,
+                      sha256: openSha,
                       thumbSha256: a.thumb_sha256,
-                      kind: a.role === 'video' ? 'video' : 'image',
+                      kind: isVid ? 'video' : 'image',
+                      coverOnly: isVid ? !playable : undefined,
+                      notice: isVid && !playable ? '视频未保存，只有封面' : undefined,
+                      durationMs: a.duration_ms,
+                      width: a.width,
+                      height: a.height,
                       roomId,
                       messageId,
                       originRect: e.currentTarget.getBoundingClientRect(),
                     })
                   }
                 >
-                  <img src={blobUrl(a.thumb_sha256 || sha, { thumb: 240 })} alt="" loading="lazy" />
+                  {posterSha ? (
+                    <img src={blobUrl(posterSha, { thumb: 240 })} alt="" loading="lazy" />
+                  ) : (
+                    <div style={{ width: '100%', height: '100%', background: '#1D1D1F' }} />
+                  )}
+                  {isVid && (
+                    <span className="media-thumb-badge">
+                      {playable ? (a.duration_ms ? fmtDuration(a.duration_ms) : '视频') : '仅封面'}
+                    </span>
+                  )}
                 </button>
               );
             })}

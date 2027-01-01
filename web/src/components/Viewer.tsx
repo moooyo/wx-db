@@ -39,7 +39,51 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
   );
   const startIdx = Math.max(0, Math.min(list.length - 1, media.index ?? 0));
 
+  const [prevMedia, setPrevMedia] = useState(media);
   const [idx, setIdx] = useState(startIdx);
+  const [hasStepped, setHasStepped] = useState(false);
+
+  // Sync displayed index when `media` updates asynchronously (e.g. Chat room gallery enrichment),
+  // preserving the item the user stepped to if still present in the updated list.
+  if (media !== prevMedia) {
+    setPrevMedia(media);
+    const prevList =
+      prevMedia.items && prevMedia.items.length > 0 ? prevMedia.items : [prevMedia];
+    const prevCur = prevList[Math.max(0, Math.min(prevList.length - 1, idx))] || prevMedia;
+
+    const findInList = (target: LightboxMedia): number => {
+      if (target.messageId != null) {
+        const exact = list.findIndex(
+          (it) =>
+            it.sha256 === target.sha256 &&
+            it.kind === target.kind &&
+            it.messageId === target.messageId
+        );
+        if (exact >= 0) return exact;
+      }
+      return list.findIndex((it) => it.sha256 === target.sha256 && it.kind === target.kind);
+    };
+
+    let nextIdx = startIdx;
+    if (hasStepped) {
+      const matched = findInList(prevCur);
+      if (matched >= 0) {
+        nextIdx = matched;
+      } else {
+        setHasStepped(false);
+      }
+    } else if (media.index == null) {
+      const matched = findInList(prevCur);
+      if (matched >= 0) {
+        nextIdx = matched;
+      }
+    }
+    if (nextIdx !== idx) {
+      setIdx(nextIdx);
+    }
+  }
+
+  const safeIdx = Math.max(0, Math.min(list.length - 1, idx));
   const [zoomed, setZoomed] = useState(false);
   const [liveOn, setLiveOn] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -55,6 +99,9 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
   const mediaRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
+  const didAnimateOpenRef = useRef(false);
+  const originRectRef = useRef(media.originRect);
+  const unmountedRef = useRef(false);
   const T = useRef({ z: 1, x: 0, y: 0, r: 0 });
   const dragRef = useRef<{
     x: number;
@@ -69,7 +116,8 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
   const heldAtRef = useRef(0);
   const closingRef = useRef(false);
 
-  const cur = list[idx] || media;
+  const cur = list[safeIdx] || media;
+  const curItemKey = `${cur.kind}:${cur.messageId ?? ''}:${cur.sha256}`;
   const isVideo = cur.kind === 'video';
   const isCoverOnly = isVideo && Boolean(cur.coverOnly);
   const isPlayableVid = isVideo && !isCoverOnly;
@@ -114,23 +162,38 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
   useEffect(() => {
     if (list.length < 2) return;
     const neighbors = [
-      list[(idx - 1 + list.length) % list.length],
-      list[(idx + 1) % list.length],
+      list[(safeIdx - 1 + list.length) % list.length],
+      list[(safeIdx + 1) % list.length],
     ];
     for (const item of neighbors) {
       if (!item || item.kind === 'video') continue;
       const pre = new Image();
       pre.src = blobUrl(item.sha256, { thumb: 800 });
     }
-  }, [idx, list]);
+  }, [safeIdx, list]);
 
-  // Reset video duration when item changes.
+  // Reset playback and live-photo state only when the displayed media item actually changes.
+  // Keep `playing` false until real `<video>` events confirm playback has started.
   useEffect(() => {
     setCurTime(0);
     setDuration((cur.durationMs || 0) / 1000);
     setLiveOn(false);
-    setPlaying(isPlayableVid);
-  }, [idx, cur.sha256, cur.durationMs, isPlayableVid]);
+    setPlaying(false);
+  }, [curItemKey]);
+
+  // Populate initial duration if async gallery enrichment supplies it for the current item.
+  useEffect(() => {
+    if (cur.durationMs && cur.durationMs > 0) {
+      setDuration((prev) => (prev > 0 ? prev : cur.durationMs! / 1000));
+    }
+  }, [cur.durationMs]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   const fitScale = useCallback(() => {
     const m = mediaRef.current;
@@ -187,14 +250,23 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
     };
   }, []);
 
-  // Entry animation & focus management.
+  // Entry animation & focus management (guarded for React 19 StrictMode and async media updates).
   useEffect(() => {
-    prevFocusRef.current = document.activeElement as HTMLElement | null;
     const root = rootRef.current;
     const bg = bgRef.current;
     const m = mediaRef.current;
     if (!root || !bg || !m) return;
-    root.focus({ preventScroll: true });
+
+    const active = document.activeElement as HTMLElement | null;
+    if (!prevFocusRef.current && active && !root.contains(active)) {
+      prevFocusRef.current = active;
+    }
+    if (!root.contains(document.activeElement)) {
+      root.focus({ preventScroll: true });
+    }
+
+    if (didAnimateOpenRef.current) return;
+    didAnimateOpenRef.current = true;
 
     const calm = prefersReducedMotion();
     if (!calm) {
@@ -207,7 +279,7 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
           easing: 'ease-out',
         })
       );
-      const fromRect = media.originRect;
+      const fromRect = originRectRef.current;
       m.animate(
         fromRect
           ? [rectToKeyframe(fromRect), { transform: 'none', clipPath: 'inset(0px round 10px)' }]
@@ -225,7 +297,7 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
         { duration: 260, delay: 340, fill: 'backwards' }
       );
     }
-  }, [media.originRect, rectToKeyframe]);
+  }, [rectToKeyframe]);
 
   const zoom = useCallback(
     (nextZ: number, clientPt: { clientX: number; clientY: number } | null, ms: number) => {
@@ -304,6 +376,7 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
 
     const prevFocus = prevFocusRef.current;
     window.setTimeout(() => {
+      if (unmountedRef.current) return;
       onClose();
       if (prevFocus && prevFocus.isConnected) {
         prevFocus.focus({ preventScroll: true });
@@ -320,7 +393,12 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
       if (bgRef.current) bgRef.current.style.opacity = '';
       setZoomed(false);
       setLiveOn(false);
-      setIdx((prev) => (prev + delta + list.length) % list.length);
+      setPlaying(false);
+      setHasStepped(true);
+      setIdx((prev) => {
+        const base = Math.max(0, Math.min(list.length - 1, prev));
+        return (base + delta + list.length) % list.length;
+      });
       if (!prefersReducedMotion()) {
         requestAnimationFrame(() => {
           mediaRef.current?.animate(
@@ -341,7 +419,12 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
     if (!v || !isPlayableVid) return;
     if (v.paused) {
       if (v.ended) v.currentTime = 0;
-      void v.play().catch(() => {});
+      const playPromise = v.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        void playPromise.catch(() => {
+          setPlaying(false);
+        });
+      }
     } else {
       v.pause();
     }
@@ -452,11 +535,36 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const k = e.key;
+    // Allow global Cmd/Ctrl+K shortcut to bubble to window.
+    if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'k') {
+      return;
+    }
     const target = e.target as HTMLElement;
     e.stopPropagation();
     if (k === 'Escape') {
       e.preventDefault();
       close();
+      return;
+    }
+    if (k === 'Tab' && rootRef.current) {
+      const focusables = Array.from(
+        rootRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter(
+        (el) =>
+          el.offsetWidth > 0 &&
+          el.tabIndex >= 0 &&
+          !el.closest('[aria-hidden="true"], [inert]')
+      );
+      const a = focusables.indexOf(document.activeElement as HTMLElement);
+      if (
+        focusables.length > 0 &&
+        ((e.shiftKey && a <= 0) || (!e.shiftKey && a === focusables.length - 1))
+      ) {
+        e.preventDefault();
+        focusables[e.shiftKey ? focusables.length - 1 : 0].focus();
+      }
       return;
     }
     if (target.tagName === 'INPUT') return;
@@ -474,18 +582,6 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
       zoom(T.current.z / 1.3, null, 200);
     } else if (!isVideo && k === '0') {
       zoom(1, null, 260);
-    } else if (k === 'Tab' && rootRef.current) {
-      const focusables = Array.from(
-        rootRef.current.querySelectorAll<HTMLElement>('button,input')
-      ).filter((el) => el.offsetWidth > 0);
-      const a = focusables.indexOf(document.activeElement as HTMLElement);
-      if (
-        focusables.length > 0 &&
-        ((e.shiftKey && a <= 0) || (!e.shiftKey && a === focusables.length - 1))
-      ) {
-        e.preventDefault();
-        focusables[e.shiftKey ? focusables.length - 1 : 0].focus();
-      }
     }
   };
 
@@ -540,7 +636,7 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
       >
         {isPlayableVid ? (
           <video
-            key={cur.sha256}
+            key={curItemKey}
             ref={videoRef}
             src={blobUrl(cur.sha256)}
             poster={thumbSrc || undefined}
@@ -567,6 +663,7 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
                   [cur.sha256]: v.videoWidth / v.videoHeight,
                 }));
               }
+              setPlaying(!v.paused && !v.ended);
             }}
           />
         ) : (
@@ -624,7 +721,16 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
 
         {isPlayableVid && (
           <>
-            <div className={`lb-big${playing ? ' hide' : ''}`} aria-hidden="true">
+            <div
+              className={`lb-big${playing ? ' hide' : ''}`}
+              aria-hidden="true"
+              inert
+              ref={(el) => {
+                el?.querySelectorAll<HTMLElement>('button').forEach((b) => {
+                  b.tabIndex = -1;
+                });
+              }}
+            >
               <Button size="xl" icon="play" label="播放" />
             </div>
             <div className="lb-play">
@@ -707,7 +813,7 @@ export function Viewer({ media, onClose, onLocate }: ViewerProps) {
           </div>
           <div className="lb-cnt lb-ui">
             <Surface className="cnt">
-              {idx + 1} / {list.length}
+              {safeIdx + 1} / {list.length}
             </Surface>
           </div>
         </>

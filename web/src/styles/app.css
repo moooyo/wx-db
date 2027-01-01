@@ -225,7 +225,7 @@ p.sys{padding:10px 0}
 /* Shared surface for rich message cards */
 .rm{display:flex;max-width:100%;border:0;border-radius:16px;background:var(--bub);color:inherit;text-align:left}
 button.rm:enabled{cursor:pointer}
-button.rm:enabled:hover{filter:brightness(.975)}
+:is(button.rm:enabled,a.rm):hover{filter:brightness(.975)}
 .rm b{font-weight:600;color:var(--ink)}
 .rm .t2{line-height:1.45}
 .rm .meta.t2{margin-top:4px}
@@ -627,6 +627,7 @@ button.job:hover{background:var(--fill-2)}
 .login .blank>div{max-width:320px}
 .logo{display:block;width:72px;height:72px;margin:0 auto 18px}
 .tk{position:relative;margin:26px 0 12px}
+.tk input{padding-right:42px}
 .tk input::-webkit-credentials-auto-fill-button,.tk input::-webkit-contacts-auto-fill-button{visibility:hidden;pointer-events:none;position:absolute;right:0}
 .tk .icon-btn{position:absolute;right:7px;top:7px;color:var(--subtle)}
 .login .err{min-height:22px;margin-top:14px;color:var(--danger)}

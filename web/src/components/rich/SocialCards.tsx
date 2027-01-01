@@ -203,7 +203,7 @@ export function ContactCard({
   onOpenProfile,
 }: {
   message: WebMessageRow;
-  onOpenProfile?: (handle: string, anchor: At) => void;
+  onOpenProfile?: (handle: string, anchor: At, fallbackName?: string, knownMember?: boolean) => void;
 }) {
   const rich = m.rich || null;
   const isWecom = m.msg_type === 66 || m.msg_type === 67;
@@ -237,7 +237,12 @@ export function ContactCard({
         className="rm rm-contact"
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
-          onOpenProfile(username, { x: r.left, y: r.top, w: r.width, h: r.height });
+          onOpenProfile(
+            username,
+            { x: r.left, y: r.top, w: r.width, h: r.height },
+            cleanName,
+            false
+          );
         }}
       >
         {inner}
@@ -350,12 +355,11 @@ export function GiftCard({ message: m }: { message: WebMessageRow }) {
         </span>
         <span className="grow">
           <b className="mny g">{clean}</b>
-          <span className="meta truncate">微信礼物</span>
         </span>
       </span>
       <span className="rm-foot">
-        <span>{m.outgoing ? '送出' : '收到'}</span>
-        <span className="chip">已收下</span>
+        <span>微信礼物</span>
+        <span className="chip">{m.outgoing ? '已送出' : '已收到'}</span>
       </span>
     </button>
   );

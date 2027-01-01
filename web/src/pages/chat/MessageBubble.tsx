@@ -1,4 +1,4 @@
-import { useMemo, useRef, type PointerEvent } from 'react';
+import { useEffect, useMemo, useRef, type PointerEvent } from 'react';
 import { MoreButton, type At } from '../../glass/ui';
 import { fmtTime, parseJsonSafe } from '../../lib/api';
 import type {
@@ -20,7 +20,12 @@ export interface MessageBubbleProps {
   isOcrOpen: boolean;
   onToggleOcr: (key: string) => void;
   onOpenViewer: (media: LightboxMedia) => void;
-  onOpenProfile: (handle: string, anchor: At) => void;
+  onOpenProfile: (
+    handle: string,
+    anchor: At,
+    fallbackName?: string,
+    knownMember?: boolean
+  ) => void;
   onOpenRoomProfile?: (anchor: At) => void;
   onOpenMenu: (msg: WebMessageRow, anchor: At) => void;
   onCopy: (msg: WebMessageRow) => void;
@@ -77,8 +82,11 @@ export function MessageBubble({
     lpOriginRef.current = null;
   };
 
+  useEffect(() => clearLongPress, []);
+
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (e.pointerType !== 'touch') return;
+    clearLongPress();
     const x = e.clientX;
     const y = e.clientY;
     lpOriginRef.current = { x, y };
@@ -134,7 +142,14 @@ export function MessageBubble({
       }${isFlashing ? ' flash' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
-        onOpenMenu(m, { x: e.clientX, y: e.clientY });
+        const anchor =
+          e.clientX === 0 && e.clientY === 0
+            ? (() => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                return { x: rect.left, y: rect.bottom };
+              })()
+            : { x: e.clientX, y: e.clientY };
+        onOpenMenu(m, anchor);
       }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -150,7 +165,7 @@ export function MessageBubble({
             const r = e.currentTarget.getBoundingClientRect();
             const anchor = { x: r.left, y: r.top, w: r.width, h: r.height };
             if (isBiz && onOpenRoomProfile) onOpenRoomProfile(anchor);
-            else onOpenProfile(m.sender, anchor);
+            else onOpenProfile(m.sender, anchor, m.sender_name || m.sender, true);
           }}
         >
           <Avatar
@@ -171,6 +186,7 @@ export function MessageBubble({
         <RichMessageBody
           message={m}
           roomId={roomId}
+          roomKind={roomKind}
           isOcrOpen={isOcrOpen}
           onToggleOcr={onToggleOcr}
           onOpenViewer={onOpenViewer}

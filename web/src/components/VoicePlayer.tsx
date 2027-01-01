@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { Button } from '../glass/ui';
 import { blobUrl, fmtDuration, parseJsonSafe } from '../lib/api';
 import type { VoiceTranscriptSegment } from '../lib/ui-types';
@@ -98,17 +98,48 @@ export function VoicePlayer({
     }
   };
 
+  const getEffectiveDuration = () => {
+    const a = audioRef.current;
+    return a && a.duration && Number.isFinite(a.duration) ? a.duration : durSec;
+  };
+
+  const seekToSec = (nextSec: number) => {
+    const a = audioRef.current;
+    const d = getEffectiveDuration();
+    if (d <= 0) return;
+    const clamped = Math.max(0, Math.min(d, nextSec));
+    setCurSec(clamped);
+    if (a) a.currentTime = clamped;
+  };
+
   const seekClientX = (clientX: number) => {
     const stage = stageRef.current;
-    const a = audioRef.current;
     if (!stage) return;
     const r = stage.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
-    const d = a && a.duration && Number.isFinite(a.duration) ? a.duration : durSec;
+    const d = getEffectiveDuration();
     if (d > 0) {
-      const sec = ratio * d;
-      setCurSec(sec);
-      if (a) a.currentTime = sec;
+      seekToSec(ratio * d);
+    }
+  };
+
+  const onStageKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!src) return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      seekToSec(curSec - 5);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      seekToSec(curSec + 5);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      seekToSec(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      seekToSec(getEffectiveDuration());
+    } else if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault();
+      togglePlay();
     }
   };
 
@@ -187,6 +218,8 @@ export function VoicePlayer({
           aria-valuemin={0}
           aria-valuemax={Math.round(durSec)}
           aria-valuenow={Math.round(curSec)}
+          tabIndex={src ? 0 : undefined}
+          onKeyDown={onStageKeyDown}
           onPointerDown={onDown}
           onPointerMove={onMove}
           onPointerUp={onUp}

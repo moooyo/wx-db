@@ -1,4 +1,4 @@
-import type { CSSProperties, RefObject } from 'react';
+import { useEffect, useRef, type CSSProperties, type PointerEvent, type RefObject } from 'react';
 import { Button, MoreButton, type At } from '../../glass/ui';
 import {
   blobUrl,
@@ -48,7 +48,12 @@ export interface ChatTimelineProps {
   onBackToLatest: () => void;
   onToggleOcr: (key: string) => void;
   onOpenViewer: (media: LightboxMedia) => void;
-  onOpenProfile: (handle: string, anchor: At) => void;
+  onOpenProfile: (
+    handle: string,
+    anchor: At,
+    fallbackName?: string,
+    knownMember?: boolean
+  ) => void;
   onOpenRoomProfile?: (anchor: At) => void;
   onOpenMenu: (msg: WebMessageRow, anchor: At) => void;
   onCopy: (msg: WebMessageRow) => void;
@@ -71,6 +76,7 @@ function isPlainSingleImage(m: WebMessageRow): AttachmentRow | null {
   if (atts.length !== 1) return null;
   const a = atts[0];
   if (a.role !== 'image' || a.ocr_text?.trim()) return null;
+  if (a.blob_status === 'missing' || a.blob_status === 'purged') return null;
   if (!a.blob_sha256 && !a.thumb_sha256) return null;
   return a;
 }
@@ -112,6 +118,40 @@ export function ChatTimeline({
   onOpenForward,
   onJumpToMessage,
 }: ChatTimelineProps) {
+  // Long-press touch opens the context menu on merged album rows as well (spec/01-chat.md)
+  const lpTimerRef = useRef<number | null>(null);
+  const lpOriginRef = useRef<{ x: number; y: number } | null>(null);
+
+  const clearLongPress = () => {
+    if (lpTimerRef.current !== null) {
+      window.clearTimeout(lpTimerRef.current);
+      lpTimerRef.current = null;
+    }
+    lpOriginRef.current = null;
+  };
+
+  useEffect(() => clearLongPress, []);
+
+  const startAlbumLongPress = (e: PointerEvent<HTMLDivElement>, msg: WebMessageRow) => {
+    if (e.pointerType !== 'touch') return;
+    clearLongPress();
+    const x = e.clientX;
+    const y = e.clientY;
+    lpOriginRef.current = { x, y };
+    lpTimerRef.current = window.setTimeout(() => {
+      lpTimerRef.current = null;
+      onOpenMenu(msg, { x, y });
+    }, 520);
+  };
+
+  const moveAlbumLongPress = (e: PointerEvent<HTMLDivElement>) => {
+    const o = lpOriginRef.current;
+    if (!o) return;
+    if (Math.hypot(e.clientX - o.x, e.clientY - o.y) > 8) {
+      clearLongPress();
+    }
+  };
+
   if (loadError && messages.length === 0) {
     return <Status kind="miss" onRetry={onRetryRoom} />;
   }
@@ -258,8 +298,19 @@ export function ChatTimeline({
                       }${isFlashing ? ' flash' : ''}`}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        onOpenMenu(first, { x: e.clientX, y: e.clientY });
+                        const anchor =
+                          e.clientX === 0 && e.clientY === 0
+                            ? (() => {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                return { x: rect.left, y: rect.bottom };
+                              })()
+                            : { x: e.clientX, y: e.clientY };
+                        onOpenMenu(first, anchor);
                       }}
+                      onPointerDown={(e) => startAlbumLongPress(e, first)}
+                      onPointerMove={moveAlbumLongPress}
+                      onPointerUp={clearLongPress}
+                      onPointerCancel={clearLongPress}
                     >
                       {showAvatar && (
                         <button
@@ -270,7 +321,13 @@ export function ChatTimeline({
                             const r = e.currentTarget.getBoundingClientRect();
                             const anchor = { x: r.left, y: r.top, w: r.width, h: r.height };
                             if (roomKind === 'biz' && onOpenRoomProfile) onOpenRoomProfile(anchor);
-                            else onOpenProfile(first.sender, anchor);
+                            else
+                              onOpenProfile(
+                                first.sender,
+                                anchor,
+                                first.sender_name || first.sender,
+                                true
+                              );
                           }}
                         >
                           <Avatar

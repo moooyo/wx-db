@@ -8,6 +8,48 @@ export function StickerCard({ sha256, alt }: { sha256: string; alt: string }) {
   return <img src={blobUrl(sha256)} alt={alt} loading="lazy" className="stkr" />;
 }
 
+function isBlobUnavailable(status: string | null | undefined): boolean {
+  return status === 'missing' || status === 'purged';
+}
+
+export function GoneMediaCard({ label }: { label: string }) {
+  return (
+    <div className="rm rm-gone">
+      <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 7.500v10A1.500 1.500 0 0 0 5.500 19h11M8 5h10.500A1.500 1.500 0 0 1 20 6.500V17M4 16l4.500-4.500 5 5M4 4l16 16" />
+      </svg>
+      {label}
+    </div>
+  );
+}
+
+export function UnsavedFileCard({
+  filename,
+  bytes = null,
+  status = '未保存',
+}: {
+  filename: string;
+  bytes?: number | null;
+  status?: string;
+}) {
+  const fname = filename || '文件';
+  const ext = fname.includes('.')
+    ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
+    : 'FILE';
+  return (
+    <div className="rm rm-file">
+      <span className="rm-file-badge">{ext}</span>
+      <span className="grow">
+        <b className="t2" title={fname}>
+          {fname}
+        </b>
+        <span className="mono micro">{bytes != null ? fmtBytes(bytes) : '离线文件'}</span>
+      </span>
+      <span className="chip">{status}</span>
+    </div>
+  );
+}
+
 function fitPicStyle(
   width: number | null | undefined,
   height: number | null | undefined,
@@ -62,55 +104,85 @@ export function MessageAttachments({
     return true;
   });
 
-  // Group multi-image messages into `.alb` grid (2 -> `.alb.n2`, 3+ -> `.alb`)
-  const multiImages = visible.filter((a) => a.role === 'image' && (a.blob_sha256 || a.thumb_sha256));
+  // Group multi-image messages into `.alb` grid (2/4 -> `.alb.n2`, 3+ -> `.alb`)
+  const multiImages = visible.filter(
+    (a) =>
+      a.role === 'image' &&
+      !isBlobUnavailable(a.blob_status) &&
+      Boolean(a.blob_sha256 || a.thumb_sha256)
+  );
   const renderAsAlbum = multiImages.length > 1;
+  const multiOcrText = renderAsAlbum
+    ? multiImages
+        .map((a) => (a.ocr_text || '').trim())
+        .filter(Boolean)
+        .join('\n\n')
+    : '';
   const nonAlbum = renderAsAlbum ? visible.filter((a) => !multiImages.includes(a)) : visible;
 
   return (
     <>
       {renderAsAlbum && (
-        <div className={`alb${multiImages.length === 2 ? ' n2' : ''}`}>
-          {multiImages.map((a) => {
-            const sha = (a.blob_sha256 || a.thumb_sha256)!;
-            return (
+        <>
+          <div className={`alb${multiImages.length === 2 || multiImages.length === 4 ? ' n2' : ''}`}>
+            {multiImages.map((a) => {
+              const sha = (a.blob_sha256 || a.thumb_sha256)!;
+              return (
+                <button
+                  key={a.slot}
+                  type="button"
+                  className="pic"
+                  data-thumb-mid={m.id}
+                  data-thumb-sha={a.blob_sha256 || sha}
+                  aria-label="查看图片"
+                  onClick={(e) =>
+                    onOpenViewer({
+                      sha256: a.blob_sha256 || sha,
+                      thumbSha256: a.thumb_sha256,
+                      kind: 'image',
+                      roomId,
+                      messageId: m.id,
+                      senderName: m.sender_name,
+                      senderAvatar: m.sender_avatar,
+                      sentTs: m.sent_ts,
+                      width: a.width,
+                      height: a.height,
+                      originRect: e.currentTarget.getBoundingClientRect(),
+                    })
+                  }
+                >
+                  <img
+                    src={blobUrl(a.thumb_sha256 || sha, { thumb: 480 })}
+                    alt=""
+                    loading="lazy"
+                  />
+                </button>
+              );
+            })}
+          </div>
+          {multiOcrText && (
+            <>
               <button
-                key={a.slot}
                 type="button"
-                className="pic"
-                data-thumb-mid={m.id}
-                data-thumb-sha={a.blob_sha256 || sha}
-                aria-label="查看图片"
-                onClick={(e) =>
-                  onOpenViewer({
-                    sha256: a.blob_sha256 || sha,
-                    thumbSha256: a.thumb_sha256,
-                    kind: 'image',
-                    roomId,
-                    messageId: m.id,
-                    senderName: m.sender_name,
-                    senderAvatar: m.sender_avatar,
-                    sentTs: m.sent_ts,
-                    width: a.width,
-                    height: a.height,
-                    originRect: e.currentTarget.getBoundingClientRect(),
-                  })
-                }
+                className="ocr"
+                aria-expanded={isOcrOpen}
+                onClick={() => onToggleOcr(ocrKey)}
               >
-                <img
-                  src={blobUrl(a.thumb_sha256 || sha, { thumb: 480 })}
-                  alt=""
-                  loading="lazy"
-                />
+                {isOcrOpen ? '收起图中文字' : '查看图中文字'}
               </button>
-            );
-          })}
-        </div>
+              <div className={`exp${isOcrOpen ? ' on' : ''}`}>
+                <div>
+                  <div className="msg-bubble">{multiOcrText}</div>
+                </div>
+              </div>
+            </>
+          )}
+        </>
       )}
 
       {nonAlbum.map((a) => {
         if (a.role === 'image') {
-          const sha = a.blob_sha256 || a.thumb_sha256;
+          const sha = isBlobUnavailable(a.blob_status) ? null : a.blob_sha256 || a.thumb_sha256;
           const pairedLiveSha = liveVideo?.blob_sha256 || null;
           return (
             <Fragment key={a.slot}>
@@ -151,12 +223,7 @@ export function MessageAttachments({
                   )}
                 </button>
               ) : (
-                <div className="rm rm-gone">
-                  <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M4 7.500v10A1.500 1.500 0 0 0 5.500 19h11M8 5h10.500A1.500 1.500 0 0 1 20 6.500V17M4 16l4.500-4.500 5 5M4 4l16 16" />
-                  </svg>
-                  图片未保存
-                </div>
+                <GoneMediaCard label="图片未保存" />
               )}
 
               {a.ocr_text && (
@@ -193,18 +260,19 @@ export function MessageAttachments({
         }
 
         if (a.role === 'video') {
+          const blobGone = isBlobUnavailable(a.blob_status);
           const playable = isPlayableVideo(a);
-          const poster = a.thumb_sha256 || (!playable ? a.blob_sha256 : null);
+          const hasPresentThumb = Boolean(
+            a.thumb_sha256 && (!blobGone || a.thumb_sha256 !== a.blob_sha256)
+          );
+          const poster = hasPresentThumb
+            ? a.thumb_sha256
+            : !playable && !blobGone
+              ? a.blob_sha256
+              : null;
           const openSha = playable ? a.blob_sha256 : poster;
           if (!openSha) {
-            return (
-              <div key={a.slot} className="rm rm-gone">
-                <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M4 7.500v10A1.500 1.500 0 0 0 5.500 19h11M8 5h10.500A1.500 1.500 0 0 1 20 6.500V17M4 16l4.500-4.500 5 5M4 4l16 16" />
-                </svg>
-                视频未保存
-              </div>
-            );
+            return <GoneMediaCard key={a.slot} label="视频未保存" />;
           }
           return (
             <button
@@ -259,31 +327,20 @@ export function MessageAttachments({
           );
         }
 
-        const fname = a.filename || '文件';
+        const fname =
+          a.filename || (m.text || '').trim().replace(/^\[文件\]\s*/, '') || '文件';
         const ext = fname.includes('.')
           ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
           : 'FILE';
-        const downloadable =
-          Boolean(a.blob_sha256) && a.blob_status !== 'missing' && a.blob_status !== 'purged';
-        const inner = (
-          <>
-            <span className="rm-file-badge">{ext}</span>
-            <span className="grow">
-              <b className="t2" title={fname}>
-                {fname}
-              </b>
-              <span className="mono micro">
-                {a.bytes != null ? fmtBytes(a.bytes) : '离线文件'}
-              </span>
-            </span>
-          </>
-        );
+        const downloadable = Boolean(a.blob_sha256) && !isBlobUnavailable(a.blob_status);
         if (!downloadable) {
           return (
-            <div key={a.slot} className="rm rm-file">
-              {inner}
-              <span className="chip">{a.blob_status === 'purged' ? '已清理' : '未保存'}</span>
-            </div>
+            <UnsavedFileCard
+              key={a.slot}
+              filename={fname}
+              bytes={a.bytes}
+              status={a.blob_status === 'purged' ? '已清理' : '未保存'}
+            />
           );
         }
         return (
@@ -293,7 +350,15 @@ export function MessageAttachments({
             download={fname}
             className="rm rm-file"
           >
-            {inner}
+            <span className="rm-file-badge">{ext}</span>
+            <span className="grow">
+              <b className="t2" title={fname}>
+                {fname}
+              </b>
+              <span className="mono micro">
+                {a.bytes != null ? fmtBytes(a.bytes) : '离线文件'}
+              </span>
+            </span>
             <svg className="i s" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 4v11M7 11l5 5 5-5M5 20h14" />
             </svg>

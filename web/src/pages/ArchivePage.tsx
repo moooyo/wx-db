@@ -22,6 +22,7 @@ import type {
   SolitaireRow,
 } from '../lib/ui-types';
 import { Avatar, InfiniteSentinel } from '../components/Common';
+import { parseSolitaireText } from '../components/rich/SocialCards';
 import { Skeleton } from '../components/Skeleton';
 import { Status } from '../components/Status';
 
@@ -40,6 +41,14 @@ interface ArchiveMemState {
   dir: 'all' | 'in' | 'out';
 }
 
+interface EmoticonPageResult {
+  rows: EmoticonRow[];
+  rawCount: number;
+  nextOffset: number;
+  hasMissingBlob: boolean;
+}
+
+const EMOTICON_PAGE_SIZE = 120;
 const VALID_TABS: ArchiveTab[] = ['status', 'stickers', 'requests', 'solitaire'];
 
 function parseTab(raw: string | null): ArchiveTab | null {
@@ -86,13 +95,109 @@ function sceneLabel(scene: number | null): string {
   }
 }
 
-function parseSolitaireLines(content: string): string[] {
-  return content
+function parseArchiveSolitaire(s: SolitaireRow): { title: string; rows: string[] } {
+  const content = s.content || '';
+  const hashIdx = content.indexOf('#接龙');
+  if (hashIdx >= 0) {
+    const slice = content.slice(hashIdx);
+    const parsed = parseSolitaireText(slice);
+    if (parsed) {
+      return {
+        title: s.title || s.header || parsed.title || '群接龙',
+        rows: parsed.rows,
+      };
+    }
+    // Never treat the solitaire marker or header/title lines as participants when numbered rows are absent or non-standard
+    const rawLines = slice.split(/\r?\n/);
+    const firstRest = rawLines[0].replace(/^#接龙\s*/, '').trim();
+    const headerLines: string[] = firstRest ? [firstRest] : [];
+    const rows: string[] = [];
+    let inRows = false;
+    for (let i = 1; i < rawLines.length; i++) {
+      const line = rawLines[i].trim();
+      if (!line) continue;
+      const m = /^\d+[.、．)]\s*(.+)$/.exec(line);
+      if (m) {
+        inRows = true;
+        rows.push(m[1].trim());
+      } else if (!inRows) {
+        headerLines.push(line);
+      }
+    }
+    return {
+      title: s.title || s.header || headerLines[0] || '群接龙',
+      rows,
+    };
+  }
+
+  const rows = content
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
     .map((l) => l.replace(/^\d+[.、．)\s]+/, '').trim())
     .filter(Boolean);
+  return {
+    title: s.title || s.header || '群接龙',
+    rows,
+  };
+}
+
+function canvasToPngBlob(
+  source: CanvasImageSource,
+  width: number,
+  height: number
+): Promise<Blob> {
+  return new Promise<Blob>((resolve, reject) => {
+    if (width <= 0 || height <= 0) {
+      reject(new Error('Invalid image dimensions'));
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      reject(new Error('Canvas 2D context unavailable'));
+      return;
+    }
+    ctx.drawImage(source, 0, 0, width, height);
+    canvas.toBlob((out) => {
+      if (out) resolve(out);
+      else reject(new Error('Canvas PNG export failed'));
+    }, 'image/png');
+  });
+}
+
+async function blobToPng(blob: Blob): Promise<Blob> {
+  if (blob.type === 'image/png') return blob;
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob);
+      try {
+        return await canvasToPngBlob(bmp, bmp.width, bmp.height);
+      } finally {
+        bmp.close();
+      }
+    } catch {
+      // Fall back to HTMLImageElement decoding below
+    }
+  }
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = objUrl;
+    });
+    return await canvasToPngBlob(
+      img,
+      img.naturalWidth || img.width,
+      img.naturalHeight || img.height
+    );
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
 }
 
 function mapJobError(err: string | null | undefined, isEnrich: boolean): string | null {
@@ -117,22 +222,29 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
 
   const prevRunningRef = useRef<Record<string, boolean>>({});
   const pendingJobsRef = useRef<Record<string, { prevRuns: number }>>({});
+  const initialRestoredTabRef = useRef<ArchiveTab | null>(
+    !tabParam && mem?.tab && mem.tab !== 'status' ? mem.tab : null
+  );
+  const prevTabParamRef = useRef<string | null>(tabParam);
 
+  // Restore saved tab from pageMemory only once on initial mount when `!tabParam`;
+  // subsequent navigations or back-button transitions to bare `/archive` switch cleanly to `status`.
   useEffect(() => {
     const parsed = parseTab(tabParam);
-    if (parsed) setTab(parsed);
-    else if (!tabParam && tab !== 'status') {
-      navigate(`/archive?tab=${tab}`, { replace: true });
+    if (tabParam === prevTabParamRef.current) {
+      if (!parsed && initialRestoredTabRef.current) {
+        navigate(`/archive?tab=${initialRestoredTabRef.current}`, { replace: true });
+      }
+      return;
     }
-  }, [tabParam, tab]);
+    prevTabParamRef.current = tabParam;
+    initialRestoredTabRef.current = null;
+    setTab(parsed ?? 'status');
+  }, [tabParam]);
 
   useEffect(() => {
     savePageState<ArchiveMemState>('archive:state', { tab, pack, dir });
   }, [tab, pack, dir]);
-
-  useLayoutEffect(() => {
-    if (scrRef.current) scrRef.current.scrollTop = getSavedScroll(`archive:${tab}`);
-  }, [tab]);
 
   // Status & maintenance jobs
   const {
@@ -146,7 +258,11 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
     { staleTimeMs: 15_000 }
   );
 
-  const { data: maint, refetch: refetchJobs } = useQuery<MaintenanceStatusResponse>(
+  const {
+    data: maint,
+    error: maintError,
+    refetch: refetchJobs,
+  } = useQuery<MaintenanceStatusResponse>(
     tab === 'status' ? '/api/admin/maintenance/status' : null,
     (signal) => apiJson<MaintenanceStatusResponse>('/api/admin/maintenance/status', { signal }),
     { staleTimeMs: 4_000 }
@@ -231,6 +347,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
             markPending(jobKey, prevRuns);
             void refetchJobs();
           } else {
+            void refetchJobs();
             fail(`没有运行${label}`, () => void startJob(jobKey, label));
           }
         } finally {
@@ -259,7 +376,11 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
   );
 
   // Stickers tab
-  const { data: packages } = useQuery<EmoticonPackageRow[]>(
+  const {
+    data: packages,
+    error: packagesError,
+    refetch: refetchPackages,
+  } = useQuery<EmoticonPackageRow[]>(
     tab === 'stickers' ? '/api/emoticons/packages' : null,
     (signal) => apiJson<EmoticonPackageRow[]>('/api/emoticons/packages', { signal }),
     { staleTimeMs: 60_000 }
@@ -267,29 +388,64 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
 
   const stickersKey =
     tab === 'stickers'
-      ? `/api/emoticons${qs({ package_id: pack === 'all' ? undefined : pack, limit: 120 })}`
+      ? `/api/emoticons${qs({ package_id: pack === 'all' ? undefined : pack, limit: EMOTICON_PAGE_SIZE })}`
       : null;
 
-  const stickersFeed = useInfiniteQuery<EmoticonRow[], EmoticonRow, number>({
+  const stickersFeed = useInfiniteQuery<EmoticonPageResult, EmoticonRow, number>({
     key: stickersKey,
     enabled: Boolean(stickersKey),
     keepPreviousData: true,
-    fetchPage: (offset, signal) =>
-      apiJson<EmoticonRow[]>(
+    fetchPage: async (cursor, signal) => {
+      const offset = cursor ?? 0;
+      const raw = await apiJson<EmoticonRow[]>(
         `/api/emoticons${qs({
           package_id: pack === 'all' ? undefined : pack,
-          offset: offset ?? 0,
-          limit: 120,
+          offset,
+          limit: EMOTICON_PAGE_SIZE,
         })}`,
         { signal }
-      ),
-    getItems: (p) => (Array.isArray(p) ? p.filter((s) => Boolean(s.blob_sha256)) : []),
-    getNextCursor: (p, allItems) => {
-      if (!Array.isArray(p) || p.length < 120) return null;
-      return allItems.length;
+      );
+      const rows = Array.isArray(raw) ? raw : [];
+      return {
+        rows,
+        rawCount: rows.length,
+        nextOffset: offset + rows.length,
+        hasMissingBlob: rows.some((s) => !s.blob_sha256),
+      };
+    },
+    getItems: (p) => p.rows.filter((s) => Boolean(s.blob_sha256)),
+    getNextCursor: (p) => {
+      if (p.rawCount < EMOTICON_PAGE_SIZE) return null;
+      // In "all" view the backend orders rows with blobs first, so the first missing blob marks the end
+      if (pack === 'all' && p.hasMissingBlob) return null;
+      return p.nextOffset;
     },
     getItemKey: (s) => s.md5,
   });
+
+  // If a filtered package page contained only unarchived rows, advance automatically to find saved ones
+  useEffect(() => {
+    if (
+      tab === 'stickers' &&
+      stickersFeed.items.length === 0 &&
+      stickersFeed.hasMore &&
+      !stickersFeed.loading &&
+      !stickersFeed.loadingMore &&
+      !stickersFeed.moreError &&
+      !isOffline
+    ) {
+      void stickersFeed.loadMore();
+    }
+  }, [
+    tab,
+    stickersFeed.items.length,
+    stickersFeed.hasMore,
+    stickersFeed.loading,
+    stickersFeed.loadingMore,
+    stickersFeed.moreError,
+    stickersFeed.loadMore,
+    isOffline,
+  ]);
 
   // Friend requests tab
   const reqsUrl =
@@ -303,6 +459,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
     data: reqs,
     loading: reqsLoading,
     error: reqsError,
+    refetch: refetchReqs,
   } = useQuery<FriendRequestRow[]>(
     reqsUrl,
     (signal) => apiJson<FriendRequestRow[]>(reqsUrl!, { signal }),
@@ -314,6 +471,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
     data: solitaires,
     loading: solLoading,
     error: solError,
+    refetch: refetchSolitaires,
   } = useQuery<SolitaireRow[]>(
     tab === 'solitaire' ? '/api/solitaires?limit=100' : null,
     (signal) => apiJson<SolitaireRow[]>('/api/solitaires?limit=100', { signal }),
@@ -334,25 +492,29 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
   const copySticker = async (s: EmoticonRow) => {
     if (!s.blob_sha256) return;
     const url = new URL(blobUrl(s.blob_sha256), window.location.origin).toString();
+    if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+      fail('没有复制');
+      return;
+    }
+    const loadPng = async (): Promise<Blob> => {
+      const resp = await fetch(url, { credentials: 'same-origin' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      return blobToPng(blob);
+    };
     try {
-      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-        const resp = await fetch(url, { credentials: 'same-origin' });
-        const blob = await resp.blob();
-        if (blob.type === 'image/png') {
-          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          say('已复制');
-          return;
-        }
+      const pngPromise = loadPng();
+      let item: ClipboardItem;
+      try {
+        item = new ClipboardItem({ 'image/png': pngPromise });
+      } catch {
+        const pngBlob = await pngPromise;
+        item = new ClipboardItem({ 'image/png': pngBlob });
       }
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.write([item]);
       say('已复制');
     } catch {
-      try {
-        await navigator.clipboard.writeText(url);
-        say('已复制');
-      } catch {
-        fail('没有复制');
-      }
+      fail('没有复制');
     }
   };
 
@@ -496,264 +658,317 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
 
   const hasMissError =
     (tab === 'status' && Boolean(statusError) && !status) ||
-    (tab === 'stickers' && Boolean(stickersFeed.error) && stickersFeed.items.length === 0) ||
+    (tab === 'stickers' &&
+      Boolean(stickersFeed.error || stickersFeed.moreError) &&
+      stickersFeed.items.length === 0) ||
     (tab === 'requests' && Boolean(reqsError) && !reqs) ||
     (tab === 'solitaire' && Boolean(solError) && !solitaires);
+
+  useLayoutEffect(() => {
+    if (!hasMissError && scrRef.current) {
+      scrRef.current.scrollTop = getSavedScroll(`archive:${tab}`);
+    }
+  }, [tab, hasMissError]);
+
+  const handleRetryMiss = useCallback(() => {
+    onRetryLink();
+    if (tab === 'status') {
+      if (statusError || !status) void refetchStatus();
+      if (maintError || !maint) void refetchJobs();
+    } else if (tab === 'stickers') {
+      if (packagesError || !packages) void refetchPackages();
+      if (stickersFeed.moreError && !stickersFeed.error) {
+        void stickersFeed.loadMore();
+      } else if (stickersFeed.error || stickersFeed.items.length === 0) {
+        void stickersFeed.refetch();
+      }
+    } else if (tab === 'requests') {
+      void refetchReqs();
+    } else if (tab === 'solitaire') {
+      void refetchSolitaires();
+    }
+  }, [
+    onRetryLink,
+    tab,
+    statusError,
+    status,
+    maintError,
+    maint,
+    packagesError,
+    packages,
+    stickersFeed.error,
+    stickersFeed.moreError,
+    stickersFeed.items.length,
+    stickersFeed.loadMore,
+    stickersFeed.refetch,
+    refetchStatus,
+    refetchJobs,
+    refetchPackages,
+    refetchReqs,
+    refetchSolitaires,
+  ]);
+
+  if (hasMissError) {
+    return (
+      <Page className="gray solo">
+        <Status kind="miss" onRetry={handleRetryMiss} />
+      </Page>
+    );
+  }
 
   return (
     <Page className="gray solo">
       <div className="stage">
         <main className="main" aria-label="档案">
-          {hasMissError ? (
-            <Status kind="miss" onRetry={onRetryLink} />
-          ) : (
-            <div
-              ref={scrRef}
-              className="scr flow"
-              tabIndex={0}
-              aria-label="档案内容"
-              onScroll={(e) => saveScroll(`archive:${tab}`, e.currentTarget.scrollTop)}
-            >
-              <div className="set">
-                {tab === 'status' &&
-                  (statusLoading && !status ? (
-                    <Skeleton kind="group" />
-                  ) : (
-                    <>
-                      <div className="grp">
-                        <div className="job">
-                          <span className="grow">
-                            同步
-                            {staleDays != null && (
-                              <span className="meta">
-                                Mac 已有 {staleDays} 天没有发来数据，在 WxDbSync 里点“立即同步”
-                              </span>
-                            )}
-                          </span>
-                          <span className={`v${staleDays != null ? ' warn' : ''}`}>
-                            {status?.last_ingest_ms ? fmtSyncTime(status.last_ingest_ms) : '还没有同步'}
-                          </span>
-                        </div>
-                        <div className="job">
-                          <span className="grow">备份</span>
-                          <span className="v">
-                            {status?.last_backup_ms ? fmtSyncTime(status.last_backup_ms) : '还没有备份'}
-                          </span>
-                        </div>
-                        <div className="job">
-                          <span className="grow">数据库快照</span>
-                          <a
-                            href="/api/admin/maintenance/snapshot"
-                            download="wx-db-snapshot.sqlite"
-                            className="run"
-                            onClick={() => say('已开始下载')}
-                          >
-                            下载
-                          </a>
-                        </div>
-                      </div>
-
-                      <h2>维护</h2>
-                      <div className="grp">
-                        {maintenanceJobs.map((j) => (
-                          <div key={j.id} className="job">
-                            <span className="grow">
-                              {j.name}
-                              {j.why && <span className="meta">{j.why}</span>}
+          <div
+            ref={scrRef}
+            className="scr flow"
+            tabIndex={0}
+            aria-label="档案内容"
+            onScroll={(e) => saveScroll(`archive:${tab}`, e.currentTarget.scrollTop)}
+          >
+            <div className="set">
+              {tab === 'status' &&
+                (statusLoading && !status ? (
+                  <Skeleton kind="group" />
+                ) : (
+                  <>
+                    <div className="grp">
+                      <div className="job">
+                        <span className="grow">
+                          同步
+                          {staleDays != null && (
+                            <span className="meta">
+                              Mac 已有 {staleDays} 天没有发来数据，在 WxDbSync 里点“立即同步”
                             </span>
-                            <span className={`v${j.warn ? ' warn' : ''}`}>{j.st}</span>
-                            {!j.unconfigured && (
-                              <button
-                                type="button"
-                                className="run"
-                                disabled={j.running}
-                                aria-label={
-                                  j.running
-                                    ? `${j.name}运行中`
-                                    : `${j.why ? '重试' : '运行'}${j.name}`
-                                }
-                                onClick={() => void startJob(j.jobKey, j.name)}
-                              >
-                                {j.running ? '运行中' : j.why ? '重试' : '运行'}
-                              </button>
-                            )}
-                          </div>
-                        ))}
+                          )}
+                        </span>
+                        <span className={`v${staleDays != null ? ' warn' : ''}`}>
+                          {status?.last_ingest_ms ? fmtSyncTime(status.last_ingest_ms) : '还没有同步'}
+                        </span>
                       </div>
+                      <div className="job">
+                        <span className="grow">备份</span>
+                        <span className="v">
+                          {status?.last_backup_ms ? fmtSyncTime(status.last_backup_ms) : '还没有备份'}
+                        </span>
+                      </div>
+                      <div className="job">
+                        <span className="grow">数据库快照</span>
+                        <a
+                          href="/api/admin/maintenance/snapshot"
+                          download="wx-db-snapshot.sqlite"
+                          className="run"
+                          onClick={() => say('已开始下载')}
+                        >
+                          下载
+                        </a>
+                      </div>
+                    </div>
 
-                      <h2>内容</h2>
-                      <div className="grp">
-                        {contentRows.map((n) => (
-                          <button
-                            key={n.label}
-                            type="button"
-                            className="job"
-                            onClick={() => navigate(n.route)}
-                          >
-                            <span className="grow">{n.label}</span>
-                            <span className="v">{n.value}</span>
-                            <svg className="i xs" viewBox="0 0 24 24" aria-hidden="true">
-                              <path d="m9 5 7 7-7 7" />
-                            </svg>
-                          </button>
-                        ))}
-                      </div>
-                    </>
-                  ))}
-
-                {tab === 'stickers' && (
-                  <>
-                    {stickerPacks.length > 1 && (
-                      <div
-                        className="dirs"
-                        style={{ overflowX: 'auto', scrollbarWidth: 'none' }}
-                      >
-                        <Tabs
-                          items={stickerPacks}
-                          value={pack}
-                          onPick={setPack}
-                          label="表情包"
-                          inline
-                        />
-                      </div>
-                    )}
-                    {stickersFeed.loading && stickersFeed.items.length === 0 ? (
-                      <Skeleton kind="group" />
-                    ) : stickersFeed.items.length === 0 ? (
-                      <p className="empty">暂无表情</p>
-                    ) : (
-                      <>
-                        <div className="stk">
-                          {stickersFeed.items.map((s) => (
+                    <h2>维护</h2>
+                    <div className="grp">
+                      {maintenanceJobs.map((j) => (
+                        <div key={j.id} className="job">
+                          <span className="grow">
+                            {j.name}
+                            {j.why && <span className="meta">{j.why}</span>}
+                          </span>
+                          <span className={`v${j.warn ? ' warn' : ''}`}>{j.st}</span>
+                          {!j.unconfigured && (
                             <button
-                              key={s.md5}
                               type="button"
-                              className="bare"
-                              aria-label={`复制表情 ${s.caption || ''}`}
-                              onClick={() => void copySticker(s)}
+                              className="run"
+                              disabled={j.running}
+                              aria-label={
+                                j.running
+                                  ? `${j.name}运行中`
+                                  : `${j.why ? '重试' : '运行'}${j.name}`
+                              }
+                              onClick={() => void startJob(j.jobKey, j.name)}
                             >
-                              <img
-                                src={blobUrl(s.blob_sha256!, { thumb: 240 })}
-                                alt=""
-                                loading="lazy"
-                              />
+                              {j.running ? '运行中' : j.why ? '重试' : '运行'}
                             </button>
-                          ))}
+                          )}
                         </div>
-                        <InfiniteSentinel
-                          hasMore={stickersFeed.hasMore}
-                          loading={stickersFeed.loadingMore}
-                          error={Boolean(stickersFeed.moreError)}
-                          offline={isOffline}
-                          cursor={
-                            stickersFeed.nextCursor != null ? String(stickersFeed.nextCursor) : null
-                          }
-                          onLoadMore={() => void stickersFeed.loadMore()}
-                        />
-                      </>
-                    )}
-                  </>
-                )}
+                      ))}
+                    </div>
 
-                {tab === 'requests' && (
-                  <>
-                    <div className="dirs">
+                    <h2>内容</h2>
+                    <div className="grp">
+                      {contentRows.map((n) => (
+                        <button
+                          key={n.label}
+                          type="button"
+                          className="job"
+                          onClick={() => navigate(n.route)}
+                        >
+                          <span className="grow">{n.label}</span>
+                          <span className="v">{n.value}</span>
+                          <svg className="i xs" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="m9 5 7 7-7 7" />
+                          </svg>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ))}
+
+              {tab === 'stickers' && (
+                <>
+                  {stickerPacks.length > 1 && (
+                    <div
+                      className="dirs"
+                      style={{ overflowX: 'auto', scrollbarWidth: 'none' }}
+                    >
                       <Tabs
-                        items={[
-                          { v: 'all', n: '全部' },
-                          { v: 'in', n: '收到' },
-                          { v: 'out', n: '发出' },
-                        ]}
-                        value={dir}
-                        onPick={(v) => setDir(v as 'all' | 'in' | 'out')}
-                        label="方向"
+                        items={stickerPacks}
+                        value={pack}
+                        onPick={setPack}
+                        label="表情包"
                         inline
                       />
                     </div>
-                    {reqsLoading && !reqs ? (
-                      <Skeleton kind="group" />
-                    ) : !reqs || reqs.length === 0 ? (
-                      <p className="empty">暂无好友验证记录</p>
-                    ) : (
-                      <div className="grp">
-                        {reqs.map((r) => {
-                          const name = r.remark || r.display_name || r.username || '陌生人';
-                          const rawSrc = sceneLabel(r.scene);
-                          const src =
-                            dir === 'all' && r.is_sender
-                              ? rawSrc
-                                ? `我发出，${rawSrc}`
-                                : '我发出'
-                              : rawSrc;
-                          return (
-                            <div key={r.id} className="job tall">
-                              <Avatar
-                                id={r.username || String(r.id)}
-                                name={name}
-                                sha256={r.avatar_sha256}
-                                size={44}
-                              />
-                              <div className="grow">
-                                <p>{name}</p>
-                                <p className="meta truncate">{r.content || '请求添加好友'}</p>
-                              </div>
-                              <div className="end">
-                                <p className="meta mono">{fmtDate(r.ts)}</p>
-                                {src && <p className="meta">{src}</p>}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {tab === 'solitaire' &&
-                  (solLoading && !solitaires ? (
+                  )}
+                  {stickersFeed.items.length === 0 &&
+                  (stickersFeed.loading ||
+                    stickersFeed.loadingMore ||
+                    (stickersFeed.hasMore && !stickersFeed.moreError && !isOffline)) ? (
                     <Skeleton kind="group" />
-                  ) : !solitaires || solitaires.length === 0 ? (
-                    <p className="empty">暂无群接龙</p>
+                  ) : stickersFeed.items.length === 0 ? (
+                    <p className="empty">暂无表情</p>
                   ) : (
-                    solitaires.map((s) => {
-                      const lines = parseSolitaireLines(s.content);
-                      return (
-                        <Fragment key={s.sid}>
-                          <h2 className="row">
-                            <span className="grow">
-                              {s.room_title || s.room_id || '群聊'}，{fmtDate(s.active_ts)}
-                            </span>
-                            {s.room_id && (
-                              <button
-                                type="button"
-                                className="lnk"
-                                onClick={() =>
-                                  navigate(`/chat/${encodeURIComponent(s.room_id!)}`)
-                                }
-                              >
-                                打开会话
-                              </button>
-                            )}
-                          </h2>
-                          <div className="grp">
-                            <div className="job">
-                              <b className="grow">{s.title || s.header || '群接龙'}</b>
-                              <span className="v">{lines.length} 人</span>
+                    <>
+                      <div className="stk">
+                        {stickersFeed.items.map((s) => (
+                          <button
+                            key={s.md5}
+                            type="button"
+                            className="bare"
+                            aria-label={`复制表情 ${s.caption || ''}`}
+                            onClick={() => void copySticker(s)}
+                          >
+                            <img
+                              src={blobUrl(s.blob_sha256!, { thumb: 240 })}
+                              alt=""
+                              loading="lazy"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                      <InfiniteSentinel
+                        hasMore={stickersFeed.hasMore}
+                        loading={stickersFeed.loadingMore}
+                        error={Boolean(stickersFeed.moreError)}
+                        offline={isOffline}
+                        cursor={
+                          stickersFeed.nextCursor != null ? String(stickersFeed.nextCursor) : null
+                        }
+                        onLoadMore={() => void stickersFeed.loadMore()}
+                      />
+                    </>
+                  )}
+                </>
+              )}
+
+              {tab === 'requests' && (
+                <>
+                  <div className="dirs">
+                    <Tabs
+                      items={[
+                        { v: 'all', n: '全部' },
+                        { v: 'in', n: '收到' },
+                        { v: 'out', n: '发出' },
+                      ]}
+                      value={dir}
+                      onPick={(v) => setDir(v as 'all' | 'in' | 'out')}
+                      label="方向"
+                      inline
+                    />
+                  </div>
+                  {reqsLoading && !reqs ? (
+                    <Skeleton kind="group" />
+                  ) : !reqs || reqs.length === 0 ? (
+                    <p className="empty">暂无好友验证记录</p>
+                  ) : (
+                    <div className="grp">
+                      {reqs.map((r) => {
+                        const name = r.display_name || r.remark || r.username || '陌生人';
+                        const rawSrc = sceneLabel(r.scene);
+                        const src =
+                          dir === 'all' && r.is_sender
+                            ? rawSrc
+                              ? `我发出，${rawSrc}`
+                              : '我发出'
+                            : rawSrc;
+                        return (
+                          <div key={r.id} className="job tall">
+                            <Avatar
+                              id={r.username || String(r.id)}
+                              name={name}
+                              sha256={r.avatar_sha256}
+                              size={44}
+                            />
+                            <div className="grow">
+                              <p>{name}</p>
+                              <p className="meta truncate">{r.content || '请求添加好友'}</p>
                             </div>
-                            {lines.map((line, idx) => (
-                              <div key={idx} className="job low">
-                                <span className="v">{idx + 1}</span>
-                                <span>{line}</span>
-                              </div>
-                            ))}
+                            <div className="end">
+                              <p className="meta mono">{fmtDate(r.ts)}</p>
+                              {src && <p className="meta">{src}</p>}
+                            </div>
                           </div>
-                        </Fragment>
-                      );
-                    })
-                  ))}
-              </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {tab === 'solitaire' &&
+                (solLoading && !solitaires ? (
+                  <Skeleton kind="group" />
+                ) : !solitaires || solitaires.length === 0 ? (
+                  <p className="empty">暂无群接龙</p>
+                ) : (
+                  solitaires.map((s) => {
+                    const parsed = parseArchiveSolitaire(s);
+                    return (
+                      <Fragment key={s.sid}>
+                        <h2 className="row">
+                          <span className="grow">
+                            {s.room_title || s.room_id || '群聊'}，{fmtDate(s.active_ts)}
+                          </span>
+                          {s.room_id && (
+                            <button
+                              type="button"
+                              className="lnk"
+                              onClick={() =>
+                                navigate(`/chat/${encodeURIComponent(s.room_id!)}`)
+                              }
+                            >
+                              打开会话
+                            </button>
+                          )}
+                        </h2>
+                        <div className="grp">
+                          <div className="job">
+                            <b className="grow">{parsed.title}</b>
+                            <span className="v">{parsed.rows.length} 人</span>
+                          </div>
+                          {parsed.rows.map((line, idx) => (
+                            <div key={idx} className="job low">
+                              <span className="v">{idx + 1}</span>
+                              <span>{line}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </Fragment>
+                    );
+                  })
+                ))}
             </div>
-          )}
+          </div>
 
           <span className="fade" aria-hidden="true" />
           <div className="fh">

@@ -1,5 +1,6 @@
-import { Button, Counter, say } from '../glass/ui';
+import { Button, Counter, fail, say } from '../glass/ui';
 import type { FirstSyncCounts } from '../hooks/useLink';
+import { copyText } from '../lib/api';
 
 export type StatusKind = 'down' | 'miss' | 'new' | 'first';
 
@@ -17,11 +18,12 @@ export interface StatusProps {
 export function Status({ kind, onRetry, onOpenChat, counts }: StatusProps) {
   const host = typeof window !== 'undefined' ? window.location.origin : '';
 
-  const copyHost = () => {
-    if (navigator.clipboard && host) {
-      navigator.clipboard.writeText(host).catch(() => {});
+  const copyHost = async () => {
+    if (await copyText(host)) {
+      say('已复制');
+    } else {
+      fail('没有复制');
     }
-    say('已复制');
   };
 
   if (kind === 'down') {
@@ -67,7 +69,7 @@ export function Status({ kind, onRetry, onOpenChat, counts }: StatusProps) {
                 <span>服务器地址</span>
                 <span className="v">{host}</span>
               </span>
-              <button type="button" className="run" onClick={copyHost}>
+              <button type="button" className="run" onClick={() => void copyHost()}>
                 复制
               </button>
             </div>

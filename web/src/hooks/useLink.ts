@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { toast } from '@ui-sdk/react/toast';
 import { link as showLinkToast, place as placeToaster } from '../glass/ui';
 import { emitReconnect, setConnectivityHandlers } from '../lib/api';
 import { queryClient } from '../lib/query';
@@ -29,6 +30,12 @@ function isUnreachableStatus(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
+function offlinePhaseFor(cur: LinkPhase): 'down' | 'lost' {
+  return cur === 'boot' || cur === 'down' || cur === 'new' || cur === 'first' ? 'down' : 'lost';
+}
+
+type StatusCheckOutcome = 'ok' | 'new' | 'unauth' | 'unreachable' | 'stale-gen';
+
 /**
  * Global server connectivity and first-sync lifecycle controller.
  * Manages `boot`, `ok`, `down`, `lost`, `new`, `first`, and `stale` states per spec/08-states.md.
@@ -53,49 +60,63 @@ export function useLink({
 
   const phaseRef = useRef<LinkPhase>(phase);
   phaseRef.current = phase;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
   const onUnauthRef = useRef(onUnauthorized);
   onUnauthRef.current = onUnauthorized;
   const firstLastChangeRef = useRef<number>(0);
   const firstPrevSigRef = useRef<string>('');
   const probingRef = useRef(false);
+  const probeGenRef = useRef(0);
+  const pendingPostLoginRef = useRef(false);
 
-  const checkStatusAfterAuth = useCallback(async () => {
+  const checkStatusAfterAuth = useCallback(async (gen: number): Promise<StatusCheckOutcome> => {
     try {
       const stResp = await fetch('/api/status', { credentials: 'same-origin' });
+      if (gen !== probeGenRef.current || !enabledRef.current) return 'stale-gen';
       if (stResp.status === 401) {
         onUnauthRef.current();
-        return;
+        return 'unauth';
       }
       if (isUnreachableStatus(stResp.status)) {
-        setPhase((prev) => (prev === 'boot' || prev === 'down' ? 'down' : 'lost'));
-        return;
+        setPhase((cur) => offlinePhaseFor(cur));
+        return 'unreachable';
       }
       if (!stResp.ok) {
+        phaseRef.current = 'ok';
         setPhase('ok');
-        return;
+        return 'ok';
       }
       const st = (await stResp.json()) as ArchiveStatusResponse;
+      if (gen !== probeGenRef.current || !enabledRef.current) return 'stale-gen';
       queryClient.set('/api/status', st);
       const isStale = Boolean(st.last_ingest_ms && Date.now() - st.last_ingest_ms > STALE_MS);
       setStale(isStale);
       if ((st.messages ?? 0) === 0) {
+        phaseRef.current = 'new';
         setPhase('new');
-      } else {
-        setPhase('ok');
+        return 'new';
       }
+      phaseRef.current = 'ok';
+      setPhase('ok');
+      return 'ok';
     } catch (err) {
+      if (gen !== probeGenRef.current || !enabledRef.current) return 'stale-gen';
       if (err instanceof TypeError) {
-        setPhase((prev) => (prev === 'boot' || prev === 'down' ? 'down' : 'lost'));
-      } else {
-        setPhase('ok');
+        setPhase((cur) => offlinePhaseFor(cur));
+        return 'unreachable';
       }
+      phaseRef.current = 'ok';
+      setPhase('ok');
+      return 'ok';
     }
   }, []);
 
   const probeAuth = useCallback(
     async (manual = false) => {
-      if (!enabled || probingRef.current) return;
+      if (!enabledRef.current || probingRef.current) return;
       probingRef.current = true;
+      const gen = ++probeGenRef.current;
       const prev = phaseRef.current;
       if (manual) {
         if (prev === 'down') {
@@ -106,47 +127,76 @@ export function useLink({
       }
       try {
         const resp = await fetch('/api/auth/status', { credentials: 'same-origin' });
+        if (gen !== probeGenRef.current || !enabledRef.current) return;
         if (isUnreachableStatus(resp.status)) {
-          if (manual && prev === 'lost') {
+          if (manual && phaseRef.current === 'lost') {
             showLinkToast('lost', () => void probeAuth(true));
           }
-          setPhase((cur) => (cur === 'boot' || cur === 'down' ? 'down' : 'lost'));
+          setPhase((cur) => offlinePhaseFor(cur));
           return;
         }
         const st: AuthStatusResponse = resp.ok
           ? ((await resp.json()) as AuthStatusResponse)
           : { authenticated: true };
+        if (gen !== probeGenRef.current || !enabledRef.current) return;
         if (st.auth_enabled && !st.authenticated) {
           onUnauthRef.current();
           return;
         }
-        if (prev === 'lost') {
+        // Check live phase after await so racing with `onReachable` cannot double-fire recovery.
+        if (phaseRef.current === 'lost') {
+          phaseRef.current = 'ok';
           setPhase('ok');
           showLinkToast('ok');
           emitReconnect();
           return;
         }
-        await checkStatusAfterAuth();
-        if (prev === 'down') {
-          emitReconnect();
+        if (prev === 'lost') {
+          return;
+        }
+        const wasDown = phaseRef.current === 'down';
+        const wasPostLogin = pendingPostLoginRef.current;
+        const outcome = await checkStatusAfterAuth(gen);
+        if (gen !== probeGenRef.current || !enabledRef.current) return;
+        if (outcome === 'ok' || outcome === 'new') {
+          if (wasPostLogin) {
+            pendingPostLoginRef.current = false;
+            queryClient.invalidate((k) => k !== '/api/status');
+            emitReconnect();
+          } else if (wasDown || (manual && outcome === 'ok')) {
+            emitReconnect();
+          }
         }
       } catch {
-        if (manual && prev === 'lost') {
+        if (gen !== probeGenRef.current || !enabledRef.current) return;
+        if (manual && phaseRef.current === 'lost') {
           showLinkToast('lost', () => void probeAuth(true));
         }
-        setPhase((cur) => (cur === 'boot' || cur === 'down' ? 'down' : 'lost'));
+        setPhase((cur) => offlinePhaseFor(cur));
       } finally {
-        probingRef.current = false;
-        setRetryingCold(false);
+        if (gen === probeGenRef.current) {
+          probingRef.current = false;
+          setRetryingCold(false);
+        }
       }
     },
-    [enabled, checkStatusAfterAuth]
+    [checkStatusAfterAuth]
   );
 
-  // Initial boot check when enabled (not on /login).
+  // Boot check and `/login` transition handling: reset stale offline state and dismiss
+  // any active link toast when entering `/login`, then re-probe and refresh on return.
   useEffect(() => {
-    if (!enabled) return;
-    if (phaseRef.current === 'boot') {
+    if (!enabled) {
+      pendingPostLoginRef.current = true;
+      probeGenRef.current += 1;
+      probingRef.current = false;
+      toast.dismiss('link');
+      setRetryingCold(false);
+      phaseRef.current = 'boot';
+      setPhase('boot');
+      return;
+    }
+    if (phaseRef.current === 'boot' || pendingPostLoginRef.current) {
       void probeAuth(false);
     }
   }, [enabled, probeAuth]);
@@ -159,18 +209,16 @@ export function useLink({
     }
     setConnectivityHandlers({
       onDisconnect: () => {
-        setPhase((cur) => {
-          if (cur === 'boot' || cur === 'down') return 'down';
-          if (cur === 'lost') {
-            // Re-show the persistent toast if the user dismissed it and another request failed.
-            showLinkToast('lost', () => void probeAuth(true));
-            return 'lost';
-          }
-          return 'lost';
-        });
+        if (phaseRef.current === 'lost') {
+          // Re-show the persistent toast if the user dismissed it and another request failed.
+          showLinkToast('lost', () => void probeAuth(true));
+          return;
+        }
+        setPhase((cur) => offlinePhaseFor(cur));
       },
       onReachable: () => {
         if (phaseRef.current === 'lost') {
+          phaseRef.current = 'ok';
           setPhase('ok');
           showLinkToast('ok');
           emitReconnect();
@@ -189,12 +237,13 @@ export function useLink({
     const moved = prevWhereRef.current !== where;
     prevPhaseRef.current = phase;
     prevWhereRef.current = where;
+    if (!enabled) return;
     if (phase === 'lost' && prev !== 'lost') {
       showLinkToast('lost', () => void probeAuth(true));
     } else if (phase === 'lost' && moved) {
       placeToaster();
     }
-  }, [phase, where, probeAuth]);
+  }, [enabled, phase, where, probeAuth]);
 
   // Poll `/api/auth/status` every 5s and on visibility restore while `down` or `lost`.
   useEffect(() => {
@@ -227,7 +276,16 @@ export function useLink({
     const tick = async () => {
       try {
         const resp = await fetch('/api/status', { credentials: 'same-origin' });
-        if (!alive || !resp.ok) return;
+        if (!alive) return;
+        if (resp.status === 401) {
+          onUnauthRef.current();
+          return;
+        }
+        if (isUnreachableStatus(resp.status)) {
+          setPhase((cur) => offlinePhaseFor(cur));
+          return;
+        }
+        if (!resp.ok) return;
         const st = (await resp.json()) as ArchiveStatusResponse;
         if (!alive) return;
         queryClient.set('/api/status', st);
@@ -254,8 +312,11 @@ export function useLink({
             queryClient.invalidate();
           }
         }
-      } catch {
-        // Keep waiting quietly; next tick will retry.
+      } catch (err) {
+        if (!alive) return;
+        if (err instanceof TypeError) {
+          setPhase((cur) => offlinePhaseFor(cur));
+        }
       }
     };
     const iv = window.setInterval(() => void tick(), 2000);
