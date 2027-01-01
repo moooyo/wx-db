@@ -54,7 +54,9 @@ export type MomentNotificationRow = { id: number, local_id: number, feed_id: str
 
 export type MomentNotificationPage = { total: number, items: Array<MomentNotificationRow>, next_cursor: string | null, };
 
-export type MomentRow = { id: number, tid: string, author: string, author_name: string, author_avatar: string | null, posted_ts: number, text: string, location: string | null, link_title: string | null, link_url: string | null, media_json: string | null, likes_json: string | null, comments_json: string | null, note: string | null, tags_json: string | null, };
+export type MomentRow = { id: number, tid: string, author: string, author_name: string, author_avatar: string | null, posted_ts: number, text: string, location: string | null, link_title: string | null, link_url: string | null, media_json: string | null, likes_json: string | null, comments_json: string | null, note: string | null, tags_json: string | null, article_id: number | null, cover_sha256: string | null, };
+
+export type SolitaireRow = { sid: string, room_id: string | null, room_title: string | null, title: string | null, header: string | null, footer: string | null, content: string, active_ts: number | null, message_id: number | null, };
 
 export type Snippet = { kind: string, text: string, spans: Array<[number, number]>, offset_ms: number | null, };
 
@@ -64,7 +66,7 @@ export type MessageHit = { id: number, msg_key: string, room_id: string, sender:
 
 export type WebSearchHit = { sender_name: string, sender_avatar: string | null, room_title: string, room_avatar: string | null, id: number, msg_key: string, room_id: string, sender: string, sent_ts: number, recalled: boolean, snippets: Array<Snippet>, attachment: SearchHitAttachment | null, forward_title: string | null, semantic: boolean, };
 
-export type StructuredFacets = { room: { [key in string]: number }, sender: { [key in string]: number }, kind: { [key in string]: number }, month: { [key in string]: number }, };
+export type StructuredFacets = { room: { [key in string]: number }, sender: { [key in string]: number }, kind: { [key in string]: number }, month: { [key in string]: number }, day: { [key in string]: number }, };
 
 export type MessageSearchResponse = { total: number, facets: StructuredFacets, hits: Array<MessageHit>, next_cursor: string | null, fallback: boolean, };
 
@@ -72,7 +74,11 @@ export type ArticleHit = { id: number, canonical_key: string, publisher_id: stri
 
 export type ArticleSearchResponse = { total: number, hits: Array<ArticleHit>, next_cursor: string | null, state_counts: { [key in string]: number }, month_facets?: { [key in string]: number }, fallback: boolean, };
 
-export type MaintenanceJobState = { running: boolean, last_run_ms: number | null, last_error: string | null, run_count: number, };
+export type MaintenanceErrorCode = "service_unreachable" | "source_blocked" | "rate_limited" | "busy" | "cancelled" | "io_error" | "internal";
+
+export type MaintenanceJobProgress = { done: number, total: number, };
+
+export type MaintenanceJobState = { running: boolean, last_run_ms: number | null, last_error: string | null, last_error_code: MaintenanceErrorCode | null, run_count: number, progress: MaintenanceJobProgress | null, };
 
 export type WebMessage = WebMessageRow;
 

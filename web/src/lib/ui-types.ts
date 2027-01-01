@@ -157,6 +157,7 @@ export interface SavedSearchFilters {
   sender?: string | null;
   kind?: string | null;
   tag?: string | null;
+  scope?: string | null;
   after?: number | null;
   before?: number | null;
   has_image?: boolean | null;
@@ -497,17 +498,6 @@ export interface FriendRequestRow {
   scene: number | null;
   is_sender: boolean;
   ts: number;
-}
-
-export interface SolitaireRow {
-  sid: string;
-  room_id?: string | null;
-  title: string | null;
-  room_title: string | null;
-  header: string | null;
-  content: string;
-  footer: string | null;
-  active_ts: number;
 }
 
 export interface AuthStatusResponse {

@@ -1398,15 +1398,17 @@ fn kind_mask_single_pass_faceting_across_segments_and_writer() {
     // FACET_NONE skips reading kind_mask and leaves defaults.
     let no_facets = ro.search_with_facets(&q, FACET_NONE).unwrap();
     assert_eq!(no_facets.total, 6);
+    assert!(no_facets.day_facets.is_empty());
     assert_eq!(no_facets.single_kind_counts, [0; 5]);
     assert_eq!(no_facets.multi_kind_mask, 0);
 
-    // FACET_KIND alone computes kind facets without room/sender/month facets.
+    // FACET_KIND alone computes kind facets without room/sender/month/day facets.
     let kind_only = ro.search_with_facets(&q, FACET_KIND).unwrap();
     assert_eq!(kind_only.total, 6);
     assert!(kind_only.facets.is_empty());
     assert!(kind_only.sender_facets.is_empty());
     assert!(kind_only.month_facets.is_empty());
+    assert!(kind_only.day_facets.is_empty());
     assert_eq!(kind_only.single_kind_counts, [2, 1, 0, 1, 1]);
     assert_eq!(kind_only.multi_kind_mask, expected_multi);
 }
@@ -1939,6 +1941,198 @@ fn smart_mode_min_should_match_paginates_and_respects_room_and_time_filters() {
         }
     }
     assert_eq!(collected, full.hits);
+}
+
+#[test]
+fn day_and_month_facets_respect_timezone_and_facet_mask() {
+    // 2026-03-31 20:00:00 UTC -> UTC+8 is 2026-04-01 04:00:00, UTC-5 is 2026-03-31 15:00:00.
+    let ts_mar31_20utc: i64 = 1_774_987_200;
+    // 2026-04-01 01:00:00 UTC -> UTC+8 is 2026-04-01 09:00:00, UTC-5 is 2026-03-31 20:00:00.
+    let ts_apr01_01utc: i64 = 1_775_005_200;
+    // 2026-04-01 12:00:00 UTC -> 2026-04-01 in UTC, UTC+8, and UTC-5.
+    let ts_apr01_12utc: i64 = 1_775_044_800;
+    // 2024-02-29 23:30:00 UTC -> leap day in UTC, 2024-03-01 at UTC+1.
+    let ts_leap_2330utc: i64 = 1_709_249_400;
+
+    // Direct helper checks across midnight, month, leap-day, clamping, and i64::MIN sentinel.
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_mar31_20utc, 0).as_deref(),
+        Some("2026-03-31")
+    );
+    assert_eq!(
+        unix_secs_to_month_string_with_tz(ts_mar31_20utc, 0).as_deref(),
+        Some("2026-03")
+    );
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_mar31_20utc, 480).as_deref(),
+        Some("2026-04-01")
+    );
+    assert_eq!(
+        unix_secs_to_month_string_with_tz(ts_mar31_20utc, 480).as_deref(),
+        Some("2026-04")
+    );
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_apr01_01utc, -300).as_deref(),
+        Some("2026-03-31")
+    );
+    assert_eq!(
+        unix_secs_to_month_string_with_tz(ts_apr01_01utc, -300).as_deref(),
+        Some("2026-03")
+    );
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_leap_2330utc, 0).as_deref(),
+        Some("2024-02-29")
+    );
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_leap_2330utc, 60).as_deref(),
+        Some("2024-03-01")
+    );
+    assert_eq!(unix_secs_to_day_string_with_tz(i64::MIN, 480), None);
+    assert_eq!(unix_secs_to_month_string_with_tz(i64::MIN, -480), None);
+    // Clamping to [-840, 840] (UTC-14..UTC+14): 2026-04-01 12:00 UTC + 14h = 2026-04-02 02:00.
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_apr01_12utc, 99_999).as_deref(),
+        Some("2026-04-02")
+    );
+    assert_eq!(
+        unix_secs_to_day_string_with_tz(ts_apr01_12utc, -99_999).as_deref(),
+        Some("2026-03-31")
+    );
+
+    let dir = TempDir::new().unwrap();
+    {
+        let mut writer = Lexical::open_incremental(dir.path(), "day-facet-epoch").unwrap();
+        let seg1 = vec![
+            Document {
+                key: 1,
+                version: 1,
+                room: 10,
+                sender: 1,
+                time: ts_mar31_20utc,
+                order: 1,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: "时区日历测试".into(),
+                }],
+            },
+            Document {
+                key: 2,
+                version: 1,
+                room: 10,
+                sender: 1,
+                time: ts_apr01_01utc,
+                order: 2,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: "时区日历测试".into(),
+                }],
+            },
+        ];
+        writer.apply(&seg1, &[], 1).unwrap();
+
+        // Second segment verifies cross-segment day/month merge parity and i64::MIN handling.
+        let seg2 = vec![
+            Document {
+                key: 3,
+                version: 1,
+                room: 10,
+                sender: 2,
+                time: ts_apr01_12utc,
+                order: 3,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: "时区日历测试".into(),
+                }],
+            },
+            Document {
+                key: 4,
+                version: 1,
+                room: 10,
+                sender: 2,
+                time: i64::MIN,
+                order: 4,
+                has_image: false,
+                passages: vec![Passage {
+                    kind: "body".into(),
+                    text: "时区日历测试".into(),
+                }],
+            },
+        ];
+        writer.apply(&seg2, &[], 2).unwrap();
+    }
+
+    let ro = LexicalReadOnly::open(dir.path(), "day-facet-epoch").unwrap();
+    let base_q = Query {
+        text: "时区日历测试".into(),
+        limit: 2,
+        ..Default::default()
+    };
+
+    // UTC (tz=0)
+    let utc = ro.search(&base_q).unwrap();
+    assert_eq!(utc.total, 4);
+    assert_eq!(
+        utc.day_facets,
+        BTreeMap::from([
+            ("2026-03-31".to_string(), 1),
+            ("2026-04-01".to_string(), 2),
+        ])
+    );
+    assert_eq!(
+        utc.month_facets,
+        BTreeMap::from([("2026-03".to_string(), 1), ("2026-04".to_string(), 2)])
+    );
+
+    // UTC+8 (tz=480): doc 1 shifts across midnight into 2026-04-01 / 2026-04.
+    let plus8_q = Query {
+        tz_offset_mins: 480,
+        ..base_q.clone()
+    };
+    let plus8 = ro.search(&plus8_q).unwrap();
+    assert_eq!(plus8.total, 4);
+    assert_eq!(
+        plus8.day_facets,
+        BTreeMap::from([("2026-04-01".to_string(), 3)])
+    );
+    assert_eq!(
+        plus8.month_facets,
+        BTreeMap::from([("2026-04".to_string(), 3)])
+    );
+    // Ranking and chronological cursor stay raw UTC regardless of tz_offset_mins.
+    assert_eq!(plus8.hits, utc.hits);
+    assert_eq!(plus8.next_cursor, utc.next_cursor);
+
+    // UTC-5 (tz=-300): doc 2 shifts back across midnight into 2026-03-31 / 2026-03.
+    let minus5_q = Query {
+        tz_offset_mins: -300,
+        relevance: true,
+        ..base_q.clone()
+    };
+    let minus5 = ro.search(&minus5_q).unwrap();
+    assert_eq!(minus5.total, 4);
+    assert_eq!(
+        minus5.day_facets,
+        BTreeMap::from([
+            ("2026-03-31".to_string(), 2),
+            ("2026-04-01".to_string(), 1),
+        ])
+    );
+    assert_eq!(
+        minus5.month_facets,
+        BTreeMap::from([("2026-03".to_string(), 2), ("2026-04".to_string(), 1)])
+    );
+
+    // Selective masks: FACET_MONTH alone vs FACET_DAY alone.
+    let month_only = ro.search_with_facets(&plus8_q, FACET_MONTH).unwrap();
+    assert_eq!(month_only.month_facets, plus8.month_facets);
+    assert!(month_only.day_facets.is_empty());
+
+    let day_only = ro.search_with_facets(&plus8_q, FACET_DAY).unwrap();
+    assert_eq!(day_only.day_facets, plus8.day_facets);
+    assert!(day_only.month_facets.is_empty());
 }
 
 

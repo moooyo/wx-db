@@ -16,6 +16,7 @@ import {
   navigate,
   parseJsonSafe,
   qs,
+  safeHttpUrl,
   stripLinkCardPrefix,
   subscribeReconnect,
 } from '../../lib/api';
@@ -667,6 +668,11 @@ export function SearchPreviewPane({
   const roomOwnerName = roomOwnerRow?.display_name || roomSummary?.owner || null;
   const roomSignature = roomSummary?.signature || roomContactProfile?.signature || null;
   const roomSolitaireTitle = latestSolitaire?.title || latestSolitaire?.header || null;
+  const roomSolitaireMsgId = latestSolitaire?.message_id ?? null;
+  const roomSolitaireRoomId =
+    target.kind === 'room'
+      ? latestSolitaire?.room_id || target.room.room_id
+      : latestSolitaire?.room_id || null;
   const artParagraphs = target.kind === 'art' ? extractArticleParagraphs(artDetail?.safe_html) : [];
 
   return (
@@ -920,7 +926,24 @@ export function SearchPreviewPane({
               {target.room.kind === 'group' && roomSolitaireTitle && (
                 <>
                   <dt>群接龙</dt>
-                  <dd>{roomSolitaireTitle}</dd>
+                  <dd>
+                    {roomSolitaireMsgId != null && roomSolitaireRoomId ? (
+                      <button
+                        type="button"
+                        className="lnk"
+                        style={{ fontSize: 'inherit', textAlign: 'left' }}
+                        onClick={() =>
+                          navigate(
+                            `/chat/${encodeURIComponent(roomSolitaireRoomId)}?around=${roomSolitaireMsgId}`
+                          )
+                        }
+                      >
+                        {roomSolitaireTitle}
+                      </button>
+                    ) : (
+                      roomSolitaireTitle
+                    )}
+                  </dd>
                 </>
               )}
               {target.room.kind === 'group' && roomMembers && roomMembers.length > 0 && (
@@ -994,8 +1017,39 @@ export function SearchPreviewPane({
 
           {target.kind === 'mom' &&
             (() => {
-              const media = parseJsonSafe<WebMomentMediaItem[]>(target.moment.media_json, []);
-              const first = media[0];
+              const m = target.moment;
+              const media = parseJsonSafe<WebMomentMediaItem[]>(m.media_json, []).filter(
+                (it) => it.blob_sha256 || it.thumb_sha256
+              );
+              const hasLink = Boolean(m.link_title || m.link_url || m.article_id != null);
+              const isLinkCoverOnly =
+                hasLink && media.length === 1 && media[0].kind !== 'video';
+              const displayMedia = isLinkCoverOnly ? [] : media;
+              const linkCoverSha =
+                m.cover_sha256 ||
+                (isLinkCoverOnly
+                  ? media[0].thumb_sha256 || media[0].blob_sha256 || null
+                  : null);
+              const linkLabel =
+                m.link_title || m.link_url || (m.article_id != null ? '未命名文章' : '');
+              const articleId = m.article_id;
+              const safeLink = safeHttpUrl(m.link_url);
+              const comments = m.comments_resolved || [];
+              const hasComments = comments.length > 0;
+              const linkInner = hasLink ? (
+                <>
+                  {linkCoverSha && (
+                    <img
+                      className="thumb"
+                      src={blobUrl(linkCoverSha, { thumb: 240 })}
+                      alt=""
+                      loading="lazy"
+                    />
+                  )}
+                  <span className="t2">{linkLabel}</span>
+                </>
+              ) : null;
+              const first = displayMedia[0];
               const isVideo = first?.kind === 'video';
               const coverOnly = Boolean(isVideo && !first?.blob_sha256);
               const thumbSha =
@@ -1008,9 +1062,9 @@ export function SearchPreviewPane({
                   thumbSha256: first?.thumb_sha256 || null,
                   kind: isVideo ? 'video' : 'image',
                   coverOnly,
-                  senderName: target.moment.author_name,
-                  senderAvatar: target.moment.author_avatar,
-                  sentTs: target.moment.posted_ts,
+                  senderName: m.author_name,
+                  senderAvatar: m.author_avatar,
+                  sentTs: m.posted_ts,
                   originRect: rect,
                 });
               };
@@ -1036,10 +1090,41 @@ export function SearchPreviewPane({
                     />
                   ) : null}
                   <div className="pvb">
-                    {target.moment.text && (
-                      <p style={{ whiteSpace: 'pre-wrap' }}>{target.moment.text}</p>
-                    )}
-                    {(target.moment.comments_resolved || []).map((c, i) => (
+                    {m.text && <p style={{ whiteSpace: 'pre-wrap' }}>{m.text}</p>}
+                    {hasLink &&
+                      (articleId != null ? (
+                        <button
+                          type="button"
+                          className="lkc"
+                          style={hasComments ? { marginBottom: 10 } : undefined}
+                          onClick={() => navigate(`/articles/${articleId}`)}
+                        >
+                          {linkInner}
+                        </button>
+                      ) : safeLink ? (
+                        <button
+                          type="button"
+                          className="lkc"
+                          style={hasComments ? { marginBottom: 10 } : undefined}
+                          onClick={() => {
+                            window.open(safeLink, '_blank', 'noopener,noreferrer');
+                          }}
+                        >
+                          {linkInner}
+                        </button>
+                      ) : (
+                        <div
+                          className="lkc"
+                          style={
+                            hasComments
+                              ? { cursor: 'default', marginBottom: 10 }
+                              : { cursor: 'default' }
+                          }
+                        >
+                          {linkInner}
+                        </div>
+                      ))}
+                    {comments.map((c, i) => (
                       <p key={i} className="meta">
                         <b style={{ color: 'var(--name)', fontWeight: 500 }}>{c.name}</b>
                         {c.reply_to_name ? `回复${c.reply_to_name}` : ''}：{c.content}

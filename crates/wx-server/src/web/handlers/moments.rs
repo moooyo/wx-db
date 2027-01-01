@@ -267,59 +267,68 @@ pub(in crate::web) async fn api_moments_search(
                     }
                     None => (None, None),
                 };
-                let mut stmt = db.conn().prepare(
-                    "SELECT m.id, m.tid, m.author,
-                            COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
-                            c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
-                            m.media_json, m.likes_json, m.comments_json, m.note,
-                            (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
-                             WHERE entity_kind = 'moment' AND entity_id = m.id)
-                     FROM moments m
-                     LEFT JOIN contacts c ON c.handle = m.author
-                     WHERE (?1 IS NULL OR m.author = ?1)
-                       AND (?2 IS NULL OR m.posted_ts >= ?2)
-                       AND (?3 IS NULL OR m.posted_ts < ?3)
-                       AND (?4 IS NULL OR m.posted_ts < ?4 OR (?5 IS NOT NULL AND m.posted_ts = ?4 AND m.id < ?5))
-                       AND (?7 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?7))
-                     ORDER BY m.posted_ts DESC, m.id DESC
-                     LIMIT ?6",
-                )?;
-                let mut rows = stmt.query(rusqlite::params![
-                    author.as_deref(),
-                    p.after,
-                    p.before,
-                    cur_ts,
-                    cur_id,
-                    lim + 1,
-                    tag_filter.as_deref()
-                ])?;
-                let cmap = st.cached_contact_display_map(db);
-                let mut hits = Vec::new();
-                let mut has_more = false;
-                while let Some(r) = rows.next()? {
-                    if hits.len() >= lim as usize {
-                        has_more = true;
-                        break;
+                let (mut raw_hits, has_more) = {
+                    let mut stmt = db.conn().prepare(
+                        "SELECT m.id, m.tid, m.author,
+                                COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
+                                c.avatar_sha256, m.posted_ts, m.text, m.location, m.link_title, m.link_url,
+                                m.media_json, m.likes_json, m.comments_json, m.note,
+                                (SELECT NULLIF(json_group_array(tag ORDER BY tag), '[]') FROM entity_tags
+                                 WHERE entity_kind = 'moment' AND entity_id = m.id)
+                         FROM moments m
+                         LEFT JOIN contacts c ON c.handle = m.author
+                         WHERE (?1 IS NULL OR m.author = ?1)
+                           AND (?2 IS NULL OR m.posted_ts >= ?2)
+                           AND (?3 IS NULL OR m.posted_ts < ?3)
+                           AND (?4 IS NULL OR m.posted_ts < ?4 OR (?5 IS NOT NULL AND m.posted_ts = ?4 AND m.id < ?5))
+                           AND (?7 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?7))
+                         ORDER BY m.posted_ts DESC, m.id DESC
+                         LIMIT ?6",
+                    )?;
+                    let mut rows = stmt.query(rusqlite::params![
+                        author.as_deref(),
+                        p.after,
+                        p.before,
+                        cur_ts,
+                        cur_id,
+                        lim + 1,
+                        tag_filter.as_deref()
+                    ])?;
+                    let mut raw_hits = Vec::new();
+                    let mut has_more = false;
+                    while let Some(r) = rows.next()? {
+                        if raw_hits.len() >= lim as usize {
+                            has_more = true;
+                            break;
+                        }
+                        raw_hits.push(MomentRow {
+                            id: r.get(0)?,
+                            tid: r.get(1)?,
+                            author: r.get(2)?,
+                            author_name: r.get(3)?,
+                            author_avatar: r.get(4)?,
+                            posted_ts: r.get(5)?,
+                            text: r.get(6)?,
+                            location: r.get(7)?,
+                            link_title: r.get(8)?,
+                            link_url: r.get(9)?,
+                            media_json: r.get(10)?,
+                            likes_json: r.get(11)?,
+                            comments_json: r.get(12)?,
+                            note: r.get(13)?,
+                            tags_json: r.get(14)?,
+                            article_id: None,
+                            cover_sha256: None,
+                        });
                     }
-                    let m = MomentRow {
-                        id: r.get(0)?,
-                        tid: r.get(1)?,
-                        author: r.get(2)?,
-                        author_name: r.get(3)?,
-                        author_avatar: r.get(4)?,
-                        posted_ts: r.get(5)?,
-                        text: r.get(6)?,
-                        location: r.get(7)?,
-                        link_title: r.get(8)?,
-                        link_url: r.get(9)?,
-                        media_json: r.get(10)?,
-                        likes_json: r.get(11)?,
-                        comments_json: r.get(12)?,
-                        note: r.get(13)?,
-                        tags_json: r.get(14)?,
-                    };
-                    hits.push(enrich_moment(m, &cmap));
-                }
+                    (raw_hits, has_more)
+                };
+                db.hydrate_moment_articles(&mut raw_hits)?;
+                let cmap = st.cached_contact_display_map(db);
+                let hits: Vec<WebMomentRow> = raw_hits
+                    .into_iter()
+                    .map(|m| enrich_moment(m, &cmap))
+                    .collect();
                 let next_cursor = if has_more {
                     hits.last()
                         .map(|h| format!("{}:{}", h.moment.posted_ts, h.moment.id))
@@ -349,6 +358,7 @@ pub(in crate::web) async fn api_moments_search(
             limit: p.limit.unwrap_or(30).clamp(1, 200),
             relevance,
             mode,
+            tz_offset_mins: 0,
         };
         match super::hybrid::search_moments_hybrid(
             st,

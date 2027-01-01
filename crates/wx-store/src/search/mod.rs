@@ -31,8 +31,8 @@ use fts::{execute_article_search_fts, execute_moment_search_fts};
 pub(crate) use index::pending_message_count;
 pub use index::{
     compact_message_index, ensure_index_dir, has_pending_messages, rebuild, rebuild_begin,
-    rebuild_finalize_commit, rebuild_lock_free, resolve_active_dir, sync_dirty, RebuildSession,
-    StagedRebuild,
+    rebuild_finalize_commit, rebuild_lock_free, rebuild_with_progress, resolve_active_dir,
+    sync_dirty, sync_dirty_with_progress, RebuildBusyError, RebuildSession, StagedRebuild,
 };
 use messages::{execute_message_search, execute_message_search_ids};
 pub(crate) use messages::populate_hit_blob_ref_counts;
@@ -68,6 +68,8 @@ pub struct MessageSearchQuery {
     pub skip_facets: bool,
     #[serde(default)]
     pub mode: SearchMode,
+    #[serde(default)]
+    pub tz_offset_mins: i32,
 }
 
 /// Cached ordinal -> identifier lookup maps for resolving Tantivy facet keys without scanning `messages`.
@@ -128,6 +130,7 @@ pub struct StructuredFacets {
     pub sender: BTreeMap<String, usize>,
     pub kind: BTreeMap<String, usize>,
     pub month: BTreeMap<String, usize>,
+    pub day: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +169,8 @@ pub struct ArticleSearchQuery {
     pub relevance: bool,
     #[serde(default)]
     pub mode: SearchMode,
+    #[serde(default)]
+    pub tz_offset_mins: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +221,8 @@ pub struct MomentSearchQuery {
     pub relevance: bool,
     #[serde(default)]
     pub mode: SearchMode,
+    #[serde(default)]
+    pub tz_offset_mins: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -362,6 +369,7 @@ impl SearchReader {
             relevance: false,
             mode: q.mode,
             fallback: false,
+            tz_offset_mins: q.tz_offset_mins,
         };
         let cnt = self.messages.count(&lex_q)?;
         if cnt == 0

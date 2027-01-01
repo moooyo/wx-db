@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
     time::{Duration, SystemTime},
@@ -526,6 +526,17 @@ pub fn verify_blobs_parallel(
     paths: &ArchivePaths,
     blobs: &[(String, u64)],
 ) -> Result<VerifyReport> {
+    verify_blobs_parallel_with_progress(paths, blobs, |_, _| {})
+}
+
+/// Lock-free parallel SHA-256 verification with `(done, total)` progress reporting.
+pub fn verify_blobs_parallel_with_progress<F: Fn(u64, u64) + Sync>(
+    paths: &ArchivePaths,
+    blobs: &[(String, u64)],
+    on_progress: F,
+) -> Result<VerifyReport> {
+    let total = blobs.len() as u64;
+    on_progress(0, total);
     if blobs.is_empty() {
         return Ok(VerifyReport {
             checked: 0,
@@ -535,6 +546,9 @@ pub fn verify_blobs_parallel(
         });
     }
 
+    let checked = AtomicU64::new(0);
+    let on_progress_ref = &on_progress;
+    let checked_ref = &checked;
     let check_chunk = |chunk: &[(String, u64)]| -> Result<(usize, Vec<String>, Vec<String>)> {
         let mut ok = 0usize;
         let mut missing = Vec::new();
@@ -543,16 +557,18 @@ pub fn verify_blobs_parallel(
             let p = object_path(paths, sha256)?;
             if !p.exists() {
                 missing.push(sha256.clone());
-                continue;
-            }
-            match sha256_file(&p) {
-                Ok((actual, len)) if actual == *sha256 && len == *expected_len => {
-                    ok += 1;
+            } else {
+                match sha256_file(&p) {
+                    Ok((actual, len)) if actual == *sha256 && len == *expected_len => {
+                        ok += 1;
+                    }
+                    _ => {
+                        corrupt.push(sha256.clone());
+                    }
                 }
-                _ => {
-                    corrupt.push(sha256.clone());
-                }
             }
+            let done = checked_ref.fetch_add(1, Ordering::Relaxed) + 1;
+            on_progress_ref(done, total);
         }
         Ok((ok, missing, corrupt))
     };
@@ -571,6 +587,7 @@ pub fn verify_blobs_parallel(
         let mut all_corrupt = Vec::new();
         std::thread::scope(|scope| -> Result<()> {
             let mut handles = Vec::with_capacity(workers);
+            let check_chunk = &check_chunk;
             for chunk in blobs.chunks(chunk_size) {
                 handles.push(scope.spawn(move || check_chunk(chunk)));
             }
@@ -599,11 +616,19 @@ pub fn verify_blobs_parallel(
 /// Phase 1+2 of lock-free verification: snapshot `present` blobs read-only and hash them in parallel
 /// without acquiring `write.lock`.
 pub fn verify_blobs_readonly(root: &Path) -> Result<VerifyReport> {
+    verify_blobs_readonly_with_progress(root, |_, _| {})
+}
+
+/// Phase 1+2 of lock-free verification with `(done, total)` progress reporting.
+pub fn verify_blobs_readonly_with_progress<F: Fn(u64, u64) + Sync>(
+    root: &Path,
+    on_progress: F,
+) -> Result<VerifyReport> {
     let ro = ArchiveDb::open_readonly(root)?;
     let paths = ro.paths().clone();
     let blobs = ro.list_present_blobs()?;
     drop(ro);
-    verify_blobs_parallel(&paths, &blobs)
+    verify_blobs_parallel_with_progress(&paths, &blobs, on_progress)
 }
 
 /// Phase 3 of verification: persist `last_verify_ms` and `corrupt_blobs` into `archive.db`.
@@ -929,6 +954,64 @@ mod tests {
         let (sha2, _) = batch2.put_bytes_staged(&paths, b"shard-durability-second")?;
         batch2.flush_confirmed(&paths)?;
         assert!(object_path(&paths, &sha2)?.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_blobs_with_progress_reports_all_outcomes_including_parallel() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "personal")?;
+        let now = now_ms();
+
+        // Create 12 blobs (> 8 to exercise the parallel worker pool):
+        // 10 valid, 1 missing on disk, 1 corrupted on disk.
+        let mut shas = Vec::new();
+        for i in 0..12u32 {
+            let payload = format!("verify-progress-blob-{i:02}");
+            let (sha, len) = put_bytes(db.paths(), payload.as_bytes())?;
+            db.conn().execute(
+                "INSERT INTO blobs (sha256, bytes, mime, media_kind, status, first_seen_ms)
+                 VALUES (?1, ?2, 'application/octet-stream', 'file', 'present', ?3)",
+                rusqlite::params![sha, len as i64, now],
+            )?;
+            shas.push((sha, len));
+        }
+
+        // Delete one blob to simulate missing.
+        fs::remove_file(object_path(db.paths(), &shas[10].0)?)?;
+        // Overwrite one blob to simulate corruption.
+        let corrupt_path = object_path(db.paths(), &shas[11].0)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&corrupt_path, fs::Permissions::from_mode(0o644))?;
+        }
+        fs::write(&corrupt_path, b"corrupted-bytes-xx")?;
+
+        let events: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        let rep = verify_blobs_readonly_with_progress(tmp.path(), |done, total| {
+            events.lock().unwrap().push((done, total));
+        })?;
+        assert_eq!(rep.checked, 12);
+        assert_eq!(rep.ok, 10);
+        assert_eq!(rep.missing, vec![shas[10].0.clone()]);
+        assert_eq!(rep.corrupt, vec![shas[11].0.clone()]);
+
+        let recorded = events.into_inner().unwrap();
+        assert_eq!(recorded.first(), Some(&(0, 12)));
+        assert_eq!(recorded.len(), 13, "expected initial (0, 12) plus 12 per-blob updates");
+        assert!(recorded.iter().all(|&(_, total)| total == 12));
+        let mut dones: Vec<u64> = recorded.iter().map(|&(d, _)| d).collect();
+        dones.sort_unstable();
+        assert_eq!(dones, (0..=12).collect::<Vec<u64>>());
+
+        // Empty blob slice still fires initial (0, 0) cleanly.
+        let empty_events: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+        let empty_rep = verify_blobs_parallel_with_progress(db.paths(), &[], |done, total| {
+            empty_events.lock().unwrap().push((done, total));
+        })?;
+        assert_eq!(empty_rep.checked, 0);
+        assert_eq!(empty_events.into_inner().unwrap(), vec![(0, 0)]);
         Ok(())
     }
 }

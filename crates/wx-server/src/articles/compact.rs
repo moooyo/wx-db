@@ -57,10 +57,11 @@ pub struct CompactReport {
 
 /// Lock-free batched compaction accepting an async commit callback so long-running `wx-server`
 /// routes brief per-batch commits through `WriteActor` without holding `write.lock` during CPU work.
-pub async fn compact_article_blobs_with_commit<F, Fut>(
+pub async fn compact_article_blobs_with_commit<F, Fut, P>(
     root: &Path,
     opts: CompactOptions,
     mut commit: F,
+    mut on_progress: P,
 ) -> Result<CompactReport>
 where
     F: FnMut(
@@ -71,6 +72,7 @@ where
         >,
     ) -> Fut,
     Fut: std::future::Future<Output = Result<crate::db::ArticleBlobReplaceOutcome>>,
+    P: FnMut(u64, u64),
 {
     let root_ro = root.to_path_buf();
     let (paths, html_shas, image_shas) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -106,6 +108,9 @@ where
         dry_run: opts.dry_run,
         ..Default::default()
     };
+    let total = (html_shas.len() + image_shas.len()) as u64;
+    let mut done = 0u64;
+    on_progress(0, total);
     let mut remaining_budget = if opts.limit == 0 {
         usize::MAX
     } else {
@@ -206,6 +211,8 @@ where
             report.blobs_removed += outcome.blobs_removed;
             remaining_budget = remaining_budget.saturating_sub(count);
         }
+        done = (done + take as u64).min(total);
+        on_progress(done, total);
     }
 
     // 2. Compact PNG and animated GIF article image blobs to lossless WebP.
@@ -213,6 +220,7 @@ where
         if remaining_budget == 0 {
             break;
         }
+        let chunk_len = chunk.len() as u64;
         let slice = chunk.to_vec();
         let paths_c = paths.clone();
         let dry_run = opts.dry_run;
@@ -303,6 +311,8 @@ where
             report.blobs_removed += outcome.blobs_removed;
             remaining_budget = remaining_budget.saturating_sub(count);
         }
+        done = (done + chunk_len).min(total);
+        on_progress(done, total);
     }
 
     Ok(report)
@@ -314,17 +324,22 @@ pub async fn compact_article_blobs_lock_free(
     opts: CompactOptions,
 ) -> Result<CompactReport> {
     let root_rw = root.to_path_buf();
-    compact_article_blobs_with_commit(root, opts, move |apply| {
-        let root_rw = root_rw.clone();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                let mut db = ArchiveDb::open(&root_rw)?;
-                apply(&mut db)
-            })
-            .await
-            .context("compact commit task panicked")?
-        }
-    })
+    compact_article_blobs_with_commit(
+        root,
+        opts,
+        move |apply| {
+            let root_rw = root_rw.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut db = ArchiveDb::open(&root_rw)?;
+                    apply(&mut db)
+                })
+                .await
+                .context("compact commit task panicked")?
+            }
+        },
+        |_, _| {},
+    )
     .await
 }
 

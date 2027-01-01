@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seed a self-contained, zero-personal-data demo archive for wx-db Web UI styling & QA.
 
-Covers every rich message type supported by `src/wechat/rich.rs` and every Web UI route:
+Covers every rich message type supported by `crates/wx-protocol/src/rich/` and every Web UI route:
   - Plain text, reply/quote (49,57), image + OCR + repeated same-image (3,0),
     playable WAV voice + Whisper transcript segments (34,0), video + cover (43,0),
     archived sticker (47,0), PDF/XLSX/ZIP files (49,6), location (48,0),
@@ -365,6 +365,7 @@ def seed(root: str, bin_path: str) -> None:
         msg("hike@chatroom", 102, "wxid_lzx", 49, 87, base_day1 + 120, 2, "[群公告] 周日 06:40 灵隐公交站集合，带头灯、防风壳和热姜茶，全长 6.2 km。"),
         msg("hike@chatroom", 103, "wxid_lzx", 1, 0, base_day1 + 300, 3, "早！周日北高峰路线确认一下：灵隐寺 → 韬光古道 → 北高峰 → 老和山，沿途补给点只有韬光寺茶室。"),
         msg("hike@chatroom", 104, "wxid_cyz", 49, 57, base_day1 + 420, 4, "收到，我早上六点二十就到灵隐站等大家，顺便带三脚架拍云海。", reply_to="srv:hike@chatroom:103"),
+        msg("hike@chatroom", 130, "wxid_zy", 1, 0, base_day1 + 500, 30, "#接龙\n周日北高峰清晨看日出报名接龙\n\n1. 林知夏（带急救包）\n2. 陈一舟（带热姜茶）\n3. 王可（带备用头灯）\n4. 周屿"),
         msg("hike@chatroom", 105, "wxid_cyz", 3, 0, base_day1 + 600, 5, "", atts=[
             {"slot": "0", "role": "image", "quality": "original", "blob_sha256": imgs[0][0], "thumb_sha256": imgs[0][0], "width": 360, "height": 240}
         ]),
@@ -475,6 +476,7 @@ def seed(root: str, bin_path: str) -> None:
         msg("design@chatroom", 302, "wxid_me", 3, 0, 1795000000, 2, "", outgoing=True, atts=[
             {"slot": "0", "role": "image", "quality": "original", "blob_sha256": imgs[2][0], "thumb_sha256": imgs[2][0], "width": 280, "height": 280}
         ]),
+        msg("design@chatroom", 306, "wxid_me", 1, 0, 1796000000, 6, "#接龙\n周四晚团建餐厅投票接龙\n\n1. 杭帮菜馆（陈一舟、林知夏）\n2. 潮汕牛肉火锅（我）", outgoing=True),
         msg("design@chatroom", 303, "wxid_cyz", 49, 2000, 1796100000, 3, "[发起转账 ¥120.00] 聚餐多转退回", raw={
             "content": "<msg><appmsg><type>2000</type><wcpayinfo><feedesc>￥120.00</feedesc><pay_memo>聚餐多转退回</pay_memo><paysubtype>4</paysubtype><transferid>tr_demo_3</transferid></wcpayinfo></appmsg></msg>"
         }),

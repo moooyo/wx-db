@@ -1,6 +1,133 @@
 //! Domain queries for articles, Moments, emoticons, solitaires, friend requests, saved searches,
 //! tags, statements, and transfers.
 use super::super::*;
+use super::SQL_IN_CHUNK_SIZE;
+
+struct SolitaireMsgCandidate {
+    id: i64,
+    sent_ts: i64,
+    sort_seq: i64,
+    recalled: bool,
+    text: String,
+}
+
+fn strip_solitaire_marker(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("#接龙") {
+            s = rest.trim();
+        } else if let Some(rest) = s.strip_prefix("#Group Note") {
+            s = rest.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_solitaire_entry_prefix(line: &str) -> &str {
+    let s = strip_solitaire_marker(line);
+    let bytes = s.as_bytes();
+    let mut digits_end = 0;
+    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+        digits_end += 1;
+    }
+    if digits_end > 0 {
+        let rest = &s[digits_end..];
+        for sep in [".", "、", "．", ")", "）"] {
+            if let Some(after_sep) = rest.strip_prefix(sep) {
+                return after_sep.trim();
+            }
+        }
+    }
+    s
+}
+
+fn extract_solitaire_subject_needle(s: &SolitaireRow) -> Option<String> {
+    for src in [s.header.as_deref(), s.title.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for line in src.lines() {
+            let cleaned = strip_solitaire_marker(line);
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_solitaire_entry_needles(s: &SolitaireRow) -> Vec<String> {
+    let text: std::borrow::Cow<'_, str> = if s.content.contains("<solitaire") {
+        let parsed = wx_protocol::rich::parse_solitaire_content(&s.content, |_| None);
+        if parsed == s.content {
+            return Vec::new();
+        }
+        std::borrow::Cow::Owned(parsed)
+    } else {
+        std::borrow::Cow::Borrowed(s.content.as_str())
+    };
+
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let cleaned = strip_solitaire_entry_prefix(line);
+        if cleaned.chars().count() < 2 || cleaned.starts_with("wxid_") {
+            continue;
+        }
+        if seen.insert(cleaned.to_string()) {
+            all.push(cleaned.to_string());
+        }
+    }
+    if all.len() <= 6 {
+        return all;
+    }
+    let mut kept = Vec::with_capacity(6);
+    kept.extend(all[..4].iter().cloned());
+    kept.extend(all[all.len() - 2..].iter().cloned());
+    kept
+}
+
+fn select_best_solitaire_candidate(
+    candidates: &[SolitaireMsgCandidate],
+    subject_needle: Option<&str>,
+    entry_needles: &[String],
+    active_ts: Option<i64>,
+    allow_tight_time_only: bool,
+) -> Option<i64> {
+    candidates
+        .iter()
+        .filter_map(|cand| {
+            let subject_match = subject_needle.is_some_and(|n| cand.text.contains(n));
+            let entry_matches = entry_needles
+                .iter()
+                .filter(|n| cand.text.contains(n.as_str()))
+                .count();
+            let time_dist = active_ts
+                .map(|ts| cand.sent_ts.abs_diff(ts))
+                .unwrap_or(u64::MAX);
+            let qualified =
+                subject_match || entry_matches > 0 || (allow_tight_time_only && time_dist <= 5);
+            if !qualified {
+                return None;
+            }
+            Some((
+                (
+                    !cand.recalled,
+                    subject_match,
+                    entry_matches,
+                    std::cmp::Reverse(time_dist),
+                    cand.sent_ts,
+                    cand.sort_seq,
+                    cand.id,
+                ),
+                cand.id,
+            ))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, id)| id)
+}
 
 impl ArchiveDb {
     pub fn list_emoticon_packages(&self) -> Result<Vec<EmoticonPackageRow>> {
@@ -127,30 +254,150 @@ impl ArchiveDb {
         limit: usize,
     ) -> Result<Vec<SolitaireRow>> {
         let room_filter = room_id.map(str::trim).filter(|s| !s.is_empty());
-        let mut stmt = self.conn.prepare(
-            "SELECT s.sid, s.room_id,
-                    COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), s.room_id) AS room_title,
-                    s.title, s.header, s.footer, s.content, s.active_ts
-             FROM solitaires s
-             LEFT JOIN contacts c ON c.handle = s.room_id
-             WHERE (?1 IS NULL OR s.room_id = ?1)
-             ORDER BY COALESCE(s.active_ts, 0) DESC LIMIT ?2",
-        )?;
-        let mut rows = stmt.query(params![room_filter, limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(SolitaireRow {
-                sid: r.get(0)?,
-                room_id: r.get(1)?,
-                room_title: r.get(2)?,
-                title: r.get(3)?,
-                header: r.get(4)?,
-                footer: r.get(5)?,
-                content: r.get(6)?,
-                active_ts: r.get(7)?,
-            });
+        let mut out = {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.sid, s.room_id,
+                        COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), s.room_id) AS room_title,
+                        s.title, s.header, s.footer, s.content, s.active_ts
+                 FROM solitaires s
+                 LEFT JOIN contacts c ON c.handle = s.room_id
+                 WHERE (?1 IS NULL OR s.room_id = ?1)
+                 ORDER BY COALESCE(s.active_ts, 0) DESC LIMIT ?2",
+            )?;
+            let mut rows = stmt.query(params![room_filter, limit as i64])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(SolitaireRow {
+                    sid: r.get(0)?,
+                    room_id: r.get(1)?,
+                    room_title: r.get(2)?,
+                    title: r.get(3)?,
+                    header: r.get(4)?,
+                    footer: r.get(5)?,
+                    content: r.get(6)?,
+                    active_ts: r.get(7)?,
+                    message_id: None,
+                });
+            }
+            out
+        };
+        for row in &mut out {
+            row.message_id = self.resolve_solitaire_message_id(row)?;
         }
         Ok(out)
+    }
+
+    fn resolve_solitaire_message_id(&self, s: &SolitaireRow) -> Result<Option<i64>> {
+        let Some(rid) = s
+            .room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        else {
+            return Ok(None);
+        };
+        let active_ts = s
+            .active_ts
+            .filter(|&t| t > 0)
+            .map(|t| if t > 10_000_000_000 { t / 1000 } else { t });
+        let subject_needle = extract_solitaire_subject_needle(s);
+        let entry_needles = extract_solitaire_entry_needles(s);
+
+        fn read_solitaire_candidate(
+            r: &rusqlite::Row<'_>,
+        ) -> rusqlite::Result<SolitaireMsgCandidate> {
+            Ok(SolitaireMsgCandidate {
+                id: r.get(0)?,
+                sent_ts: r.get(1)?,
+                sort_seq: r.get(2)?,
+                recalled: r.get::<_, i64>(3)? != 0,
+                text: r.get(4)?,
+            })
+        }
+
+        // Pass 1: tight indexed time window around `active_ts` via `idx_messages_timeline`.
+        if let Some(ts) = active_ts {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, sent_ts, sort_seq, recalled, text
+                 FROM messages
+                 WHERE room_id = ?1
+                   AND sent_ts BETWEEN ?2 AND ?3
+                   AND (msg_type = 1 OR (msg_type = 49 AND sub_type IN (1, 53)))
+                   AND (instr(text, '#接龙') > 0 OR instr(text, '#Group Note') > 0)
+                 ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                 LIMIT 32",
+            )?;
+            let cands = stmt
+                .query_map(
+                    params![rid, ts.saturating_sub(3600), ts.saturating_add(3600)],
+                    read_solitaire_candidate,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if let Some(mid) = select_best_solitaire_candidate(
+                &cands,
+                subject_needle.as_deref(),
+                &entry_needles,
+                active_ts,
+                true,
+            ) {
+                return Ok(Some(mid));
+            }
+        }
+
+        if subject_needle.is_none() && entry_needles.is_empty() {
+            return Ok(None);
+        }
+
+        // Pass 2: bounded backward scan (capped at 500 indexed rows) using two dedicated
+        // statements so SQLite always seeks `idx_messages_timeline`.
+        let cands = if let Some(ts) = active_ts {
+            let mut stmt = self.conn.prepare_cached(
+                "WITH recent AS MATERIALIZED (
+                     SELECT id, sent_ts, sort_seq, recalled, msg_type, sub_type, text
+                     FROM messages
+                     WHERE room_id = ?1 AND sent_ts <= ?2
+                     ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                     LIMIT 500
+                 )
+                 SELECT id, sent_ts, sort_seq, recalled, text
+                 FROM recent
+                 WHERE (msg_type = 1 OR (msg_type = 49 AND sub_type IN (1, 53)))
+                   AND (instr(text, '#接龙') > 0 OR instr(text, '#Group Note') > 0)",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![rid, ts.saturating_add(86_400)],
+                    read_solitaire_candidate,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "WITH recent AS MATERIALIZED (
+                     SELECT id, sent_ts, sort_seq, recalled, msg_type, sub_type, text
+                     FROM messages
+                     WHERE room_id = ?1
+                     ORDER BY sent_ts DESC, sort_seq DESC, id DESC
+                     LIMIT 500
+                 )
+                 SELECT id, sent_ts, sort_seq, recalled, text
+                 FROM recent
+                 WHERE (msg_type = 1 OR (msg_type = 49 AND sub_type IN (1, 53)))
+                   AND (instr(text, '#接龙') > 0 OR instr(text, '#Group Note') > 0)",
+            )?;
+            let rows = stmt
+                .query_map(params![rid], read_solitaire_candidate)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        Ok(select_best_solitaire_candidate(
+            &cands,
+            subject_needle.as_deref(),
+            &entry_needles,
+            active_ts,
+            false,
+        ))
     }
 
     pub fn list_friend_requests(&self, limit: usize) -> Result<Vec<FriendRequestRow>> {
@@ -505,6 +752,143 @@ impl ArchiveDb {
         Ok(())
     }
 
+    /// Batch-hydrate `article_id` and `cover_sha256` for Moment rows whose `link_url` matches an
+    /// archived article in `articles` via normalized `canonical_key` (primary unique-index lookup)
+    /// or `canonical_url` fallback (indexed via `idx_articles_canonical_url`).
+    pub fn hydrate_moment_articles(&self, rows: &mut [MomentRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        struct Candidate {
+            row_idx: usize,
+            raw_url: String,
+            canonical_key: String,
+            canonical_url: String,
+            fetch_url: String,
+        }
+
+        let mut candidates = Vec::new();
+        for (row_idx, row) in rows.iter().enumerate() {
+            let Some(raw) = row
+                .link_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some((canonical_key, canonical_url, fetch_url)) =
+                wx_protocol::push::normalize_article_url(raw)
+            else {
+                continue;
+            };
+            candidates.push(Candidate {
+                row_idx,
+                raw_url: raw.to_string(),
+                canonical_key,
+                canonical_url,
+                fetch_url,
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let mut keys: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.canonical_key.as_str())
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let mut by_key: HashMap<String, (i64, Option<String>)> = HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT a.canonical_key, a.id,
+                        (SELECT aa.blob_sha256
+                         FROM article_assets aa
+                         JOIN blobs b ON b.sha256 = aa.blob_sha256
+                         WHERE aa.article_id = a.id
+                           AND aa.blob_sha256 != ''
+                           AND b.status = 'present'
+                         ORDER BY aa.url ASC
+                         LIMIT 1) AS cover_sha256
+                 FROM articles a
+                 WHERE a.canonical_key IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut qrows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(r) = qrows.next()? {
+                by_key.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+            }
+        }
+
+        let mut unmatched = Vec::new();
+        for c in &candidates {
+            if let Some((art_id, cover)) = by_key.get(&c.canonical_key) {
+                rows[c.row_idx].article_id = Some(*art_id);
+                rows[c.row_idx].cover_sha256 = cover.clone();
+            } else {
+                unmatched.push(c);
+            }
+        }
+        if unmatched.is_empty() {
+            return Ok(());
+        }
+
+        let mut urls: Vec<&str> = Vec::with_capacity(unmatched.len() * 3);
+        for c in &unmatched {
+            urls.push(c.canonical_url.as_str());
+            if c.fetch_url != c.canonical_url {
+                urls.push(c.fetch_url.as_str());
+            }
+            if c.raw_url != c.canonical_url && c.raw_url != c.fetch_url {
+                urls.push(c.raw_url.as_str());
+            }
+        }
+        urls.sort_unstable();
+        urls.dedup();
+
+        let mut by_url: HashMap<String, (i64, Option<String>)> = HashMap::with_capacity(urls.len());
+        for chunk in urls.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT a.canonical_url, a.id,
+                        (SELECT aa.blob_sha256
+                         FROM article_assets aa
+                         JOIN blobs b ON b.sha256 = aa.blob_sha256
+                         WHERE aa.article_id = a.id
+                           AND aa.blob_sha256 != ''
+                           AND b.status = 'present'
+                         ORDER BY aa.url ASC
+                         LIMIT 1) AS cover_sha256
+                 FROM articles a
+                 WHERE a.canonical_url IN ({placeholders})
+                 ORDER BY a.id ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut qrows = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+            while let Some(r) = qrows.next()? {
+                by_url.entry(r.get(0)?).or_insert((r.get(1)?, r.get(2)?));
+            }
+        }
+
+        for c in unmatched {
+            let matched = by_url
+                .get(&c.canonical_url)
+                .or_else(|| by_url.get(&c.fetch_url))
+                .or_else(|| by_url.get(&c.raw_url));
+            if let Some((art_id, cover)) = matched {
+                rows[c.row_idx].article_id = Some(*art_id);
+                rows[c.row_idx].cover_sha256 = cover.clone();
+            }
+        }
+
+        Ok(())
+    }
+
     fn query_moments_sql<P: rusqlite::Params>(
         &self,
         clause: &str,
@@ -521,28 +905,34 @@ impl ArchiveDb {
              LEFT JOIN contacts c ON c.handle = m.author
              {clause}"
         );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(params)?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(MomentRow {
-                id: r.get(0)?,
-                tid: r.get(1)?,
-                author: r.get(2)?,
-                author_name: r.get(3)?,
-                author_avatar: r.get(4)?,
-                posted_ts: r.get(5)?,
-                text: r.get(6)?,
-                location: r.get(7)?,
-                link_title: r.get(8)?,
-                link_url: r.get(9)?,
-                media_json: r.get(10)?,
-                likes_json: r.get(11)?,
-                comments_json: r.get(12)?,
-                note: r.get(13)?,
-                tags_json: r.get(14)?,
-            });
-        }
+        let mut out = {
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params)?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(MomentRow {
+                    id: r.get(0)?,
+                    tid: r.get(1)?,
+                    author: r.get(2)?,
+                    author_name: r.get(3)?,
+                    author_avatar: r.get(4)?,
+                    posted_ts: r.get(5)?,
+                    text: r.get(6)?,
+                    location: r.get(7)?,
+                    link_title: r.get(8)?,
+                    link_url: r.get(9)?,
+                    media_json: r.get(10)?,
+                    likes_json: r.get(11)?,
+                    comments_json: r.get(12)?,
+                    note: r.get(13)?,
+                    tags_json: r.get(14)?,
+                    article_id: None,
+                    cover_sha256: None,
+                });
+            }
+            out
+        };
+        self.hydrate_moment_articles(&mut out)?;
         Ok(out)
     }
 

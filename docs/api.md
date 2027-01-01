@@ -221,6 +221,7 @@ Full-text search over chat bodies, image OCR, voice transcripts, forwarded recor
 | `sender` | string | no | Filter to a single sender `handle` |
 | `after` | integer | no | Lower bound `sent_ts` (inclusive) |
 | `before` | integer | no | Upper bound `sent_ts` (exclusive) |
+| `tz` | integer | no | Caller timezone offset in minutes from UTC (clamped to `[-840, 840]`, default `0`; e.g. `480` for UTC+8) used to bucket `facets.month` and `facets.day` |
 | `kind` | string | no | One of `body`, `ocr`, `voice`, `forward`, `file` |
 | `tag` | string | no | Restrict to entities carrying the exact user tag in `entity_tags` |
 | `has_image` | boolean | no | Restrict to messages with an image attachment |
@@ -228,9 +229,10 @@ Full-text search over chat bodies, image OCR, voice transcripts, forwarded recor
 | `exclude` | string | no | Space-separated terms to exclude |
 | `limit` | integer | no | Page size (default `30`) |
 | `relevance` | boolean | no | Sort by BM25 relevance instead of reverse chronological |
+| `facets` | boolean | no | Set `false` to skip facet computation (returns empty facet maps) |
 | `cursor` | string | no | Continuation cursor from `next_cursor` |
 
-Response includes **disjunctive** structured facets (each facet dimension drops its own active filter):
+Response includes **disjunctive** structured facets (each facet dimension drops its own active filter; `month` and `day` drop both `after` and `before` and bucket timestamps in the caller's `tz` offset):
 
 ```json
 {
@@ -239,7 +241,8 @@ Response includes **disjunctive** structured facets (each facet dimension drops 
     "room": { "room_1@chatroom": 9 },
     "sender": { "wxid_bob": 3 },
     "kind": { "body": 8, "ocr": 2, "voice": 1, "file": 1 },
-    "month": { "2026-12": 7, "2026-11": 5 }
+    "month": { "2026-12": 7, "2026-11": 5 },
+    "day": { "2026-12-24": 4, "2026-12-18": 3, "2026-11-29": 5 }
   },
   "facet_titles": { "room_1@chatroom": "Engineering Group", "wxid_bob": "Bob" },
   "next_cursor": "c:1700000000:12:1024",
@@ -277,7 +280,7 @@ Accepts the same filter parameters as `GET /api/search` and returns cross-domain
 
 ### `GET /api/search/overview`
 
-Aggregated overview endpoint for the "All" search tab. Accepts the same filter parameters as `GET /api/search` and returns `counts` plus top previews across `messages`, `directory`, `images`, `files`, `moments`, `articles`, `transfers`, and `ledger` in a single HTTP round-trip and single `ReadPool` lease.
+Aggregated overview endpoint for the "All" search tab. Accepts the same filter parameters as `GET /api/search` (including `tz` for timezone-aligned `month_facets`, and `facets=true` to populate disjunctive `messages.facets` — including `facets.day` — and `messages.facet_titles`) and returns `counts` plus top previews across `messages`, `directory`, `images`, `files`, `moments`, `articles`, `transfers`, and `ledger` in a single HTTP round-trip and single `ReadPool` lease.
 
 ### `GET /api/admin/search-metrics`
 
@@ -287,9 +290,9 @@ Uses the web API authentication policy, not the sync token. Returns the publishe
 
 ### Saved Searches & Tags
 
-- `GET /api/saved-searches` — Lists saved searches stored in `archive.db` (`saved_searches`), computing `new_count` (matches since `last_seen_ts`).
-- `POST /api/saved-searches` — Body: `{ "name", "q", "filters": { "kind", "room", "sender", "after", "before", "has_image", "exclude" } }`.
-- `PATCH /api/saved-searches/{id}` — Updates `name` and/or `last_seen_ts`.
+- `GET /api/saved-searches` — Lists saved searches stored in `archive.db` (`saved_searches`), computing scope-aware `new_count` (new matches strictly after `last_seen_ts` within `filters.scope`; `"contacts"` returns `0`).
+- `POST /api/saved-searches` — Body: `{ "name", "q", "filters": { "scope", "kind", "tag", "room", "sender", "after", "before", "has_image", "exclude" } }`. Optional `filters.scope` accepts `"all"` (default), `"messages"`, `"contacts"`, `"images"`, `"files"`, `"moments"`, `"articles"`, or `"ledger"` (unknown non-empty values return `400 Bad Request`).
+- `PATCH /api/saved-searches/{id}` — Updates `name` and/or `last_seen_ts` (preserving persisted `filters`, including `scope`).
 - `DELETE /api/saved-searches/{id}` — Deletes a saved search.
 - `GET /api/tags` — Returns `[{ "tag", "count" }]` aggregated across messages, articles, and moments.
 
@@ -297,9 +300,9 @@ Uses the web API authentication policy, not the sync token. Returns the publishe
 
 ## 4. Moments (SNS)
 
-- `GET /api/moments?author=&before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`. `author` accepts a handle or `self`.
+- `GET /api/moments?author=&before_ts=&limit=40` — Reverse chronological Moments feed with resolved `like_names` and `comments_resolved`. `author` accepts a handle or `self`. Each `MomentRow` includes optional `article_id` and `cover_sha256` when `link_url` matches an archived article (via normalized `canonical_key` or `canonical_url` fallback; `cover_sha256` is populated only when a `present` article asset blob exists and both fields are omitted when absent).
 - `GET /api/moments/stats?author=&tz=480` — Returns `{ "years", "months", "authors" }` for the Moments month bar chart and author list (`author=self` resolves to the archive owner).
-- `GET /api/moments/search?q=&author=&tag=&after=&before=&cursor=&limit=30` — Full-text (SQLite FTS5) or filter-only Moments search returning `{ "total", "hits", "month_facets", "next_cursor" }`.
+- `GET /api/moments/search?q=&author=&tag=&after=&before=&cursor=&limit=30` — Full-text (SQLite FTS5) or filter-only Moments search returning `{ "total", "hits", "month_facets", "next_cursor" }`, with each hit hydrated with optional `article_id` and `cover_sha256`.
 - `GET /api/moment-notifications?cursor=&limit=50` — Paginated like/comment notifications returning `{ "total", "items", "next_cursor" }`. Use `limit=0` to fetch only the total, without reading or sorting the notification list.
 
 ---
@@ -325,7 +328,7 @@ Web ledger endpoints are strictly **read-only** (billing CSV statements are impo
 - `GET /api/ledger/export?format=beancount|csv&from=&to=` — Downloads Beancount or CSV ledger export, optionally filtered by Unix seconds `[from, to)`.
 - `GET /api/transfers?kind=&direction=&after=&before=&tz=&q=&cursor=&limit=100` — Transfer and red-envelope records (`kind`: `transfer` or `red_envelope` / `red_packet`; `direction`: `in` or `out`) returning `{ "total", "items", "summary": { "in_count", "in_sum_cents", "out_count", "out_sum_cents", "settled_in_sum_cents", "settled_out_sum_cents", "unsettled_count", "expired_count", "by_currency", "by_month" }, "next_cursor" }`. Each item includes `amount`, `amount_cents`, `currency`, `memo`, `direction`, `is_mine`, `counterpart_name`, `room_title`, `message_id`, and `status_text`.
 - `GET /api/emoticons/packages` & `GET /api/emoticons?package_id=&limit=200` — Archived store emoticon packages and items.
-- `GET /api/solitaires?room=&limit=100` — Group solitaire records, optionally filtered by `room`.
+- `GET /api/solitaires?room=&limit=100` — Group solitaire records, optionally filtered by `room`. Each `SolitaireRow` includes an optional `message_id` pointing to the best matching `#接龙` / `#Group Note` chat message in that room (omitted when no matching message exists).
 - `GET /api/friend-requests?limit=500&direction=&q=` — Friend verification history (`limit` default `500`, max `2000`; `direction`: `in` or `out`; `q` filters by display name, `remark`, username, or greeting text). `display_name` prioritizes contact remark/nickname, then `friend_requests.remark` (captured `fromnickname` for stranger IDs), then `username`.
 
 ---
@@ -354,14 +357,16 @@ All endpoints below require the owner web API token (`WX_DB_API_TOKEN`, never `W
 
 Long-running maintenance jobs execute heavy I/O lock-free outside `WriteActor` and return `409 Conflict` if the same job is already running. Passing `?async=1` starts the job in the background and immediately returns `202 Accepted` with `{"accepted": true, "job": "<name>"}` (recommended behind reverse proxies).
 
-- **`GET /api/admin/maintenance/status`** — Returns persisted and live execution state for all maintenance jobs (`{"jobs": {"<name>": {"running", "last_run_ms", "last_error", "run_count"}}}`).
+- **`GET /api/admin/maintenance/status`** — Returns persisted and live execution state for all maintenance jobs (`{"jobs": {"<name>": {"running", "last_run_ms", "last_error", "last_error_code", "run_count", "progress"}}}`).
+  - `progress`: ephemeral live progress `{ "done": <int>, "total": <int> }` while `running` is `true` and the job has a known non-zero denominator (`null` while initializing, indeterminate, or finished).
+  - `last_error_code`: persisted structured `MaintenanceErrorCode` (`"service_unreachable" | "source_blocked" | "rate_limited" | "busy" | "cancelled" | "io_error" | "internal" | null`) paired with `last_error` and cleared on the next successful run.
 - **`GET /api/admin/maintenance/snapshot`** — Streams a consistent `application/vnd.sqlite3` snapshot of `archive.db` directly over HTTP via `WriteActor` (`Cache-Control: no-store`). Sets `X-Wx-Db-Corrupt-Blobs` (comma-separated SHA-256 hex list) when corrupt blobs are recorded so `ops/backup-restic.sh` can build its exclude file atomically.
 - **`POST /api/admin/maintenance/flush-index`** — Publishes all pending Tantivy message changes (`sync_dirty`) and compacts eligible message segments, returning `{"indexed_dirty": <int>, "merged_segments": <int>}`.
 - **`POST /api/admin/maintenance/verify`** (optional `?async=1`) — Verifies SHA-256 integrity of every `status = 'present'` blob in `objects/` and updates `local_ops`.
 - **`POST /api/admin/maintenance/rebuild`** (optional `?async=1`) — Builds a fresh Tantivy message index generation offline, reconciles concurrent mutations under `WriteActor`, and atomically swaps `views/tantivy`.
 - **`POST /api/admin/maintenance/fetch-articles`** (optional `?async=1`, `?partial_id=<article_id>`) — Runs a polite official-account article capture round for pending articles, or (when `partial_id` is supplied) retries only missing image URLs for that partial article under the `refill-article-images` job lock.
 - **`POST /api/admin/maintenance/fetch-emoticons`** (optional `?async=1`) — Downloads up to 100 pending emoticon originals from allowlisted WeChat CDN hosts into `objects/`.
-- **`POST /api/admin/maintenance/enrich`** (optional `?async=1`) — Runs resumable OCR and voice transcription against `WX_DB_ENRICH_ENDPOINT` (returns `503 Service Unavailable` if `WX_DB_ENRICH_ENDPOINT` is not configured).
+- **`POST /api/admin/maintenance/enrich?kind=ocr|transcript`** (required `kind`, optional `?async=1`) — Runs resumable image OCR (`kind=ocr`, job key `enrich-ocr`) or voice transcription (`kind=transcript`, job key `enrich-transcript`) independently against `WX_DB_ENRICH_ENDPOINT`. Returns `400 Bad Request` if `kind` is missing or invalid, `503 Service Unavailable` if `WX_DB_ENRICH_ENDPOINT` is not configured, and `409 Conflict` if that specific job key is already running (OCR and voice can run concurrently). With `?async=1`, responds `202 Accepted` with `{"accepted": true, "job": "enrich-ocr" | "enrich-transcript"}`.
 - **`POST /api/admin/maintenance/repair-image-originals`** (optional `?async=1`) — Upgrades existing `thumb` (and smaller mid-res `original`) image attachments in place by reusing the largest already-archived `original` blob sharing the exact same `thumb_sha256` (skipping `< 1 KiB` thumbnails and purged blobs), returning `{"thumbs_upgraded", "hd_upgraded", "messages_dirtied", "indexed_dirty"}`.
 - **`POST /api/admin/maintenance/prune-orphan-blobs`** (optional `?async=1`, `?min_age_secs=86400`, `?limit=0`, `?dry_run=1`) — Removes unreferenced non-`purged` blobs across all 8 schema reference sites (along with their physical files in `objects/`, cached derivatives, and `enrich_attempts` rows) once older than `min_age_secs`, returning `{"candidates", "candidate_bytes", "removed_blobs", "removed_files", "bytes_reclaimed", "skipped_recent", "dry_run"}`.
 

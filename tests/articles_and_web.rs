@@ -520,7 +520,7 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
     let client = reqwest::Client::new();
     let home = client.get(format!("http://{web_addr}/")).send().await?;
     assert_eq!(home.status(), 200);
-    assert!(home.text().await?.contains("wx-db Archive"));
+    assert!(home.text().await?.contains("<title>wx-db</title>"));
 
     let st: serde_json::Value = client
         .get(format!("http://{web_addr}/api/status"))
@@ -616,7 +616,17 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(thumb_bad.status(), 400);
 
-    // Blob refs endpoint now covers all 8 reference sites (chat attachment, moment, article assets, and emoticon).
+    // Blob refs endpoint covers all 8 reference sites (chat attachment, moment, article assets,
+    // contact avatars, and emoticon). When `ffmpeg` with `libwebp` is installed on the test host,
+    // `articles::fetch` losslessly re-encodes the 2x2 PNG into a smaller WebP blob with its own SHA.
+    let art_asset_sha: String = {
+        let ro = ArchiveDb::open_readonly(tmp.path())?;
+        ro.conn().query_row(
+            "SELECT blob_sha256 FROM article_assets WHERE article_id = ?1 LIMIT 1",
+            [art1_id],
+            |r| r.get(0),
+        )?
+    };
     let refs_json: serde_json::Value = client
         .get(format!("http://{web_addr}/api/blobs/{img_sha}/refs"))
         .send()
@@ -624,10 +634,22 @@ async fn article_fetcher_mhtml_enrich_and_web_end_to_end() -> Result<()> {
         .json()
         .await?;
     let refs_arr = refs_json.as_array().unwrap();
-    assert_eq!(refs_arr.len(), 6);
+    if art_asset_sha == img_sha {
+        assert_eq!(refs_arr.len(), 6);
+        assert!(refs_arr.iter().any(|r| r["role"] == "article_asset"));
+    } else {
+        assert_eq!(refs_arr.len(), 5);
+        let art_refs: serde_json::Value = client
+            .get(format!("http://{web_addr}/api/blobs/{art_asset_sha}/refs"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let art_refs_arr = art_refs.as_array().unwrap();
+        assert!(art_refs_arr.iter().any(|r| r["role"] == "article_asset"));
+    }
     assert!(refs_arr.iter().any(|r| r["role"] == "original"));
     assert!(refs_arr.iter().any(|r| r["role"] == "moment"));
-    assert!(refs_arr.iter().any(|r| r["role"] == "article_asset"));
     assert!(refs_arr.iter().any(|r| r["role"] == "sticker"));
 
     for (path, expected_len) in [
@@ -961,12 +983,12 @@ async fn web_redesign_api_endpoints_and_annotations() -> Result<()> {
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("font-src 'self'"));
     let body = home.text().await?;
-    assert!(body.contains("wx-db Archive"));
+    assert!(body.contains("<title>wx-db</title>"));
 
     // SPA History API fallback serves index.html on client routes.
     let spa_search = client.get(format!("http://{addr}/search")).send().await?;
     assert_eq!(spa_search.status(), 200);
-    assert!(spa_search.text().await?.contains("wx-db Archive"));
+    assert!(spa_search.text().await?.contains("<title>wx-db</title>"));
 
     // 2. /api/transfers returns enriched items + summary (no fabricated red-packet counts).
     let transfers: serde_json::Value = client
@@ -3196,6 +3218,915 @@ async fn web_semantic_hybrid_search_embed_cache_purge_and_degradation() -> Resul
     assert_eq!(degraded["hits"][0]["msg_key"], "srv:r_work:2");
 
     web_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_search_day_facets_timezone_and_disjunctive_filtering() -> Result<()> {
+    // Exact UTC timestamps straddling midnight and the 2026-03 / 2026-04 month boundary:
+    // - ts_late_mar:  2026-03-31 20:00:00 UTC -> 2026-04-01 at tz=+480, 2026-03-31 at tz=0/-300
+    // - ts_early_apr: 2026-04-01 02:00:00 UTC -> 2026-04-01 at tz=+480/0, 2026-03-31 at tz=-300
+    // - ts_apr_02:    2026-04-02 10:00:00 UTC -> 2026-04-02 at tz=+480/0/-300
+    let ts_late_mar = 1_774_987_200i64;
+    let ts_early_apr = 1_775_008_800i64;
+    let ts_apr_02 = 1_775_124_000i64;
+    let ts_apr_02_start = 1_775_088_000i64; // 2026-04-02 00:00:00 UTC
+    let ts_apr_03_start = 1_775_174_400i64; // 2026-04-03 00:00:00 UTC
+    let ts_apr_04_start = 1_775_260_800i64; // 2026-04-04 00:00:00 UTC
+    let ts_apr_05_start = 1_775_347_200i64; // 2026-04-05 00:00:00 UTC
+
+    let seed_archive = |root: &std::path::Path, build_index: bool| -> Result<i64> {
+        let mut db = ArchiveDb::init(root, "wxid_me")?;
+        db.ingest_batch(&[
+            IngestRecord::Contact(ContactInput {
+                handle: "wxid_alice".into(),
+                kind: "person".into(),
+                nickname: Some("Alice".into()),
+                remark: Some("林知夏".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Contact(ContactInput {
+                handle: "room_tz".into(),
+                kind: "group".into(),
+                nickname: Some("时区测试群".into()),
+                ..Default::default()
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_tz:1".into(),
+                source_key: None,
+                room_id: "room_tz".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(1),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: ts_late_mar,
+                sort_seq: 1,
+                outgoing: false,
+                recalled: false,
+                text: "星云计划 跨零点消息".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_tz:2".into(),
+                source_key: None,
+                room_id: "room_tz".into(),
+                sender: "wxid_me".into(),
+                server_id: Some(2),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: ts_early_apr,
+                sort_seq: 2,
+                outgoing: true,
+                recalled: false,
+                text: "星云计划 早间同步".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Message(MessageInput {
+                msg_key: "srv:room_tz:3".into(),
+                source_key: None,
+                room_id: "room_tz".into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(3),
+                msg_type: 1,
+                sub_type: 0,
+                sent_ts: ts_apr_02,
+                sort_seq: 3,
+                outgoing: false,
+                recalled: false,
+                text: "星云计划 次日复盘".into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: vec![],
+            }),
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:s:tz-demo".into(),
+                publisher_id: "gh_tz".into(),
+                publisher_name: Some("时区周刊".into()),
+                title: Some("时区边界文章".into()),
+                author: None,
+                published_ts: Some(ts_late_mar),
+                canonical_url: "https://mp.weixin.qq.com/s/tz-demo".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: "跨零点正文".into(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+            IngestRecord::Moment(MomentInput {
+                tid: "mom_tz_1".into(),
+                author: "wxid_alice".into(),
+                posted_ts: ts_late_mar,
+                text: "跨零点动态".into(),
+                location: None,
+                link_title: Some("时区边界文章".into()),
+                link_url: Some("https://mp.weixin.qq.com/s/tz-demo".into()),
+                media_json: None,
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<TimelineObject/>".into(),
+            }),
+            IngestRecord::Transfer(TransferInput {
+                transfer_id: "tr_tz_1".into(),
+                kind: "transfer".into(),
+                room_id: Some("room_tz".into()),
+                payer: Some("wxid_alice".into()),
+                receiver: Some("wxid_me".into()),
+                server_id: None,
+                status_code: Some(3),
+                begin_ts: Some(ts_late_mar),
+                modified_ts: None,
+                raw_json: None,
+            }),
+        ])?;
+
+        let m1_id: i64 = db.conn().query_row(
+            "SELECT id FROM messages WHERE msg_key = 'srv:room_tz:1'",
+            [],
+            |r| r.get(0),
+        )?;
+        let m3_id: i64 = db.conn().query_row(
+            "SELECT id FROM messages WHERE msg_key = 'srv:room_tz:3'",
+            [],
+            |r| r.get(0),
+        )?;
+        let art_id: i64 = db.conn().query_row(
+            "SELECT id FROM articles WHERE canonical_key = 'mp:s:tz-demo'",
+            [],
+            |r| r.get(0),
+        )?;
+        db.set_annotation("message", m1_id, None, Some(&["里程碑".to_string()]))?;
+        db.set_annotation("message", m3_id, None, Some(&["里程碑".to_string()]))?;
+        if build_index {
+            search::rebuild(&db)?;
+        }
+        Ok(art_id)
+    };
+
+    let tmp_sql = tempfile::tempdir()?;
+    seed_archive(tmp_sql.path(), false)?;
+    let tmp_idx = tempfile::tempdir()?;
+    let art_id = seed_archive(tmp_idx.path(), true)?;
+
+    let client = reqwest::Client::new();
+
+    // 1. SQLite fallback path (no Tantivy index built yet): disjunctive day/month facets under tz=480.
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let router = web::build_router(tmp_sql.path().to_path_buf())?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let sql_room: serde_json::Value = client
+            .get(format!("http://{addr}/api/search"))
+            .query(&[
+                ("room", "room_tz"),
+                ("after", &ts_apr_02_start.to_string()),
+                ("before", &ts_apr_03_start.to_string()),
+                ("tz", "480"),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(sql_room["total"], 1);
+        assert_eq!(
+            sql_room["facets"]["day"],
+            serde_json::json!({ "2026-04-01": 2, "2026-04-02": 1 })
+        );
+        assert_eq!(
+            sql_room["facets"]["month"],
+            serde_json::json!({ "2026-04": 3 })
+        );
+
+        let sql_tag: serde_json::Value = client
+            .get(format!("http://{addr}/api/search"))
+            .query(&[("tag", "里程碑"), ("tz", "480")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(sql_tag["total"], 2);
+        assert_eq!(
+            sql_tag["facets"]["day"],
+            serde_json::json!({ "2026-04-01": 1, "2026-04-02": 1 })
+        );
+        assert_eq!(
+            sql_tag["facets"]["month"],
+            serde_json::json!({ "2026-04": 2 })
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    // 2. Tantivy indexed path: verify tz=0, tz=+480, tz=-300, disjunctive windows, tag+text, and overview.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(tmp_idx.path().to_path_buf())?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    // UTC (tz=0)
+    let utc_res: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "星云计划"), ("tz", "0")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(utc_res["total"], 3);
+    assert_eq!(
+        utc_res["facets"]["day"],
+        serde_json::json!({ "2026-03-31": 1, "2026-04-01": 1, "2026-04-02": 1 })
+    );
+    assert_eq!(
+        utc_res["facets"]["month"],
+        serde_json::json!({ "2026-03": 1, "2026-04": 2 })
+    );
+
+    // UTC+8 (tz=480): 2026-03-31 20:00 UTC shifts across midnight into 2026-04-01.
+    let plus8_res: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "星云计划"), ("tz", "480")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(plus8_res["total"], 3);
+    assert_eq!(
+        plus8_res["facets"]["day"],
+        serde_json::json!({ "2026-04-01": 2, "2026-04-02": 1 })
+    );
+    assert_eq!(
+        plus8_res["facets"]["month"],
+        serde_json::json!({ "2026-04": 3 })
+    );
+
+    // UTC-5 (tz=-300): 2026-04-01 02:00 UTC shifts back across midnight into 2026-03-31.
+    let minus5_res: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "星云计划"), ("tz", "-300")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(minus5_res["total"], 3);
+    assert_eq!(
+        minus5_res["facets"]["day"],
+        serde_json::json!({ "2026-03-31": 2, "2026-04-02": 1 })
+    );
+    assert_eq!(
+        minus5_res["facets"]["month"],
+        serde_json::json!({ "2026-03": 2, "2026-04": 1 })
+    );
+
+    // Disjunctive facets.day when after/before narrows hits to a single day.
+    let narrowed: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[
+            ("q", "星云计划"),
+            ("after", &ts_apr_02_start.to_string()),
+            ("before", &ts_apr_03_start.to_string()),
+            ("tz", "480"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(narrowed["total"], 1);
+    assert_eq!(
+        narrowed["facets"]["day"],
+        serde_json::json!({ "2026-04-01": 2, "2026-04-02": 1 })
+    );
+    assert_eq!(
+        narrowed["facets"]["month"],
+        serde_json::json!({ "2026-04": 3 })
+    );
+
+    // Disjunctive facets.day still populated even when the narrowed window has 0 hits.
+    let empty_window: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[
+            ("q", "星云计划"),
+            ("after", &ts_apr_04_start.to_string()),
+            ("before", &ts_apr_05_start.to_string()),
+            ("tz", "480"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(empty_window["total"], 0);
+    assert_eq!(
+        empty_window["facets"]["day"],
+        serde_json::json!({ "2026-04-01": 2, "2026-04-02": 1 })
+    );
+
+    // Tagged text search with a 0-hit date window keeps disjunctive day/month facets.
+    let tagged_empty: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[
+            ("q", "星云计划"),
+            ("tag", "里程碑"),
+            ("after", &ts_apr_04_start.to_string()),
+            ("before", &ts_apr_05_start.to_string()),
+            ("tz", "480"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(tagged_empty["total"], 0);
+    assert_eq!(
+        tagged_empty["facets"]["day"],
+        serde_json::json!({ "2026-04-01": 1, "2026-04-02": 1 })
+    );
+
+    // facets=false skips facets.day.
+    let no_facets: serde_json::Value = client
+        .get(format!("http://{addr}/api/search"))
+        .query(&[("q", "星云计划"), ("tz", "480"), ("facets", "false")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(no_facets["total"], 3);
+    assert!(no_facets["facets"]["day"].as_object().unwrap().is_empty());
+
+    // /api/search/overview with facets=true&tz=480 returns populated messages.facets.day + facet_titles.
+    let ov_facets: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/overview"))
+        .query(&[("q", "星云计划"), ("facets", "true"), ("tz", "480")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        ov_facets["messages"]["facets"]["day"],
+        serde_json::json!({ "2026-04-01": 2, "2026-04-02": 1 })
+    );
+    assert_eq!(
+        ov_facets["messages"]["facets"]["month"],
+        serde_json::json!({ "2026-04": 3 })
+    );
+    assert_eq!(ov_facets["messages"]["facet_titles"]["room_tz"], "时区测试群");
+
+    // Default /api/search/overview keeps fast no-facet path.
+    let ov_default: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/overview"))
+        .query(&[("q", "星云计划"), ("tz", "480")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(ov_default["messages"]["facets"]["day"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+
+    // Empty-text /api/search/overview shifts moments/articles/ledger month_facets by tz
+    // and hydrates moment article_id.
+    let ov_empty: serde_json::Value = client
+        .get(format!("http://{addr}/api/search/overview"))
+        .query(&[("after", "1774915200"), ("tz", "480")])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(ov_empty["moments"]["month_facets"]["2026-04"], 1);
+    assert_eq!(ov_empty["articles"]["month_facets"]["2026-04"], 1);
+    assert_eq!(ov_empty["ledger"]["month_facets"]["2026-04"], 1);
+    assert_eq!(ov_empty["moments"]["hits"][0]["article_id"], art_id);
+
+    let _ = tx.send(());
+    let _ = handle.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_saved_searches_scope_validation_and_new_count() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+
+    let old_png = minimal_png();
+    let new_png = {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 120, 255, 255]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    };
+    let (old_img_sha, old_img_len) = objects::put_bytes(db.paths(), &old_png)?;
+    let (new_img_sha, new_img_len) = objects::put_bytes(db.paths(), &new_png)?;
+    let (file_sha, file_len) = objects::put_bytes(db.paths(), b"pdf-report-content")?;
+
+    let ts_old = 1_700_000_500i64;
+    let ts_seen = 1_700_001_000i64;
+
+    db.ingest_batch(&[
+        IngestRecord::Contact(ContactInput {
+            handle: "wxid_peer".into(),
+            kind: "person".into(),
+            nickname: Some("Peer".into()),
+            remark: Some("林知夏".into()),
+            ..Default::default()
+        }),
+        IngestRecord::Contact(ContactInput {
+            handle: "room_s".into(),
+            kind: "group".into(),
+            nickname: Some("项目群".into()),
+            ..Default::default()
+        }),
+        // Older image message (before ts_seen)
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_s:1".into(),
+            source_key: None,
+            room_id: "room_s".into(),
+            sender: "wxid_peer".into(),
+            server_id: Some(1),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: ts_old,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: "[图片]".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(old_img_sha),
+                thumb_sha256: None,
+                bytes: Some(old_img_len),
+                mime: Some("image/png".into()),
+                filename: None,
+                duration_ms: None,
+                width: Some(2),
+                height: Some(2),
+            }],
+        }),
+        // New plain text message
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_s:2".into(),
+            source_key: None,
+            room_id: "room_s".into(),
+            sender: "wxid_peer".into(),
+            server_id: Some(2),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: 1_700_002_100,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: "项目周报汇总".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        }),
+        // New image message with OCR text
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_s:3".into(),
+            source_key: None,
+            room_id: "room_s".into(),
+            sender: "wxid_peer".into(),
+            server_id: Some(3),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_002_200,
+            sort_seq: 3,
+            outgoing: false,
+            recalled: false,
+            text: "[图片]".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(new_img_sha.clone()),
+                thumb_sha256: None,
+                bytes: Some(new_img_len),
+                mime: Some("image/png".into()),
+                filename: None,
+                duration_ms: None,
+                width: Some(2),
+                height: Some(2),
+            }],
+        }),
+        // New file message
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_s:4".into(),
+            source_key: None,
+            room_id: "room_s".into(),
+            sender: "wxid_me".into(),
+            server_id: Some(4),
+            msg_type: 49,
+            sub_type: 6,
+            sent_ts: 1_700_002_300,
+            sort_seq: 4,
+            outgoing: true,
+            recalled: false,
+            text: "[文件] 项目周报.pdf".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "file".into(),
+                quality: "original".into(),
+                blob_sha256: Some(file_sha),
+                thumb_sha256: None,
+                bytes: Some(file_len),
+                mime: Some("application/pdf".into()),
+                filename: Some("项目周报.pdf".into()),
+                duration_ms: None,
+                width: None,
+                height: None,
+            }],
+        }),
+        // New transfer message + transfer record
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_s:5".into(),
+            source_key: None,
+            room_id: "room_s".into(),
+            sender: "wxid_peer".into(),
+            server_id: Some(5),
+            msg_type: 49,
+            sub_type: 2000,
+            sent_ts: 1_700_002_600,
+            sort_seq: 5,
+            outgoing: false,
+            recalled: false,
+            text: "[发起转账 ￥99.00] 项目周报差旅".into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: serde_json::json!({
+                "content": "<msg><appmsg><type>2000</type><wcpayinfo><feedesc>￥99.00</feedesc><pay_memo>项目周报差旅</pay_memo><paysubtype>1</paysubtype><transferid>tr_new</transferid></wcpayinfo></appmsg></msg>"
+            })
+            .to_string(),
+            attachments: vec![],
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_old".into(),
+            kind: "transfer".into(),
+            room_id: Some("room_s".into()),
+            payer: Some("wxid_peer".into()),
+            receiver: Some("wxid_me".into()),
+            server_id: None,
+            status_code: Some(3),
+            begin_ts: Some(ts_old),
+            modified_ts: None,
+            raw_json: None,
+        }),
+        IngestRecord::Transfer(TransferInput {
+            transfer_id: "tr_new".into(),
+            kind: "transfer".into(),
+            room_id: Some("room_s".into()),
+            payer: Some("wxid_peer".into()),
+            receiver: Some("wxid_me".into()),
+            server_id: Some(5),
+            status_code: Some(3),
+            begin_ts: Some(1_700_002_600),
+            modified_ts: None,
+            raw_json: None,
+        }),
+        // Moments: 1 old, 2 new
+        IngestRecord::Moment(MomentInput {
+            tid: "mom_old".into(),
+            author: "wxid_peer".into(),
+            posted_ts: ts_old,
+            text: "旧动态 项目周报".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: None,
+            comments_json: None,
+            raw_xml: "<TimelineObject/>".into(),
+        }),
+        IngestRecord::Moment(MomentInput {
+            tid: "mom_new_1".into(),
+            author: "wxid_peer".into(),
+            posted_ts: 1_700_002_400,
+            text: "新动态一 项目周报".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: None,
+            comments_json: None,
+            raw_xml: "<TimelineObject/>".into(),
+        }),
+        IngestRecord::Moment(MomentInput {
+            tid: "mom_new_2".into(),
+            author: "wxid_peer".into(),
+            posted_ts: 1_700_002_450,
+            text: "新动态二 项目周报".into(),
+            location: None,
+            link_title: None,
+            link_url: None,
+            media_json: None,
+            likes_json: None,
+            comments_json: None,
+            raw_xml: "<TimelineObject/>".into(),
+        }),
+        // Articles: 1 old, 1 new
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:saved:old".into(),
+            publisher_id: "gh_proj".into(),
+            publisher_name: Some("项目笔记".into()),
+            title: Some("旧文章 项目周报".into()),
+            author: None,
+            published_ts: Some(ts_old),
+            canonical_url: "https://mp.weixin.qq.com/s/saved-old".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "旧正文".into(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+        IngestRecord::Article(ArticleInput {
+            canonical_key: "mp:saved:new".into(),
+            publisher_id: "gh_proj".into(),
+            publisher_name: Some("项目笔记".into()),
+            title: Some("新文章 项目周报".into()),
+            author: None,
+            published_ts: Some(1_700_002_500),
+            canonical_url: "https://mp.weixin.qq.com/s/saved-new".into(),
+            capture_state: "complete".into(),
+            html_sha256: None,
+            body_text: "新正文 项目周报详情".into(),
+            assets: BTreeMap::new(),
+            force: false,
+            ref_msg_key: None,
+            ref_item_index: 0,
+        }),
+    ])?;
+
+    db.update_blob_enrichment(
+        &new_img_sha,
+        Some("发票金额 520 元"),
+        None,
+        None,
+        Some("test-ocr"),
+    )?;
+    search::rebuild(&db)?;
+    drop(db);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = web::build_router(tmp.path().to_path_buf())?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Invalid scopes are rejected with 400 Bad Request and do not persist.
+    for bad_scope in ["bogus", "ARTICLES", "message"] {
+        let resp = client
+            .post(format!("http://{addr}/api/saved-searches"))
+            .json(&serde_json::json!({
+                "name": "bad",
+                "q": "项目周报",
+                "filters": { "scope": bad_scope }
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), 400, "scope {bad_scope} should return 400");
+    }
+    let empty_list: serde_json::Value = client
+        .get(format!("http://{addr}/api/saved-searches"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(empty_list.as_array().unwrap().len(), 0);
+
+    // 2. Create saved searches across every scope + edge cases, verify POST & PATCH round-trip.
+    let cases: Vec<(&str, &str, serde_json::Value, Option<&str>, u64)> = vec![
+        (
+            "s_msg",
+            "项目周报",
+            serde_json::json!({ "scope": "messages" }),
+            Some("messages"),
+            3,
+        ),
+        (
+            "s_img_empty",
+            "",
+            serde_json::json!({ "scope": "images" }),
+            Some("images"),
+            1,
+        ),
+        (
+            "s_img_ocr",
+            "发票金额",
+            serde_json::json!({ "scope": "images" }),
+            Some("images"),
+            1,
+        ),
+        (
+            "s_img_conflict",
+            "",
+            serde_json::json!({ "scope": "images", "kind": "body" }),
+            Some("images"),
+            0,
+        ),
+        (
+            "s_file",
+            "",
+            serde_json::json!({ "scope": "files" }),
+            Some("files"),
+            1,
+        ),
+        (
+            "s_file_conflict",
+            "",
+            serde_json::json!({ "scope": "files", "kind": "ocr" }),
+            Some("files"),
+            0,
+        ),
+        (
+            "s_art",
+            "项目周报",
+            serde_json::json!({ "scope": "  articles  " }),
+            Some("articles"),
+            1,
+        ),
+        (
+            "s_art_sender",
+            "项目周报",
+            serde_json::json!({ "scope": "articles", "sender": "wxid_peer" }),
+            Some("articles"),
+            0,
+        ),
+        (
+            "s_mom",
+            "项目周报",
+            serde_json::json!({ "scope": "moments" }),
+            Some("moments"),
+            2,
+        ),
+        (
+            "s_mom_room",
+            "项目周报",
+            serde_json::json!({ "scope": "moments", "room": "room_s" }),
+            Some("moments"),
+            0,
+        ),
+        (
+            "s_ledger",
+            "差旅",
+            serde_json::json!({ "scope": "ledger" }),
+            Some("ledger"),
+            1,
+        ),
+        (
+            "s_contacts",
+            "林知夏",
+            serde_json::json!({ "scope": "contacts" }),
+            Some("contacts"),
+            0,
+        ),
+        (
+            "s_all",
+            "项目周报",
+            serde_json::json!({ "scope": "all" }),
+            Some("all"),
+            7, // 3 messages + 2 moments + 1 article + 1 transfer (no double counting)
+        ),
+        (
+            "s_blank_scope",
+            "项目周报",
+            serde_json::json!({ "scope": "   " }),
+            None,
+            7,
+        ),
+        (
+            "s_closed_window",
+            "项目周报",
+            serde_json::json!({ "scope": "all", "before": ts_seen }),
+            Some("all"),
+            0,
+        ),
+    ];
+
+    for (name, q, filters, expected_scope, _) in &cases {
+        let create_resp = client
+            .post(format!("http://{addr}/api/saved-searches"))
+            .json(&serde_json::json!({
+                "name": name,
+                "q": q,
+                "filters": filters,
+            }))
+            .send()
+            .await?;
+        assert_eq!(create_resp.status(), 201, "create {name}");
+        let created: serde_json::Value = create_resp.json().await?;
+        assert_eq!(
+            created["filters"].get("scope").and_then(|v| v.as_str()),
+            *expected_scope,
+            "POST round-trip scope for {name}"
+        );
+        let id = created["id"].as_i64().unwrap();
+        let patched: serde_json::Value = client
+            .patch(format!("http://{addr}/api/saved-searches/{id}"))
+            .json(&serde_json::json!({ "last_seen_ts": ts_seen }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(
+            patched["filters"].get("scope").and_then(|v| v.as_str()),
+            *expected_scope,
+            "PATCH round-trip scope for {name}"
+        );
+    }
+
+    // 3. Verify GET /api/saved-searches returns persisted scope and accurate scope-aware new_count.
+    let list: serde_json::Value = client
+        .get(format!("http://{addr}/api/saved-searches"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), cases.len());
+    for (name, _, _, expected_scope, expected_count) in &cases {
+        let row = rows
+            .iter()
+            .find(|r| r["name"] == *name)
+            .unwrap_or_else(|| panic!("missing saved search {name}"));
+        assert_eq!(
+            row["filters"].get("scope").and_then(|v| v.as_str()),
+            *expected_scope,
+            "GET round-trip scope for {name}"
+        );
+        assert_eq!(
+            row["new_count"].as_u64(),
+            Some(*expected_count),
+            "scope-aware new_count for {name}"
+        );
+    }
+
+    let _ = tx.send(());
+    let _ = handle.await;
     Ok(())
 }
 

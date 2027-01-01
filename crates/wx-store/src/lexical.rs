@@ -43,7 +43,7 @@ use self::collector::{ChronologicalFacetCollector, RelevanceFacetCollector};
 use self::min_should::min_should_match_query;
 #[allow(unused_imports)]
 pub(crate) use self::collector::{
-    FACET_ALL, FACET_KIND, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
+    FACET_ALL, FACET_DAY, FACET_KIND, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
 };
 use self::schema::{
     build_schema, build_tantivy_document, validate_schema, CommitMeta, SchemaFields, SourceKind,
@@ -130,13 +130,15 @@ pub struct Hit {
     pub version: u64,
 }
 
-/// Exact search results, untruncated room/sender/month/kind facets, and bounded top-K hits.
+/// Exact search results, untruncated room/sender/month/day/kind facets, and bounded top-K hits.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Results {
     pub total: usize,
     pub facets: BTreeMap<u64, usize>,
     pub sender_facets: BTreeMap<u64, usize>,
     pub month_facets: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub day_facets: BTreeMap<String, usize>,
     #[serde(default)]
     pub single_kind_counts: [u64; 5],
     #[serde(default)]
@@ -146,11 +148,17 @@ pub struct Results {
 }
 
 pub fn unix_secs_to_month_string(ts: i64) -> Option<String> {
-    collector::unix_secs_to_month_key(ts).map(|ym| {
-        let year = ym.div_euclid(12);
-        let month = ym.rem_euclid(12) + 1;
-        format!("{year:04}-{month:02}")
-    })
+    unix_secs_to_month_string_with_tz(ts, 0)
+}
+
+pub fn unix_secs_to_month_string_with_tz(ts: i64, tz_offset_mins: i32) -> Option<String> {
+    let tz_secs = collector::clamp_tz_secs(tz_offset_mins);
+    collector::unix_secs_to_month_key_with_tz(ts, tz_secs).map(collector::format_month_key)
+}
+
+pub fn unix_secs_to_day_string_with_tz(ts: i64, tz_offset_mins: i32) -> Option<String> {
+    let tz_secs = collector::clamp_tz_secs(tz_offset_mins);
+    collector::unix_secs_to_day_key(ts, tz_secs).map(collector::format_day_key)
 }
 
 fn parse_chrono_cursor(raw: &str) -> Result<(i64, i64, u64)> {
@@ -198,6 +206,8 @@ pub struct Query {
     pub mode: SearchMode,
     #[serde(default)]
     pub fallback: bool,
+    #[serde(default)]
+    pub tz_offset_mins: i32,
 }
 
 #[derive(Clone)]
@@ -1121,6 +1131,7 @@ impl LexicalReader {
                 facets: BTreeMap::new(),
                 sender_facets: BTreeMap::new(),
                 month_facets: BTreeMap::new(),
+                day_facets: BTreeMap::new(),
                 single_kind_counts: [0; 5],
                 multi_kind_mask: 0,
                 hits: Vec::new(),
@@ -1134,11 +1145,13 @@ impl LexicalReader {
             let mut collector = RelevanceFacetCollector::new(q.limit, q.room);
             collector.boundary = rel_boundary;
             collector.facet_mask = facet_mask;
+            collector.tz_offset_mins = q.tz_offset_mins;
             searcher.search(&tantivy_query, &collector)?
         } else {
             let mut collector = ChronologicalFacetCollector::new(q.limit, q.room);
             collector.boundary = boundary;
             collector.facet_mask = facet_mask;
+            collector.tz_offset_mins = q.tz_offset_mins;
             searcher.search(&tantivy_query, &collector)?
         };
 

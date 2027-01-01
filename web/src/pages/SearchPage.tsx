@@ -32,6 +32,7 @@ import {
   fmtMinorMoney,
   fmtMonthKey,
   fmtMonthLabel,
+  getLocalTzOffsetMins,
   loadRecentSearches,
   monthToUnixRange,
   navigate,
@@ -89,7 +90,17 @@ type SearchScope =
   | 'ledger';
 
 const ALL_KIND_KEYS = ['body', 'ocr', 'voice', 'forward', 'file'] as const;
-const SAVED_SCOPE_KEY = 'wx_db_saved_search_scope_v1';
+
+const VALID_SEARCH_SCOPES: ReadonlySet<SearchScope> = new Set<SearchScope>([
+  'all',
+  'messages',
+  'contacts',
+  'images',
+  'files',
+  'moments',
+  'articles',
+  'ledger',
+]);
 
 const SCOPE_LABELS: Record<SearchScope, string> = {
   all: '全部',
@@ -102,24 +113,9 @@ const SCOPE_LABELS: Record<SearchScope, string> = {
   ledger: '账单',
 };
 
-function readSavedScopeMap(): Record<string, SearchScope> {
-  try {
-    const raw = JSON.parse(localStorage.getItem(SAVED_SCOPE_KEY) || '{}');
-    return raw && typeof raw === 'object' ? (raw as Record<string, SearchScope>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeSavedScope(id: number, scope: SearchScope): void {
-  try {
-    const map = readSavedScopeMap();
-    if (scope === 'all') delete map[String(id)];
-    else map[String(id)] = scope;
-    localStorage.setItem(SAVED_SCOPE_KEY, JSON.stringify(map));
-  } catch {
-    // ignore quota errors
-  }
+function normalizeSearchScope(raw: string | null | undefined): SearchScope {
+  const trimmed = (raw || '').trim() as SearchScope;
+  return VALID_SEARCH_SCOPES.has(trimmed) ? trimmed : 'all';
 }
 
 function getRoomMemberCount(room: DirectoryRoom): number {
@@ -162,7 +158,7 @@ function buildQueryInputWithExclude(
 function savedSearchSignature(
   q: string | null | undefined,
   filters: SavedSearchFilters | null | undefined,
-  scope: SearchScope
+  scopeOverride?: SearchScope
 ): string {
   const parsedInput = parseQueryInput(q || '');
   const mergedExclude = Array.from(
@@ -182,7 +178,7 @@ function savedSearchSignature(
     before: filters?.before ?? null,
     has_image: Boolean(filters?.has_image),
     exclude: mergedExclude,
-    scope: scope || 'all',
+    scope: normalizeSearchScope(scopeOverride ?? filters?.scope),
   });
 }
 
@@ -227,7 +223,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   const [toDate, setToDate] = useState<string>(mem?.to ?? '');
   const [hasImage, setHasImage] = useState<boolean>(mem?.hasImage ?? false);
   const [scope, setScope] = useState<SearchScope>(
-    (params.get('scope') as SearchScope) || mem?.scope || 'all'
+    normalizeSearchScope(params.get('scope') ?? mem?.scope)
   );
   const [relevance, setRelevance] = useState<boolean>(mem?.relevance ?? false);
   const [filterOpen, setFilterOpen] = useState(false);
@@ -259,7 +255,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     const uk = params.get('kind');
     const ut = params.get('tag');
     const um = params.get('month');
-    const usc = params.get('scope') as SearchScope | null;
+    const usc = params.get('scope');
     setQInput(uq ?? '');
     setDebouncedQ(uq ?? '');
     setRoom(ur);
@@ -270,7 +266,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     setFromDate('');
     setToDate('');
     setHasImage(false);
-    setScope(usc || 'all');
+    setScope(normalizeSearchScope(usc));
     setFilterOpen(false);
     resetResultView();
   }, [paramsStr, resetResultView]);
@@ -397,6 +393,8 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     return { after, before };
   }, [month, fromDate, toDate]);
 
+  const tz = useMemo(() => getLocalTzOffsetMins(), []);
+
   const commonParams = useMemo(
     () => ({
       q: parsed.q || undefined,
@@ -409,8 +407,9 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
       before: timeRange.before ?? undefined,
       has_image: hasImage ? true : undefined,
       relevance: relevance ? 'true' : 'false',
+      tz,
     }),
-    [parsed, room, sender, kind, tag, timeRange, hasImage, relevance]
+    [parsed, room, sender, kind, tag, timeRange, hasImage, relevance, tz]
   );
 
   // Landing data
@@ -511,6 +510,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
           q: parsed.q || undefined,
           exclude: parsed.exclude.length ? parsed.exclude.join(' ') : undefined,
           tag: tag || undefined,
+          tz,
           limit: 1,
           facets: 'true',
         })}`
@@ -893,7 +893,11 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
 
   // Calendar months across available years clamped to <= nowYm, preferring disjunctive month facets
   const calendarMonths: MonthBarEntry[] = useMemo(() => {
-    const map = activeFacets?.month ?? baseFacetsData?.facets?.month ?? {};
+    const mediaMonthMap =
+      effectiveScope === 'images' || effectiveScope === 'files'
+        ? msgInfinite.firstPage?.facets?.month
+        : undefined;
+    const map = mediaMonthMap ?? activeFacets?.month ?? baseFacetsData?.facets?.month ?? {};
     const now = new Date();
     const nowY = now.getFullYear();
     const nowM = now.getMonth() + 1;
@@ -914,7 +918,88 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
       }
     }
     return out;
-  }, [activeFacets?.month, baseFacetsData?.facets?.month]);
+  }, [
+    effectiveScope,
+    msgInfinite.firstPage?.facets?.month,
+    activeFacets?.month,
+    baseFacetsData?.facets?.month,
+  ]);
+
+  // Day-level hit counts for Calendar (message-backed scopes only; null while loading or non-message hits)
+  const calendarDaySource = useMemo((): Record<string, number> | null => {
+    if (
+      effectiveScope === 'contacts' ||
+      effectiveScope === 'moments' ||
+      effectiveScope === 'articles' ||
+      effectiveScope === 'ledger'
+    ) {
+      return null;
+    }
+    const dayMap =
+      effectiveScope === 'images' || effectiveScope === 'files'
+        ? (msgInfinite.firstPage?.facets?.day ?? activeFacets?.day ?? baseFacetsData?.facets?.day)
+        : (activeFacets?.day ?? baseFacetsData?.facets?.day);
+    if (!dayMap) return null;
+    if (effectiveScope === 'all') {
+      const hasMessageDay = Object.values(dayMap).some((v) => v > 0);
+      if (!hasMessageDay) {
+        if (!countsReady && overviewLoading) return null;
+        const hasNonMessageHits =
+          (counts.contacts || 0) > 0 ||
+          (counts.moments || 0) > 0 ||
+          (counts.articles || 0) > 0 ||
+          (counts.ledger || 0) > 0 ||
+          (!hideMoments && Object.keys(overview?.moments?.month_facets || {}).length > 0) ||
+          (!hideArticles && Object.keys(overview?.articles?.month_facets || {}).length > 0) ||
+          (!hideLedger && Object.keys(overview?.ledger?.month_facets || {}).length > 0);
+        if (hasNonMessageHits) return null;
+      }
+    }
+    return dayMap;
+  }, [
+    effectiveScope,
+    msgInfinite.firstPage?.facets?.day,
+    activeFacets?.day,
+    baseFacetsData?.facets?.day,
+    countsReady,
+    overviewLoading,
+    counts.contacts,
+    counts.moments,
+    counts.articles,
+    counts.ledger,
+    hideMoments,
+    hideArticles,
+    hideLedger,
+    overview?.moments?.month_facets,
+    overview?.articles?.month_facets,
+    overview?.ledger?.month_facets,
+  ]);
+
+  const calendarDaysByMonth = useMemo(() => {
+    if (!calendarDaySource) return null;
+    const byMonth = new Map<string, Record<number, number>>();
+    for (const [ymd, cnt] of Object.entries(calendarDaySource)) {
+      if (cnt <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) continue;
+      const ym = ymd.slice(0, 7);
+      const dayNum = Number(ymd.slice(8, 10));
+      if (dayNum < 1 || dayNum > 31) continue;
+      let monthDays = byMonth.get(ym);
+      if (!monthDays) {
+        monthDays = {};
+        byMonth.set(ym, monthDays);
+      }
+      monthDays[dayNum] = cnt;
+    }
+    return byMonth;
+  }, [calendarDaySource]);
+
+  const calendarDaysOf = useCallback(
+    (ym: string): Record<number, number> | null => {
+      if (!calendarDaysByMonth) return null;
+      return calendarDaysByMonth.get(ym) ?? {};
+    },
+    [calendarDaysByMonth]
+  );
 
   const showSec = (k: SearchScope) => effectiveScope === 'all' || effectiveScope === k;
   // Combined cap of 3 items for contacts & rooms in overview (`all`)
@@ -1431,6 +1516,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
     ].filter(Boolean);
     const label = parts.join('，') || '检索';
     const nextFilters: SavedSearchFilters = {
+      scope: effectiveScope,
       room: room || undefined,
       sender: sender || undefined,
       kind: kind || undefined,
@@ -1440,10 +1526,9 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
       has_image: hasImage || undefined,
       exclude: liveParsed.exclude,
     };
-    const savedScopes = readSavedScopeMap();
     const targetSig = savedSearchSignature(liveParsed.q, nextFilters, effectiveScope);
     const existing = (savedSearches || []).find(
-      (s) => savedSearchSignature(s.q, s.filters, savedScopes[String(s.id)] || 'all') === targetSig
+      (s) => savedSearchSignature(s.q, s.filters) === targetSig
     );
     try {
       if (existing) {
@@ -1454,16 +1539,12 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
             last_seen_ts: Math.floor(Date.now() / 1000),
           },
         });
-        writeSavedScope(existing.id, effectiveScope);
       } else {
-        const created = await apiPost<WebSavedSearchRow>('/api/saved-searches', {
+        await apiPost<WebSavedSearchRow>('/api/saved-searches', {
           name: label,
           q: liveParsed.q,
           filters: nextFilters,
         });
-        if (created?.id != null) {
-          writeSavedScope(created.id, effectiveScope);
-        }
       }
       queryClient.invalidate('/api/saved-searches');
       say('已保存');
@@ -1486,7 +1567,6 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
   const handleDeleteSaved = async (id: number) => {
     try {
       await apiFetch(`/api/saved-searches/${id}`, { method: 'DELETE' });
-      writeSavedScope(id, 'all');
       queryClient.invalidate('/api/saved-searches');
     } catch {
       fail('没有删除', () => void handleDeleteSaved(id));
@@ -1638,7 +1718,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                             setFromDate(r.filters?.from || '');
                             setToDate(r.filters?.to || '');
                             setHasImage(Boolean(r.filters?.has_image));
-                            setScope((r.filters?.scope as SearchScope) || 'all');
+                            setScope(normalizeSearchScope(r.filters?.scope));
                             resetResultView();
                           }}
                         >
@@ -1667,7 +1747,6 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                                 const d = new Date(unixSec * 1000);
                                 return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
                               };
-                              const savedScopes = readSavedScopeMap();
                               const restoredQ = buildQueryInputWithExclude(
                                 s.q,
                                 s.filters?.exclude
@@ -1684,7 +1763,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                                 s.filters?.before ? toDateStr(s.filters.before - 86400) : ''
                               );
                               setHasImage(Boolean(s.filters?.has_image));
-                              setScope(savedScopes[String(s.id)] || 'all');
+                              setScope(normalizeSearchScope(s.filters?.scope));
                               resetResultView();
                               void apiJson(`/api/saved-searches/${s.id}`, {
                                 method: 'PATCH',
@@ -2364,6 +2443,7 @@ export function SearchPage({ params, onOpenViewer, onRetryLink, isOffline }: Sea
                         </div>
                         <Calendar
                           months={calendarMonths}
+                          daysOf={calendarDaysOf}
                           from={fromDate}
                           to={toDate}
                           onRange={(r) => {

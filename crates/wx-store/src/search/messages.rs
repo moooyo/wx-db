@@ -12,7 +12,8 @@ use super::{
 use crate::{
     db::ArchiveDb,
     lexical::{
-        self, LexicalReadOnly, Query, FACET_KIND, FACET_MONTH, FACET_NONE, FACET_ROOM, FACET_SENDER,
+        self, LexicalReadOnly, Query, FACET_DAY, FACET_KIND, FACET_MONTH, FACET_NONE, FACET_ROOM,
+        FACET_SENDER,
     },
 };
 
@@ -72,6 +73,7 @@ fn execute_tagged_message_search(
         relevance: q.relevance,
         mode: q.mode,
         fallback: false,
+        tz_offset_mins: q.tz_offset_mins,
     };
     let mut used_fallback = false;
     let res = {
@@ -104,22 +106,66 @@ fn execute_tagged_message_search(
     let total = matched_ids.len();
 
     let mut facets = StructuredFacets::default();
-    if !q.skip_facets && offset == 0 && !matched_ids.is_empty() {
-        for chunk in matched_ids.chunks(SQL_IN_CHUNK_SIZE) {
-            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!(
-                "SELECT room_id, sender, sent_ts FROM messages WHERE id IN ({placeholders})"
-            );
-            let mut stmt = db.conn().prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
-            while let Some(r) = rows.next()? {
-                let rid: String = r.get(0)?;
-                let snd: String = r.get(1)?;
-                let ts: i64 = r.get(2)?;
-                *facets.room.entry(rid).or_default() += 1;
-                *facets.sender.entry(snd).or_default() += 1;
-                if let Some(m) = lexical::unix_secs_to_month_string(ts) {
-                    *facets.month.entry(m).or_default() += 1;
+    if !q.skip_facets && offset == 0 {
+        let has_time_filter = q.after.is_some() || q.before.is_some();
+        if !matched_ids.is_empty() {
+            for chunk in matched_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!(
+                    "SELECT room_id, sender, sent_ts FROM messages WHERE id IN ({placeholders})"
+                );
+                let mut stmt = db.conn().prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let rid: String = r.get(0)?;
+                    let snd: String = r.get(1)?;
+                    let ts: i64 = r.get(2)?;
+                    *facets.room.entry(rid).or_default() += 1;
+                    *facets.sender.entry(snd).or_default() += 1;
+                    if !has_time_filter {
+                        if let Some(m) =
+                            lexical::unix_secs_to_month_string_with_tz(ts, q.tz_offset_mins)
+                        {
+                            *facets.month.entry(m).or_default() += 1;
+                        }
+                        if let Some(d) =
+                            lexical::unix_secs_to_day_string_with_tz(ts, q.tz_offset_mins)
+                        {
+                            *facets.day.entry(d).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if has_time_filter {
+            let mut no_time_lex_q = lex_q.clone();
+            no_time_lex_q.after = None;
+            no_time_lex_q.before = None;
+            no_time_lex_q.relevance = false;
+            let no_time_res = reader.search_with_facets_allow_all(&no_time_lex_q, FACET_NONE)?;
+            let date_ids: Vec<i64> = no_time_res
+                .hits
+                .iter()
+                .map(|h| h.key as i64)
+                .filter(|id| tagged_ids.contains(id))
+                .collect();
+            for chunk in date_ids.chunks(SQL_IN_CHUNK_SIZE) {
+                let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let sql = format!("SELECT sent_ts FROM messages WHERE id IN ({placeholders})");
+                let mut stmt = db.conn().prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(chunk.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let ts: i64 = r.get(0)?;
+                    if let Some(m) =
+                        lexical::unix_secs_to_month_string_with_tz(ts, q.tz_offset_mins)
+                    {
+                        *facets.month.entry(m).or_default() += 1;
+                    }
+                    if let Some(d) =
+                        lexical::unix_secs_to_day_string_with_tz(ts, q.tz_offset_mins)
+                    {
+                        *facets.day.entry(d).or_default() += 1;
+                    }
                 }
             }
         }
@@ -199,6 +245,7 @@ pub(super) fn execute_message_search_ids(
         },
         mode: q.mode,
         fallback: false,
+        tz_offset_mins: q.tz_offset_mins,
     };
 
     let main_facet_mask = if q.skip_facets {
@@ -212,7 +259,7 @@ pub(super) fn execute_message_search_ids(
             mask |= FACET_SENDER;
         }
         if lex_q.after.is_none() && lex_q.before.is_none() {
-            mask |= FACET_MONTH;
+            mask |= FACET_MONTH | FACET_DAY;
         }
         if lex_q.kind.is_none() {
             mask |= FACET_KIND;
@@ -290,17 +337,16 @@ pub(super) fn execute_message_search_ids(
         } else {
             res.sender_facets
         };
-        let month_facets = if lex_q.after.is_some() || lex_q.before.is_some() {
+        let (month_facets, day_facets) = if lex_q.after.is_some() || lex_q.before.is_some() {
             let mut fq = lex_q.clone();
             fq.after = None;
             fq.before = None;
             fq.limit = 0;
             fq.relevance = false;
-            reader
-                .search_with_facets_allow_all(&fq, FACET_MONTH)?
-                .month_facets
+            let tr = reader.search_with_facets_allow_all(&fq, FACET_MONTH | FACET_DAY)?;
+            (tr.month_facets, tr.day_facets)
         } else {
-            res.month_facets
+            (res.month_facets, res.day_facets)
         };
 
         let (single_kind_counts, multi_kind_mask) = if lex_q.kind.is_some() {
@@ -386,6 +432,7 @@ pub(super) fn execute_message_search_ids(
             sender: sender_facets,
             kind: kind_facets,
             month: month_facets,
+            day: day_facets,
         }
     };
 
@@ -439,6 +486,7 @@ pub(super) fn execute_message_search(
             relevance: false,
             mode: SearchMode::Exact,
             fallback: false,
+            tz_offset_mins: q.tz_offset_mins,
         };
         let res = reader.search_with_facets(&lex_q, FACET_NONE)?;
         if res.total > SAME_IMAGE_CANDIDATE_CAP {
@@ -455,11 +503,20 @@ pub(super) fn execute_message_search(
             let id = hit.key as i64;
             if let Some((msg_hit, room_id)) = verify_and_hydrate_same_image(db, id, &q.text)? {
                 total_verified += 1;
-                *facets.room.entry(room_id).or_default() += 1;
-                *facets.sender.entry(msg_hit.sender.clone()).or_default() += 1;
-                *facets.kind.entry("ocr".to_string()).or_default() += 1;
-                if let Some(m) = lexical::unix_secs_to_month_string(msg_hit.sent_ts) {
-                    *facets.month.entry(m).or_default() += 1;
+                if !q.skip_facets {
+                    *facets.room.entry(room_id).or_default() += 1;
+                    *facets.sender.entry(msg_hit.sender.clone()).or_default() += 1;
+                    *facets.kind.entry("ocr".to_string()).or_default() += 1;
+                    if let Some(m) =
+                        lexical::unix_secs_to_month_string_with_tz(msg_hit.sent_ts, q.tz_offset_mins)
+                    {
+                        *facets.month.entry(m).or_default() += 1;
+                    }
+                    if let Some(d) =
+                        lexical::unix_secs_to_day_string_with_tz(msg_hit.sent_ts, q.tz_offset_mins)
+                    {
+                        *facets.day.entry(d).or_default() += 1;
+                    }
                 }
                 if verified_hits.len() < limit {
                     verified_hits.push(msg_hit);

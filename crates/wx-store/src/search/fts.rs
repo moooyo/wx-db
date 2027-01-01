@@ -183,22 +183,25 @@ fn query_article_month_facets(
     pub_filter: Option<&str>,
     tag_filter: Option<&str>,
     state_filter: Option<&str>,
+    tz_offset_mins: i32,
 ) -> Result<BTreeMap<String, usize>> {
+    let tz_secs = i64::from(tz_offset_mins.clamp(-840, 840)) * 60;
     let mut binds: Vec<rusqlite::types::Value> = vec![
         match_expr.to_string().into(),
         pub_filter.map(str::to_string).into(),
         tag_filter.map(str::to_string).into(),
+        tz_secs.into(),
     ];
     let state_clause = match state_filter {
         None => "",
         Some("todo") => " AND a.capture_state IN ('pending', 'partial', 'blocked', 'failed')",
         Some(s) => {
             binds.push(s.to_string().into());
-            " AND a.capture_state = ?4"
+            " AND a.capture_state = ?5"
         }
     };
     let sql = format!(
-        "SELECT strftime('%Y-%m', COALESCE(a.published_ts, a.updated_ms / 1000), 'unixepoch') AS ym, COUNT(*)
+        "SELECT strftime('%Y-%m', COALESCE(a.published_ts, a.updated_ms / 1000) + ?4, 'unixepoch') AS ym, COUNT(*)
          FROM articles_fts f
          JOIN articles a ON a.id = f.rowid
          WHERE articles_fts MATCH ?1
@@ -223,9 +226,11 @@ fn query_moment_month_facets(
     match_expr: &str,
     author_filter: Option<&str>,
     tag_filter: Option<&str>,
+    tz_offset_mins: i32,
 ) -> Result<BTreeMap<String, usize>> {
+    let tz_secs = i64::from(tz_offset_mins.clamp(-840, 840)) * 60;
     let mut st = db.conn().prepare(
-        "SELECT strftime('%Y-%m', m.posted_ts, 'unixepoch') AS ym, COUNT(*)
+        "SELECT strftime('%Y-%m', m.posted_ts + ?4, 'unixepoch') AS ym, COUNT(*)
          FROM moments_fts f
          JOIN moments m ON m.id = f.rowid
          WHERE moments_fts MATCH ?1
@@ -233,7 +238,7 @@ fn query_moment_month_facets(
            AND (?3 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?3))
          GROUP BY ym",
     )?;
-    let mut rows = st.query(params![match_expr, author_filter, tag_filter])?;
+    let mut rows = st.query(params![match_expr, author_filter, tag_filter, tz_secs])?;
     let mut out = BTreeMap::new();
     while let Some(r) = rows.next()? {
         if let Some(ym) = r.get::<_, Option<String>>(0)? {
@@ -316,8 +321,15 @@ pub(super) fn execute_article_search_fts(
     }
 
     let month_facets = if offset == 0 {
-        query_article_month_facets(db, &match_expr, pub_filter, tag_filter, state_filter)
-            .unwrap_or_default()
+        query_article_month_facets(
+            db,
+            &match_expr,
+            pub_filter,
+            tag_filter,
+            state_filter,
+            q.tz_offset_mins,
+        )
+        .unwrap_or_default()
     } else {
         BTreeMap::new()
     };
@@ -577,6 +589,8 @@ pub fn hydrate_moments_by_ids(
                 comments_json: r.get(12)?,
                 note: r.get(13)?,
                 tags_json: r.get(14)?,
+                article_id: None,
+                cover_sha256: None,
             };
             by_id.insert(row.id, row);
         }
@@ -587,6 +601,7 @@ pub fn hydrate_moments_by_ids(
             out.push(row);
         }
     }
+    db.hydrate_moment_articles(&mut out)?;
     Ok(out)
 }
 
@@ -654,7 +669,14 @@ pub(super) fn execute_moment_search_fts(
     }
 
     let month_facets = if offset == 0 {
-        query_moment_month_facets(db, &match_expr, author_filter, tag_filter).unwrap_or_default()
+        query_moment_month_facets(
+            db,
+            &match_expr,
+            author_filter,
+            tag_filter,
+            q.tz_offset_mins,
+        )
+        .unwrap_or_default()
     } else {
         BTreeMap::new()
     };
@@ -693,7 +715,7 @@ pub(super) fn execute_moment_search_fts(
          LIMIT ?5 OFFSET ?6"
     );
     let mut stmt = db.conn().prepare(&sql)?;
-    let hits: Vec<crate::db::MomentRow> = stmt
+    let mut hits: Vec<crate::db::MomentRow> = stmt
         .query_map(
             params![
                 match_expr,
@@ -721,11 +743,14 @@ pub(super) fn execute_moment_search_fts(
                     comments_json: r.get(12)?,
                     note: r.get(13)?,
                     tags_json: r.get(14)?,
+                    article_id: None,
+                    cover_sha256: None,
                 })
             },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
+    db.hydrate_moment_articles(&mut hits)?;
     let next_offset = offset + hits.len();
     let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
 

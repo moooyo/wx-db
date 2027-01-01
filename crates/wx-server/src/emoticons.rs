@@ -231,15 +231,17 @@ fn commit_emoticon_fetch_outcome(
 ///
 /// Accepts an async commit callback so `wx-server` routes Phase-3 commits through its persistent
 /// `WriteActor` without acquiring a second `write.lock`.
-pub async fn fetch_pending_with_commit<F, Fut>(
+pub async fn fetch_pending_with_commit<F, Fut, P>(
     root: &Path,
     policy: &EmoticonFetchPolicy,
     limit: usize,
     commit: F,
+    on_progress: P,
 ) -> Result<EmoticonFetchReport>
 where
     F: FnOnce(Box<dyn FnOnce(&mut ArchiveDb) -> Result<EmoticonFetchReport> + Send + 'static>) -> Fut,
     Fut: std::future::Future<Output = Result<EmoticonFetchReport>>,
+    P: FnMut(u64, u64),
 {
     let root_ro = root.to_path_buf();
     let (paths, candidates) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -255,7 +257,8 @@ where
         return Ok(EmoticonFetchReport::default());
     }
 
-    let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
+    let mut outcome =
+        execute_emoticon_fetch_batch(&paths, policy, candidates, on_progress).await?;
 
     if !outcome.db_updates.is_empty() || !outcome.failed_md5s.is_empty() {
         commit(Box::new(move |db| {
@@ -284,14 +287,20 @@ pub async fn fetch_pending_lock_free(
     limit: usize,
 ) -> Result<EmoticonFetchReport> {
     let root_rw = root.to_path_buf();
-    fetch_pending_with_commit(root, policy, limit, move |apply| async move {
-        tokio::task::spawn_blocking(move || -> Result<EmoticonFetchReport> {
-            let mut db = ArchiveDb::open(&root_rw)?;
-            apply(&mut db)
-        })
-        .await
-        .context("emoticon commit task panicked")?
-    })
+    fetch_pending_with_commit(
+        root,
+        policy,
+        limit,
+        move |apply| async move {
+            tokio::task::spawn_blocking(move || -> Result<EmoticonFetchReport> {
+                let mut db = ArchiveDb::open(&root_rw)?;
+                apply(&mut db)
+            })
+            .await
+            .context("emoticon commit task panicked")?
+        },
+        |_, _| {},
+    )
     .await
 }
 
@@ -307,7 +316,8 @@ pub async fn fetch_pending(
     }
 
     let paths = db.paths().clone();
-    let mut outcome = execute_emoticon_fetch_batch(&paths, policy, candidates).await?;
+    let mut outcome =
+        execute_emoticon_fetch_batch(&paths, policy, candidates, |_, _| {}).await?;
 
     if !outcome.db_updates.is_empty() || !outcome.failed_md5s.is_empty() {
         commit_emoticon_fetch_outcome(db, &outcome.db_updates, &outcome.failed_md5s)?;
@@ -317,14 +327,17 @@ pub async fn fetch_pending(
     Ok(outcome.report)
 }
 
-async fn execute_emoticon_fetch_batch(
+async fn execute_emoticon_fetch_batch<P: FnMut(u64, u64)>(
     paths: &ArchivePaths,
     policy: &EmoticonFetchPolicy,
     candidates: Vec<PendingEmoticon>,
+    mut on_progress: P,
 ) -> Result<EmoticonFetchBatchOutcome> {
     let client = build_client(policy)?;
     let tracker = Arc::new(Mutex::new(objects::BatchSyncTracker::new()));
 
+    let total = candidates.len() as u64;
+    on_progress(0, total);
     let mut report = EmoticonFetchReport::default();
     let mut db_updates: Vec<(String, String, u64, String)> = Vec::new();
     let mut failed_md5s: Vec<String> = Vec::new();
@@ -391,6 +404,7 @@ async fn execute_emoticon_fetch_batch(
             failed_md5s.push(md5);
             report.failed += 1;
         }
+        on_progress((idx + 1) as u64, total);
     }
 
     let paths_flush = paths.clone();

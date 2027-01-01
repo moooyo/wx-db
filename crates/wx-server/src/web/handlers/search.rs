@@ -31,6 +31,287 @@ pub(in crate::web) struct SearchParams {
     cursor: Option<String>,
     facets: Option<bool>,
     mode: Option<String>,
+    tz: Option<i32>,
+}
+
+fn finalize_message_facets(
+    facets: &mut search::StructuredFacets,
+    cmap: &HashMap<String, (String, Option<String>)>,
+    include_titles: bool,
+) -> HashMap<String, String> {
+    // Exclude group chat handles from the sender facet (system messages store room_id as sender).
+    facets
+        .sender
+        .retain(|k, _| !k.ends_with("@chatroom") && !k.ends_with("@im.chatroom"));
+    let mut facet_titles: HashMap<String, String> = HashMap::new();
+    if include_titles {
+        let mut top_rooms: Vec<(&String, usize)> =
+            facets.room.iter().map(|(k, &c)| (k, c)).collect();
+        top_rooms.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        for (k, _) in top_rooms.into_iter().take(FACET_TITLES_TOP_N) {
+            facet_titles
+                .entry(k.clone())
+                .or_insert_with(|| resolve_contact(cmap, k).0);
+        }
+        let mut top_senders: Vec<(&String, usize)> =
+            facets.sender.iter().map(|(k, &c)| (k, c)).collect();
+        top_senders.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        for (k, _) in top_senders.into_iter().take(FACET_TITLES_TOP_N) {
+            facet_titles
+                .entry(k.clone())
+                .or_insert_with(|| resolve_contact(cmap, k).0);
+        }
+    }
+    facet_titles
+}
+
+fn count_message_query(
+    db: &ArchiveDb,
+    reader: Option<&SearchReader>,
+    q: &MessageSearchQuery,
+) -> usize {
+    if let Some(rd) = reader {
+        rd.count_messages_with_db(db, q).unwrap_or(0)
+    } else if q.text.trim().is_empty() {
+        db.filter_messages(q).map(|r| r.total).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn count_image_messages(
+    db: &ArchiveDb,
+    reader: Option<&SearchReader>,
+    base_q: &MessageSearchQuery,
+) -> usize {
+    let explicit_kind = base_q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit_kind.is_some() && explicit_kind != Some("ocr") {
+        return 0;
+    }
+    let mut img_q = base_q.clone();
+    if base_q.text.trim().is_empty() {
+        img_q.kind = None;
+        img_q.has_image = true;
+    } else {
+        img_q.kind = Some("ocr".into());
+    }
+    count_message_query(db, reader, &img_q)
+}
+
+fn count_file_messages(
+    db: &ArchiveDb,
+    reader: Option<&SearchReader>,
+    base_q: &MessageSearchQuery,
+) -> usize {
+    let explicit_kind = base_q
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit_kind.is_some() && explicit_kind != Some("file") {
+        return 0;
+    }
+    let mut file_q = base_q.clone();
+    file_q.kind = Some("file".into());
+    count_message_query(db, reader, &file_q)
+}
+
+fn count_moments_matches(
+    db: &ArchiveDb,
+    text: &str,
+    sender: Option<&str>,
+    tag: Option<&str>,
+    after: Option<i64>,
+    before: Option<i64>,
+    mode: search::SearchMode,
+) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(author) = sender.map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(author.to_string().into());
+            conds.push(format!("m.author = ?{}", binds.len()));
+        }
+        if let Some(a) = after {
+            binds.push(a.into());
+            conds.push(format!("m.posted_ts >= ?{}", binds.len()));
+        }
+        if let Some(b) = before {
+            binds.push(b.into());
+            conds.push(format!("m.posted_ts < ?{}", binds.len()));
+        }
+        if let Some(tf) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(tf.to_string().into());
+            conds.push(format!(
+                "m.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.tag = ?{})",
+                binds.len()
+            ));
+        }
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        db.conn()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM moments m WHERE {where_sql}"),
+                rusqlite::params_from_iter(binds.iter()),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize
+    } else {
+        search::count_moments_fts(
+            db,
+            &MomentSearchQuery {
+                text: text.to_string(),
+                author: sender
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                tag: tag
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                after,
+                before,
+                cursor: None,
+                limit: 0,
+                relevance: false,
+                mode,
+                tz_offset_mins: 0,
+            },
+        )
+        .unwrap_or(0)
+    }
+}
+
+fn count_articles_matches(
+    db: &ArchiveDb,
+    text: &str,
+    tag: Option<&str>,
+    after: Option<i64>,
+    before: Option<i64>,
+    mode: search::SearchMode,
+) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(a) = after {
+            binds.push(a.into());
+            conds.push(format!(
+                "COALESCE(a.published_ts, a.updated_ms / 1000) >= ?{}",
+                binds.len()
+            ));
+        }
+        if let Some(b) = before {
+            binds.push(b.into());
+            conds.push(format!(
+                "COALESCE(a.published_ts, a.updated_ms / 1000) < ?{}",
+                binds.len()
+            ));
+        }
+        if let Some(tf) = tag.map(str::trim).filter(|s| !s.is_empty()) {
+            binds.push(tf.to_string().into());
+            conds.push(format!(
+                "a.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?{})",
+                binds.len()
+            ));
+        }
+        let where_sql = if conds.is_empty() {
+            "1=1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+        db.conn()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM articles a WHERE {where_sql}"),
+                rusqlite::params_from_iter(binds.iter()),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize
+    } else {
+        search::count_articles_fts(
+            db,
+            &ArticleSearchQuery {
+                text: text.to_string(),
+                publisher: None,
+                state: None,
+                tag: tag
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                after,
+                before,
+                cursor: None,
+                limit: 0,
+                relevance: false,
+                mode,
+                tz_offset_mins: 0,
+            },
+        )
+        .unwrap_or(0)
+    }
+}
+
+fn count_ledger_matches(
+    st: &WebState,
+    db: &ArchiveDb,
+    contact_ms: i64,
+    trimmed_q: &str,
+    after: Option<i64>,
+    before: Option<i64>,
+) -> usize {
+    let cached_tr = st.cached_transfers_at(db, contact_ms).ok();
+    #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
+    let mut cnt = cached_tr
+        .as_deref()
+        .map(|entries| count_matching_transfers(entries, trimmed_q, after, before))
+        .unwrap_or(0);
+    #[cfg(feature = "ledger")]
+    if let Ok(rep) = st.cached_ledger_report(db) {
+        let q_low = trimmed_q.to_lowercase();
+        let entry_matches = rep
+            .confirmed_settlements
+            .iter()
+            .filter(|s| {
+                if let Some(a) = after {
+                    if s.occurred_at.is_none_or(|ts| ts < a) {
+                        return false;
+                    }
+                }
+                if let Some(b) = before {
+                    if s.occurred_at.is_none_or(|ts| ts >= b) {
+                        return false;
+                    }
+                }
+                if q_low.is_empty() {
+                    return true;
+                }
+                let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
+                s.counterparty
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q_low)
+                    || s.category
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&q_low)
+                    || amt.contains(&q_low)
+            })
+            .count();
+        cnt += entry_matches;
+    }
+    cnt
 }
 
 pub(super) fn resolve_search_mode_and_relevance(
@@ -86,6 +367,7 @@ pub(in crate::web) async fn api_search(
             cursor: p.cursor,
             skip_facets,
             mode,
+            tz_offset_mins: p.tz.unwrap_or(0),
         };
 
         st.refresh_search();
@@ -128,30 +410,8 @@ pub(in crate::web) async fn api_search(
         match result {
             Ok(mut v) => {
                 let cmap = st.cached_contact_display_map_at(db, contact_ms);
-                // Exclude group chat handles from the sender facet (system messages store room_id as sender).
-                v.facets
-                    .sender
-                    .retain(|k, _| !k.ends_with("@chatroom") && !k.ends_with("@im.chatroom"));
+                let facet_titles = finalize_message_facets(&mut v.facets, &cmap, !skip_facets);
                 let hits = hydrate_search_hits(v.hits, &cmap);
-                let mut facet_titles: HashMap<String, String> = HashMap::new();
-                if !skip_facets {
-                    let mut top_rooms: Vec<(&String, usize)> =
-                        v.facets.room.iter().map(|(k, &c)| (k, c)).collect();
-                    top_rooms.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-                    for (k, _) in top_rooms.into_iter().take(FACET_TITLES_TOP_N) {
-                        facet_titles
-                            .entry(k.clone())
-                            .or_insert_with(|| resolve_contact(&cmap, k).0);
-                    }
-                    let mut top_senders: Vec<(&String, usize)> =
-                        v.facets.sender.iter().map(|(k, &c)| (k, c)).collect();
-                    top_senders.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-                    for (k, _) in top_senders.into_iter().take(FACET_TITLES_TOP_N) {
-                        facet_titles
-                            .entry(k.clone())
-                            .or_insert_with(|| resolve_contact(&cmap, k).0);
-                    }
-                }
                 Json(serde_json::json!({
                     "total": v.total,
                     "hits": hits,
@@ -207,67 +467,26 @@ pub(in crate::web) async fn api_search_counts(
             cursor: None,
             skip_facets: true,
             mode,
+            tz_offset_mins: p.tz.unwrap_or(0),
         };
-
-        let explicit_kind = p
-            .kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let allow_img = explicit_kind.is_none() || explicit_kind == Some("ocr");
-        let allow_file = explicit_kind.is_none() || explicit_kind == Some("file");
 
         // 1. Messages, Images, Files counts (prefer Tantivy for both text and filter-only queries)
         st.refresh_search();
         let (messages, images, files) = {
             let guard = st.search.read().expect("search read lock");
-            if let Some(reader) = guard.as_ref() {
-                let msgs = reader.count_messages_with_db(db, &base_q).unwrap_or(0);
-                let imgs = if allow_img {
-                    let mut img_q = base_q.clone();
-                    if trimmed.is_empty() {
-                        img_q.kind = None;
-                        img_q.has_image = true;
-                    } else {
-                        img_q.kind = Some("ocr".into());
-                    }
-                    reader.count_messages_with_db(db, &img_q).unwrap_or(0)
-                } else {
-                    0
-                };
-                let fls = if allow_file {
-                    let mut file_q = base_q.clone();
-                    file_q.kind = Some("file".into());
-                    reader.count_messages_with_db(db, &file_q).unwrap_or(0)
-                } else {
-                    0
-                };
-                (msgs, imgs, fls)
-            } else if trimmed.is_empty() {
-                let msgs = db.filter_messages(&base_q).map(|r| r.total).unwrap_or(0);
-                let imgs = if allow_img {
-                    let mut img_q = base_q.clone();
-                    img_q.kind = None;
-                    img_q.has_image = true;
-                    db.filter_messages(&img_q).map(|r| r.total).unwrap_or(0)
-                } else {
-                    0
-                };
-                let fls = if allow_file {
-                    let mut file_q = base_q.clone();
-                    file_q.kind = Some("file".into());
-                    db.filter_messages(&file_q).map(|r| r.total).unwrap_or(0)
-                } else {
-                    0
-                };
-                (msgs, imgs, fls)
-            } else {
+            let reader = guard.as_ref();
+            if reader.is_none() && !trimmed.is_empty() {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "search index unavailable; run rebuild",
                 )
                     .into_response();
             }
+            (
+                count_message_query(db, reader, &base_q),
+                count_image_messages(db, reader, &base_q),
+                count_file_messages(db, reader, &base_q),
+            )
         };
 
         let chat_only = p.room.as_deref().is_some_and(|s| !s.trim().is_empty())
@@ -288,118 +507,20 @@ pub(in crate::web) async fn api_search_counts(
         // 3. Moments & Articles counts
         let (moments, articles) = if chat_only {
             (0, 0)
-        } else if trimmed.is_empty() {
-            let mut mom_conds: Vec<String> = Vec::new();
-            let mut mom_binds: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(author) = p.sender.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                mom_binds.push(author.to_string().into());
-                mom_conds.push(format!("m.author = ?{}", mom_binds.len()));
-            }
-            if let Some(after) = p.after {
-                mom_binds.push(after.into());
-                mom_conds.push(format!("m.posted_ts >= ?{}", mom_binds.len()));
-            }
-            if let Some(before) = p.before {
-                mom_binds.push(before.into());
-                mom_conds.push(format!("m.posted_ts < ?{}", mom_binds.len()));
-            }
-            if let Some(ref tf) = tag_filter {
-                mom_binds.push(tf.clone().into());
-                mom_conds.push(format!(
-                    "m.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.tag = ?{})",
-                    mom_binds.len()
-                ));
-            }
-            let mom_where = if mom_conds.is_empty() {
-                "1=1".to_string()
-            } else {
-                mom_conds.join(" AND ")
-            };
-            let mom = db
-                .conn()
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM moments m WHERE {mom_where}"),
-                    rusqlite::params_from_iter(mom_binds.iter()),
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0)
-                .max(0) as usize;
-            let art = if has_sender {
-                0
-            } else {
-                let mut art_conds: Vec<String> = Vec::new();
-                let mut art_binds: Vec<rusqlite::types::Value> = Vec::new();
-                if let Some(after) = p.after {
-                    art_binds.push(after.into());
-                    art_conds.push(format!(
-                        "COALESCE(a.published_ts, a.updated_ms / 1000) >= ?{}",
-                        art_binds.len()
-                    ));
-                }
-                if let Some(before) = p.before {
-                    art_binds.push(before.into());
-                    art_conds.push(format!(
-                        "COALESCE(a.published_ts, a.updated_ms / 1000) < ?{}",
-                        art_binds.len()
-                    ));
-                }
-                if let Some(ref tf) = tag_filter {
-                    art_binds.push(tf.clone().into());
-                    art_conds.push(format!(
-                        "a.id IN (SELECT et.entity_id FROM entity_tags et WHERE et.entity_kind = 'article' AND et.tag = ?{})",
-                        art_binds.len()
-                    ));
-                }
-                let art_where = if art_conds.is_empty() {
-                    "1=1".to_string()
-                } else {
-                    art_conds.join(" AND ")
-                };
-                db.conn()
-                    .query_row(
-                        &format!("SELECT COUNT(*) FROM articles a WHERE {art_where}"),
-                        rusqlite::params_from_iter(art_binds.iter()),
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0)
-                    .max(0) as usize
-            };
-            (mom, art)
         } else {
-            let mom = search::count_moments_fts(
+            let mom = count_moments_matches(
                 db,
-                &MomentSearchQuery {
-                    text: text.clone(),
-                    author: p.sender.clone(),
-                    tag: tag_filter.clone(),
-                    after: p.after,
-                    before: p.before,
-                    cursor: None,
-                    limit: 0,
-                    relevance: false,
-                    mode,
-                },
-            )
-            .unwrap_or(0);
+                &text,
+                p.sender.as_deref(),
+                tag_filter.as_deref(),
+                p.after,
+                p.before,
+                mode,
+            );
             let art = if has_sender {
                 0
             } else {
-                search::count_articles_fts(
-                    db,
-                    &ArticleSearchQuery {
-                        text: text.clone(),
-                        publisher: None,
-                        state: None,
-                        tag: tag_filter.clone(),
-                        after: p.after,
-                        before: p.before,
-                        cursor: None,
-                        limit: 0,
-                        relevance: false,
-                        mode,
-                    },
-                )
-                .unwrap_or(0)
+                count_articles_matches(db, &text, tag_filter.as_deref(), p.after, p.before, mode)
             };
             (mom, art)
         };
@@ -408,49 +529,7 @@ pub(in crate::web) async fn api_search_counts(
         let ledger_cnt = if chat_only || has_sender || tag_filter.is_some() {
             0
         } else {
-            let cached_tr = st.cached_transfers_at(db, contact_ms).ok();
-            #[cfg_attr(not(feature = "ledger"), allow(unused_mut))]
-            let mut cnt = cached_tr
-                .as_deref()
-                .map(|entries| count_matching_transfers(entries, trimmed, p.after, p.before))
-                .unwrap_or(0);
-            #[cfg(feature = "ledger")]
-            if let Ok(rep) = st.cached_ledger_report(db) {
-                let q_low = trimmed.to_lowercase();
-                let entry_matches = rep
-                    .confirmed_settlements
-                    .iter()
-                    .filter(|s| {
-                        if let Some(a) = p.after {
-                            if s.occurred_at.is_none_or(|ts| ts < a) {
-                                return false;
-                            }
-                        }
-                        if let Some(b) = p.before {
-                            if s.occurred_at.is_none_or(|ts| ts >= b) {
-                                return false;
-                            }
-                        }
-                        if q_low.is_empty() {
-                            return true;
-                        }
-                        let amt = wx_ledger::format_minor_amount(s.amount.minor, s.amount.scale);
-                        s.counterparty
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_lowercase()
-                            .contains(&q_low)
-                            || s.category
-                                .as_deref()
-                                .unwrap_or("")
-                                .to_lowercase()
-                                .contains(&q_low)
-                            || amt.contains(&q_low)
-                    })
-                    .count();
-                cnt += entry_matches;
-            }
-            cnt
+            count_ledger_matches(st, db, contact_ms, trimmed, p.after, p.before)
         };
 
         Json(serde_json::json!({
@@ -521,6 +600,10 @@ pub(in crate::web) async fn api_search_overview(
             || same_image;
         let has_sender = p.sender.as_deref().is_some_and(|s| !s.trim().is_empty());
 
+        let tz_offset_mins = p.tz.unwrap_or(0);
+        let tz_secs = i64::from(tz_offset_mins.clamp(-840, 840)) * 60;
+        let want_facets = p.facets == Some(true);
+
         let base_q = MessageSearchQuery {
             text: text.clone(),
             room: p.room.clone(),
@@ -535,8 +618,9 @@ pub(in crate::web) async fn api_search_overview(
             limit: 6,
             relevance,
             cursor: None,
-            skip_facets: true,
+            skip_facets: !want_facets,
             mode,
+            tz_offset_mins,
         };
 
         let explicit_kind = p
@@ -549,6 +633,7 @@ pub(in crate::web) async fn api_search_overview(
 
         let mut img_q = base_q.clone();
         img_q.limit = 4;
+        img_q.skip_facets = true;
         if trimmed.is_empty() {
             img_q.kind = None;
             img_q.has_image = true;
@@ -558,6 +643,7 @@ pub(in crate::web) async fn api_search_overview(
 
         let mut file_q = base_q.clone();
         file_q.limit = 4;
+        file_q.skip_facets = true;
         file_q.kind = Some("file".into());
 
         let mom_search_q = MomentSearchQuery {
@@ -570,6 +656,7 @@ pub(in crate::web) async fn api_search_overview(
             limit: 4,
             relevance,
             mode,
+            tz_offset_mins,
         };
         let art_search_q = ArticleSearchQuery {
             text: text.clone(),
@@ -582,6 +669,7 @@ pub(in crate::web) async fn api_search_overview(
             limit: 4,
             relevance,
             mode,
+            tz_offset_mins,
         };
 
         // Single-pass vector prefetch across all active overview domains (messages, OCR images,
@@ -612,7 +700,12 @@ pub(in crate::web) async fn api_search_overview(
 
         // 1. Messages, Images, Files previews + exact totals (prefer Tantivy even for empty-text filters)
         st.refresh_search();
-        let (msg_res, img_res, file_res) = {
+        let ord_maps = if want_facets {
+            Some(st.cached_ord_maps_at(db, contact_ms))
+        } else {
+            None
+        };
+        let (mut msg_res, img_res, file_res) = {
             let empty_res = || search::MessageSearchResponse {
                 total: 0,
                 facets: Default::default(),
@@ -622,8 +715,23 @@ pub(in crate::web) async fn api_search_overview(
             };
             let guard = st.search.read().expect("search read lock");
             if let Some(reader) = guard.as_ref() {
+                let mut on_full = |full: &search::OrdMaps| {
+                    st.store_complete_ord_maps(contact_ms, full);
+                };
+                let on_full_cb: Option<&mut dyn FnMut(&search::OrdMaps)> = if want_facets {
+                    Some(&mut on_full as &mut dyn FnMut(&search::OrdMaps))
+                } else {
+                    None
+                };
                 let m = super::hybrid::search_messages_hybrid_with_vec_hits(
-                    st, db, reader, &base_q, qv_slice, msg_vec_hits, None, None,
+                    st,
+                    db,
+                    reader,
+                    &base_q,
+                    qv_slice,
+                    msg_vec_hits,
+                    ord_maps.as_deref(),
+                    on_full_cb,
                 )
                 .unwrap_or_else(|_| empty_res());
                 let i = if allow_img {
@@ -663,6 +771,7 @@ pub(in crate::web) async fn api_search_overview(
                     .into_response();
             }
         };
+        let msg_facet_titles = finalize_message_facets(&mut msg_res.facets, &cmap, want_facets);
 
         // 2. Contacts / Directory
         let (contacts_cnt, dir_preview) = if chat_only || has_sender || tag_filter.is_some() {
@@ -695,13 +804,13 @@ pub(in crate::web) async fn api_search_overview(
                 .max(0) as usize;
             let mut mfacets: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
             if let Ok(mut ms) = db.conn().prepare(
-                "SELECT strftime('%Y-%m', m.posted_ts, 'unixepoch') AS ym, COUNT(*)
+                "SELECT strftime('%Y-%m', m.posted_ts + ?3, 'unixepoch') AS ym, COUNT(*)
                  FROM moments m
                  WHERE (?1 IS NULL OR m.author = ?1)
                    AND (?2 IS NULL OR EXISTS (SELECT 1 FROM entity_tags et WHERE et.entity_kind = 'moment' AND et.entity_id = m.id AND et.tag = ?2))
                  GROUP BY ym",
             ) {
-                if let Ok(mut mr) = ms.query(rusqlite::params![p.sender.as_deref(), tag_filter.as_deref()]) {
+                if let Ok(mut mr) = ms.query(rusqlite::params![p.sender.as_deref(), tag_filter.as_deref(), tz_secs]) {
                     while let Ok(Some(r)) = mr.next() {
                         if let (Ok(Some(ym)), Ok(c)) = (r.get::<_, Option<String>>(0), r.get::<_, i64>(1)) {
                             mfacets.insert(ym, c.max(0) as usize);
@@ -709,7 +818,7 @@ pub(in crate::web) async fn api_search_overview(
                     }
                 }
             }
-            let mut hits = Vec::new();
+            let mut raw_hits = Vec::new();
             if let Ok(mut stmt) = db.conn().prepare(
                 "SELECT m.id, m.tid, m.author,
                         COALESCE(NULLIF(c.remark,''), NULLIF(c.nickname,''), m.author),
@@ -740,7 +849,7 @@ pub(in crate::web) async fn api_search_overview(
                             r.get(3),
                             r.get(5),
                         ) {
-                            let m = MomentRow {
+                            raw_hits.push(MomentRow {
                                 id,
                                 tid,
                                 author,
@@ -756,12 +865,18 @@ pub(in crate::web) async fn api_search_overview(
                                 comments_json: r.get(12).ok().flatten(),
                                 note: r.get(13).ok().flatten(),
                                 tags_json: r.get(14).ok().flatten(),
-                            };
-                            hits.push(super::moments::enrich_moment(m, &cmap));
+                                article_id: None,
+                                cover_sha256: None,
+                            });
                         }
                     }
                 }
             }
+            let _ = db.hydrate_moment_articles(&mut raw_hits);
+            let hits = raw_hits
+                .into_iter()
+                .map(|m| super::moments::enrich_moment(m, &cmap))
+                .collect();
             (total, hits, mfacets, None::<String>, false)
         } else {
             match super::hybrid::search_moments_hybrid_with_vec_hits(
@@ -849,7 +964,7 @@ pub(in crate::web) async fn api_search_overview(
                         std::collections::BTreeMap::new();
                     while let Ok(Some(r)) = mr.next() {
                         if let Ok(Some(ts)) = r.get::<_, Option<i64>>(0) {
-                            let (y, m, _) = crate::db::civil_from_unix_secs(ts);
+                            let (y, m, _) = crate::db::civil_from_unix_secs(ts.saturating_add(tz_secs));
                             *ym_counts.entry((y, m)).or_insert(0) += 1;
                         }
                     }
@@ -928,7 +1043,9 @@ pub(in crate::web) async fn api_search_overview(
                         continue;
                     }
                     let ts = e.row.begin_ts.unwrap_or(0);
-                    if let Some(m) = crate::lexical::unix_secs_to_month_string(ts) {
+                    if let Some(m) =
+                        crate::lexical::unix_secs_to_month_string_with_tz(ts, tz_offset_mins)
+                    {
                         *ledger_months.entry(m).or_default() += 1;
                     }
                     if p.after.is_some_and(|a| ts < a) || p.before.is_some_and(|b| ts >= b) {
@@ -1029,7 +1146,7 @@ pub(in crate::web) async fn api_search_overview(
                 "total": msg_res.total,
                 "hits": hydrate_search_hits(msg_res.hits, &cmap),
                 "facets": msg_res.facets,
-                "facet_titles": serde_json::json!({}),
+                "facet_titles": msg_facet_titles,
                 "next_cursor": msg_res.next_cursor,
                 "fallback": msg_res.fallback,
             },
@@ -1106,6 +1223,27 @@ fn count_matching_transfers(
     cnt
 }
 
+const VALID_SAVED_SCOPES: [&str; 8] = [
+    "all", "messages", "contacts", "images", "files", "moments", "articles", "ledger",
+];
+
+fn normalize_and_validate_saved_scope(
+    raw: Option<String>,
+) -> std::result::Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if VALID_SAVED_SCOPES.contains(&trimmed) {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err("invalid saved search scope")
+    }
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(in crate::web) struct SavedSearchFilters {
     #[serde(default)]
@@ -1124,6 +1262,140 @@ pub(in crate::web) struct SavedSearchFilters {
     has_image: Option<bool>,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+fn count_saved_search_new_matches(
+    st: &WebState,
+    db: &ArchiveDb,
+    reader: Option<&SearchReader>,
+    contact_ms: i64,
+    q_text: &str,
+    filters: &SavedSearchFilters,
+    after_ts: i64,
+) -> usize {
+    if filters.before.is_some_and(|b| after_ts >= b) {
+        return 0;
+    }
+    let trimmed = q_text.trim();
+    let room = filters
+        .room
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sender = filters
+        .sender
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind = filters
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tag = filters
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_image = filters.has_image.unwrap_or(false);
+    let chat_only = room.is_some() || kind.is_some() || has_image;
+    let has_sender = sender.is_some();
+    let exclude_str = if filters.exclude.is_empty() {
+        None
+    } else {
+        Some(filters.exclude.join(" "))
+    };
+    let after_bound = Some(after_ts);
+    let mode = search::SearchMode::Smart;
+    let mq = MessageSearchQuery {
+        text: q_text.to_string(),
+        room: room.map(str::to_string),
+        sender: sender.map(str::to_string),
+        after: after_bound,
+        before: filters.before,
+        kind: kind.map(str::to_string),
+        tag: tag.map(str::to_string),
+        has_image,
+        same_image: false,
+        exclude: exclude_str,
+        limit: 1,
+        relevance: false,
+        cursor: None,
+        skip_facets: true,
+        mode,
+        tz_offset_mins: 0,
+    };
+
+    let scope = filters
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all");
+    match scope {
+        "messages" => count_message_query(db, reader, &mq),
+        "images" => count_image_messages(db, reader, &mq),
+        "files" => count_file_messages(db, reader, &mq),
+        "moments" => {
+            if chat_only {
+                0
+            } else {
+                count_moments_matches(db, q_text, sender, tag, after_bound, filters.before, mode)
+            }
+        }
+        "articles" => {
+            if chat_only || has_sender {
+                0
+            } else {
+                count_articles_matches(db, q_text, tag, after_bound, filters.before, mode)
+            }
+        }
+        "ledger" => {
+            if chat_only || has_sender || tag.is_some() {
+                0
+            } else {
+                count_ledger_matches(st, db, contact_ms, trimmed, after_bound, filters.before)
+            }
+        }
+        "contacts" => 0,
+        _ => {
+            let mut total = count_message_query(db, reader, &mq);
+            if !chat_only {
+                total = total.saturating_add(count_moments_matches(
+                    db,
+                    q_text,
+                    sender,
+                    tag,
+                    after_bound,
+                    filters.before,
+                    mode,
+                ));
+                if !has_sender {
+                    total = total.saturating_add(count_articles_matches(
+                        db,
+                        q_text,
+                        tag,
+                        after_bound,
+                        filters.before,
+                        mode,
+                    ));
+                    if tag.is_none() {
+                        total = total.saturating_add(count_ledger_matches(
+                            st,
+                            db,
+                            contact_ms,
+                            trimmed,
+                            after_bound,
+                            filters.before,
+                        ));
+                    }
+                }
+            }
+            total
+        }
+    }
 }
 
 pub(in crate::web) async fn api_saved_searches_list(State(st): State<Arc<WebState>>) -> Response {
@@ -1132,6 +1404,7 @@ pub(in crate::web) async fn api_saved_searches_list(State(st): State<Arc<WebStat
             Ok(r) => r,
             Err(e) => return err_resp(e),
         };
+        let contact_ms = WebState::contacts_latest_ms(db);
         st.refresh_search();
         let guard = st.search.read().expect("search read lock");
         let reader = guard.as_ref();
@@ -1141,41 +1414,11 @@ pub(in crate::web) async fn api_saved_searches_list(State(st): State<Arc<WebStat
             .map(|row| {
                 let filters: SavedSearchFilters =
                     serde_json::from_str(&row.filters_json).unwrap_or_default();
-                let after_bound = Some(
-                    filters
-                        .after
-                        .map(|a| a.max(row.last_seen_ts + 1))
-                        .unwrap_or(row.last_seen_ts + 1),
+                let next_ts = row.last_seen_ts.saturating_add(1);
+                let after_ts = filters.after.map(|a| a.max(next_ts)).unwrap_or(next_ts);
+                let new_count = count_saved_search_new_matches(
+                    st, db, reader, contact_ms, &row.q, &filters, after_ts,
                 );
-                let exclude_str = if filters.exclude.is_empty() {
-                    None
-                } else {
-                    Some(filters.exclude.join(" "))
-                };
-                let mq = MessageSearchQuery {
-                    text: row.q.clone(),
-                    room: filters.room.clone(),
-                    sender: filters.sender.clone(),
-                    after: after_bound,
-                    before: filters.before,
-                    kind: filters.kind.clone(),
-                    tag: filters.tag.clone(),
-                    has_image: filters.has_image.unwrap_or(false),
-                    same_image: false,
-                    exclude: exclude_str,
-                    limit: 1,
-                    relevance: false,
-                    cursor: None,
-                    skip_facets: true,
-                    mode: search::SearchMode::Smart,
-                };
-                let new_count = if let Some(rd) = reader {
-                    rd.count_messages_with_db(db, &mq).unwrap_or(0)
-                } else if row.q.trim().is_empty() {
-                    db.filter_messages(&mq).map(|r| r.total).unwrap_or(0)
-                } else {
-                    0
-                };
                 serde_json::json!({
                     "id": row.id,
                     "name": row.name,
@@ -1202,8 +1445,12 @@ pub(in crate::web) struct SavedSearchCreateBody {
 
 pub(in crate::web) async fn api_saved_searches_create(
     State(st): State<Arc<WebState>>,
-    Json(body): Json<SavedSearchCreateBody>,
+    Json(mut body): Json<SavedSearchCreateBody>,
 ) -> Response {
+    match normalize_and_validate_saved_scope(body.filters.scope.take()) {
+        Ok(scope) => body.filters.scope = scope,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
     let res = st
         .write_actor
         .run(move |db| {

@@ -1002,6 +1002,8 @@ async fn zstd_ingest_stream_and_admin_maintenance_endpoints() -> Result<()> {
         assert_eq!(status_resp["jobs"][job]["running"], false);
         assert!(status_resp["jobs"][job]["last_run_ms"].is_i64());
         assert!(status_resp["jobs"][job]["last_error"].is_null());
+        assert!(status_resp["jobs"][job]["last_error_code"].is_null());
+        assert!(status_resp["jobs"][job]["progress"].is_null());
     }
 
     // Search continues working cleanly after lock-free symlink swap.
@@ -1298,6 +1300,392 @@ async fn hd_secondary_upgrade_disk_scan_and_admin_repair_image_originals() -> Re
     assert!(!objects::object_path(ro.paths(), &mid1_sha)?.exists());
     assert!(objects::object_path(ro.paths(), &hd1_sha)?.exists());
 
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_enrich_split_kinds_progress_and_structured_error_codes() -> Result<()> {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    struct EnrichEnvGuard(Option<String>);
+    impl EnrichEnvGuard {
+        fn capture() -> Self {
+            Self(std::env::var("WX_DB_ENRICH_ENDPOINT").ok())
+        }
+    }
+    impl Drop for EnrichEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("WX_DB_ENRICH_ENDPOINT", v),
+                None => std::env::remove_var("WX_DB_ENRICH_ENDPOINT"),
+            }
+        }
+    }
+    let _env_guard = EnrichEnvGuard::capture();
+    std::env::remove_var("WX_DB_ENRICH_ENDPOINT");
+
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let mut db = ArchiveDb::init(&archive_root, "wxid_me")?;
+
+    // Seed one image >= DEFAULT_OCR_MIN_BYTES (10 KiB) and two plain WAV voice notes.
+    let mut img_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    img_bytes.resize(12 * 1024 - 2, 0x42);
+    img_bytes.extend_from_slice(&[0xFF, 0xD9]);
+    let img_sha = objects::sha256_bytes(&img_bytes);
+    objects::put_bytes(db.paths(), &img_bytes)?;
+
+    let wav1 = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+    let mut wav2 = wav1.to_vec();
+    wav2.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    let wav1_sha = objects::sha256_bytes(wav1);
+    let wav2_sha = objects::sha256_bytes(&wav2);
+    objects::put_bytes(db.paths(), wav1)?;
+    objects::put_bytes(db.paths(), &wav2)?;
+
+    db.ingest_batch(&[
+        IngestRecord::Blob(wx_db::db::BlobInput {
+            sha256: img_sha.clone(),
+            bytes: Some(img_bytes.len() as u64),
+            mime: Some("image/jpeg".into()),
+            media_kind: Some("image".into()),
+            ocr_text: None,
+            transcript_text: None,
+            transcript_segments_json: None,
+            enrich_model: None,
+        }),
+        IngestRecord::Blob(wx_db::db::BlobInput {
+            sha256: wav1_sha.clone(),
+            bytes: Some(wav1.len() as u64),
+            mime: Some("audio/wav".into()),
+            media_kind: Some("voice".into()),
+            ocr_text: None,
+            transcript_text: None,
+            transcript_segments_json: None,
+            enrich_model: None,
+        }),
+        IngestRecord::Blob(wx_db::db::BlobInput {
+            sha256: wav2_sha.clone(),
+            bytes: Some(wav2.len() as u64),
+            mime: Some("audio/wav".into()),
+            media_kind: Some("voice".into()),
+            ocr_text: None,
+            transcript_text: None,
+            transcript_segments_json: None,
+            enrich_model: None,
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_e:1".into(),
+            source_key: None,
+            room_id: "room_e".into(),
+            sender: "alice".into(),
+            server_id: Some(1),
+            msg_type: 3,
+            sub_type: 0,
+            sent_ts: 1_700_000_100,
+            sort_seq: 1,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "image".into(),
+                quality: "original".into(),
+                blob_sha256: Some(img_sha.clone()),
+                thumb_sha256: None,
+                filename: None,
+                bytes: Some(img_bytes.len() as u64),
+                mime: Some("image/jpeg".into()),
+                width: None,
+                height: None,
+                duration_ms: None,
+            }],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_e:2".into(),
+            source_key: None,
+            room_id: "room_e".into(),
+            sender: "alice".into(),
+            server_id: Some(2),
+            msg_type: 34,
+            sub_type: 0,
+            sent_ts: 1_700_000_200,
+            sort_seq: 2,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "voice".into(),
+                quality: "original".into(),
+                blob_sha256: Some(wav1_sha.clone()),
+                thumb_sha256: None,
+                filename: None,
+                bytes: Some(wav1.len() as u64),
+                mime: Some("audio/wav".into()),
+                width: None,
+                height: None,
+                duration_ms: Some(1_000),
+            }],
+        }),
+        IngestRecord::Message(MessageInput {
+            msg_key: "srv:room_e:3".into(),
+            source_key: None,
+            room_id: "room_e".into(),
+            sender: "alice".into(),
+            server_id: Some(3),
+            msg_type: 34,
+            sub_type: 0,
+            sent_ts: 1_700_000_300,
+            sort_seq: 3,
+            outgoing: false,
+            recalled: false,
+            text: String::new(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![AttachmentInput {
+                slot: "main".into(),
+                role: "voice".into(),
+                quality: "original".into(),
+                blob_sha256: Some(wav2_sha.clone()),
+                thumb_sha256: None,
+                filename: None,
+                bytes: Some(wav2.len() as u64),
+                mime: Some("audio/wav".into()),
+                width: None,
+                height: None,
+                duration_ms: Some(1_500),
+            }],
+        }),
+    ])?;
+    search::rebuild(&db)?;
+    drop(db);
+
+    let (addr, server_handle) = spawn_server(
+        archive_root.clone(),
+        Some("api-tok".into()),
+        Some("sync-tok".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Validate `kind` (400) BEFORE checking WX_DB_ENRICH_ENDPOINT (503).
+    let missing_kind = client
+        .post(format!("{base_url}/api/admin/maintenance/enrich"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?;
+    assert_eq!(missing_kind.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bad_kind = client
+        .post(format!("{base_url}/api/admin/maintenance/enrich?kind=bogus"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?;
+    assert_eq!(bad_kind.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    for kind in ["ocr", "transcript"] {
+        let unconfigured = client
+            .post(format!(
+                "{base_url}/api/admin/maintenance/enrich?kind={kind}"
+            ))
+            .bearer_auth("api-tok")
+            .send()
+            .await?;
+        assert_eq!(
+            unconfigured.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    // 2. Unreachable sidecar records `last_error_code = "service_unreachable"` without poisoning
+    //    `enrich_attempts`.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dead_addr = dead_listener.local_addr()?;
+    drop(dead_listener);
+    std::env::set_var("WX_DB_ENRICH_ENDPOINT", format!("http://{dead_addr}"));
+
+    let failed_ocr = client
+        .post(format!("{base_url}/api/admin/maintenance/enrich?kind=ocr"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?;
+    assert_eq!(failed_ocr.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let status_after_fail: serde_json::Value = client
+        .get(format!("{base_url}/api/admin/maintenance/status"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(status_after_fail["jobs"].get("enrich").is_none());
+    let ocr_fail_job = &status_after_fail["jobs"]["enrich-ocr"];
+    assert_eq!(ocr_fail_job["running"], false);
+    assert!(ocr_fail_job["last_error"].is_string());
+    assert_eq!(ocr_fail_job["last_error_code"], "service_unreachable");
+    assert!(ocr_fail_job["progress"].is_null());
+
+    {
+        let ro = ArchiveDb::open_readonly(&archive_root)?;
+        let persisted_code: Option<String> = ro.conn().query_row(
+            "SELECT last_error_code FROM maintenance_jobs WHERE name = 'enrich-ocr'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(persisted_code.as_deref(), Some("service_unreachable"));
+        let attempt_rows: i64 = ro.conn().query_row(
+            "SELECT COUNT(*) FROM enrich_attempts WHERE blob_sha256 = ?1",
+            [&img_sha],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            attempt_rows, 0,
+            "unreachable sidecar must not poison enrich_attempts"
+        );
+    }
+
+    // 3. Controllable mock sidecar: observe live `progress`, verify 409 on same kind and
+    //    concurrent execution on the other kind, and confirm recovery clears `last_error_code`.
+    let ocr_started = Arc::new(Notify::new());
+    let ocr_release = Arc::new(Notify::new());
+    let ocr_started_srv = Arc::clone(&ocr_started);
+    let ocr_release_srv = Arc::clone(&ocr_release);
+
+    let sidecar_app = axum::Router::new()
+        .route(
+            "/ocr",
+            axum::routing::post(move || {
+                let started = Arc::clone(&ocr_started_srv);
+                let release = Arc::clone(&ocr_release_srv);
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    axum::Json(serde_json::json!({ "text": "recovered ocr invoice" }))
+                }
+            }),
+        )
+        .route(
+            "/transcribe",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({ "text": "transcribed voice note" }))
+            }),
+        );
+    let sidecar_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let sidecar_addr = sidecar_listener.local_addr()?;
+    let sidecar_handle = tokio::spawn(async move {
+        let _ = axum::serve(sidecar_listener, sidecar_app).await;
+    });
+    std::env::set_var("WX_DB_ENRICH_ENDPOINT", format!("http://{sidecar_addr}"));
+
+    let ocr_async_resp = client
+        .post(format!(
+            "{base_url}/api/admin/maintenance/enrich?kind=ocr&async=1"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await?;
+    assert_eq!(ocr_async_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let ocr_async: serde_json::Value = ocr_async_resp.json().await?;
+    assert_eq!(ocr_async["accepted"], true);
+    assert_eq!(ocr_async["job"], "enrich-ocr");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), ocr_started.notified())
+        .await
+        .expect("mock OCR sidecar should receive request");
+
+    let live_status: serde_json::Value = client
+        .get(format!("{base_url}/api/admin/maintenance/status"))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(live_status["jobs"]["enrich-ocr"]["running"], true);
+    assert_eq!(
+        live_status["jobs"]["enrich-ocr"]["progress"],
+        serde_json::json!({ "done": 0, "total": 1 })
+    );
+
+    // Same kind rejects with 409 Conflict while running; transcript runs concurrently.
+    let dup_ocr = client
+        .post(format!(
+            "{base_url}/api/admin/maintenance/enrich?kind=ocr&async=1"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await?;
+    assert_eq!(dup_ocr.status(), reqwest::StatusCode::CONFLICT);
+
+    let tx_rep: serde_json::Value = client
+        .post(format!(
+            "{base_url}/api/admin/maintenance/enrich?kind=transcript"
+        ))
+        .bearer_auth("api-tok")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(tx_rep["scanned"], 2);
+    assert_eq!(tx_rep["enriched"], 2);
+
+    ocr_release.notify_one();
+
+    // Poll until async `enrich-ocr` finishes and clears progress + error state.
+    let mut final_status = serde_json::Value::Null;
+    for _ in 0..100 {
+        let s: serde_json::Value = client
+            .get(format!("{base_url}/api/admin/maintenance/status"))
+            .bearer_auth("api-tok")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if s["jobs"]["enrich-ocr"]["running"] == false {
+            final_status = s;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(final_status["jobs"]["enrich-ocr"]["running"], false);
+    assert!(final_status["jobs"]["enrich-ocr"]["last_error"].is_null());
+    assert!(final_status["jobs"]["enrich-ocr"]["last_error_code"].is_null());
+    assert!(final_status["jobs"]["enrich-ocr"]["progress"].is_null());
+    assert_eq!(final_status["jobs"]["enrich-transcript"]["running"], false);
+    assert!(final_status["jobs"]["enrich-transcript"]["last_error"].is_null());
+    assert!(final_status["jobs"]["enrich-transcript"]["last_error_code"].is_null());
+    assert!(final_status["jobs"]["enrich-transcript"]["progress"].is_null());
+    assert!(final_status["jobs"].get("enrich").is_none());
+
+    {
+        let ro = ArchiveDb::open_readonly(&archive_root)?;
+        let (err, code): (Option<String>, Option<String>) = ro.conn().query_row(
+            "SELECT last_error, last_error_code FROM maintenance_jobs WHERE name = 'enrich-ocr'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!(err.is_none());
+        assert!(code.is_none());
+    }
+
+    sidecar_handle.abort();
     server_handle.abort();
     Ok(())
 }

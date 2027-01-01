@@ -2152,11 +2152,31 @@ mod sysmsg_tests {
         let batch_refs = db.blob_refs_batch(std::slice::from_ref(&mom_sha))?;
         assert_eq!(batch_refs.get(&mom_sha).map(Vec::len), Some(1));
 
-        db.record_maintenance_job_finish("verify", 1000, 1200, None)?;
+        db.record_maintenance_job_finish("verify", 1000, 1200, None, None)?;
         let jobs = db.list_maintenance_jobs()?;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].name, "verify");
         assert_eq!(jobs[0].run_count, 1);
+        assert_eq!(jobs[0].last_error, None);
+        assert_eq!(jobs[0].last_error_code, None);
+
+        db.record_maintenance_job_finish(
+            "verify",
+            2000,
+            2300,
+            Some("disk read failed"),
+            Some("io_error"),
+        )?;
+        let jobs = db.list_maintenance_jobs()?;
+        assert_eq!(jobs[0].run_count, 2);
+        assert_eq!(jobs[0].last_error.as_deref(), Some("disk read failed"));
+        assert_eq!(jobs[0].last_error_code.as_deref(), Some("io_error"));
+
+        db.record_maintenance_job_finish("verify", 3000, 3100, None, None)?;
+        let jobs = db.list_maintenance_jobs()?;
+        assert_eq!(jobs[0].run_count, 3);
+        assert_eq!(jobs[0].last_error, None);
+        assert_eq!(jobs[0].last_error_code, None);
 
         let art_cnt: i64 = db.conn().query_row(
             "SELECT COUNT(*) FROM article_assets WHERE blob_sha256 = ?1",
@@ -3795,6 +3815,530 @@ mod sysmsg_tests {
         assert_eq!(noop.candidates, 0);
         assert_eq!(noop.removed_blobs, 0);
         assert_eq!(noop.skipped_recent, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_v15_to_v16_adds_last_error_code_and_article_url_index() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+
+        // Fresh v16 DB already contains both the column and the index.
+        let ver: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(ver, EXTENSIONS_VERSION);
+        assert_eq!(EXTENSIONS_VERSION, 16);
+
+        let has_idx = |conn: &Connection| -> Result<bool> {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_articles_canonical_url')",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        let has_col = |conn: &Connection| -> Result<bool> {
+            let mut stmt = conn.prepare("PRAGMA table_info(maintenance_jobs)")?;
+            let found = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|c| c == "last_error_code");
+            Ok(found)
+        };
+        assert!(has_idx(db.conn())?);
+        assert!(has_col(db.conn())?);
+
+        // Simulate a v15 archive without `maintenance_jobs.last_error_code` or `idx_articles_canonical_url`.
+        db.conn().execute_batch(
+            "DROP INDEX idx_articles_canonical_url;
+             DROP TABLE maintenance_jobs;
+             CREATE TABLE maintenance_jobs (
+                 name             TEXT PRIMARY KEY,
+                 last_started_ms  INTEGER,
+                 last_finished_ms INTEGER,
+                 last_error       TEXT,
+                 run_count        INTEGER NOT NULL DEFAULT 0,
+                 updated_ms       INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO maintenance_jobs (name, last_started_ms, last_finished_ms, last_error, run_count, updated_ms)
+             VALUES ('enrich-ocr', 100, 200, 'old error', 3, 200);
+             PRAGMA user_version = 15;",
+        )?;
+        drop(db);
+
+        // A strictly read-only pre-v16 open must preserve existing v15 rows with `last_error_code = None`.
+        let ro = ArchiveDb::open_readonly(tmp.path())?;
+        let ro_jobs = ro.list_maintenance_jobs()?;
+        assert_eq!(ro_jobs.len(), 1);
+        assert_eq!(ro_jobs[0].name, "enrich-ocr");
+        assert_eq!(ro_jobs[0].last_error.as_deref(), Some("old error"));
+        assert_eq!(ro_jobs[0].last_error_code, None);
+        assert_eq!(ro_jobs[0].run_count, 3);
+        drop(ro);
+
+        // Read-write open runs the v15 -> v16 migration automatically.
+        let db = ArchiveDb::open(tmp.path())?;
+        let migrated_ver: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(migrated_ver, 16);
+        assert!(has_idx(db.conn())?);
+        assert!(has_col(db.conn())?);
+
+        let jobs = db.list_maintenance_jobs()?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "enrich-ocr");
+        assert_eq!(jobs[0].last_error.as_deref(), Some("old error"));
+        assert_eq!(jobs[0].last_error_code, None);
+        assert_eq!(jobs[0].run_count, 3);
+
+        // Round-trip `last_error_code` persistence and clearing to NULL.
+        db.record_maintenance_job_finish(
+            "enrich-ocr",
+            300,
+            400,
+            Some("connect refused"),
+            Some("service_unreachable"),
+        )?;
+        let jobs = db.list_maintenance_jobs()?;
+        assert_eq!(jobs[0].last_error.as_deref(), Some("connect refused"));
+        assert_eq!(
+            jobs[0].last_error_code.as_deref(),
+            Some("service_unreachable")
+        );
+        assert_eq!(jobs[0].run_count, 4);
+
+        db.record_maintenance_job_finish("enrich-ocr", 500, 600, None, None)?;
+        let jobs = db.list_maintenance_jobs()?;
+        assert_eq!(jobs[0].last_error, None);
+        assert_eq!(jobs[0].last_error_code, None);
+        assert_eq!(jobs[0].run_count, 5);
+
+        // Re-running v15 -> v16 when the column already exists must remain idempotent.
+        db.conn().pragma_update(None, "user_version", 15)?;
+        drop(db);
+        let db = ArchiveDb::open(tmp.path())?;
+        let ver_after: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(ver_after, 16);
+        assert!(has_idx(db.conn())?);
+        Ok(())
+    }
+
+    #[test]
+    fn hydrate_moment_articles_matches_canonical_key_url_fallback_and_skips_unmatched() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+
+        let (purged_cover_sha, purged_cover_len) =
+            objects::put_bytes(db.paths(), b"purged-cover-image")?;
+        let (present_cover1_sha, present_cover1_len) =
+            objects::put_bytes(db.paths(), b"present-cover-image-1")?;
+        let (present_cover2_sha, present_cover2_len) =
+            objects::put_bytes(db.paths(), b"present-cover-image-2")?;
+
+        db.ingest_batch(&[
+            IngestRecord::Blob(BlobInput {
+                sha256: purged_cover_sha.clone(),
+                bytes: Some(purged_cover_len),
+                mime: Some("image/jpeg".into()),
+                media_kind: Some("image".into()),
+                ocr_text: None,
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+            IngestRecord::Blob(BlobInput {
+                sha256: present_cover1_sha.clone(),
+                bytes: Some(present_cover1_len),
+                mime: Some("image/jpeg".into()),
+                media_kind: Some("image".into()),
+                ocr_text: None,
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+            IngestRecord::Blob(BlobInput {
+                sha256: present_cover2_sha.clone(),
+                bytes: Some(present_cover2_len),
+                mime: Some("image/jpeg".into()),
+                media_kind: Some("image".into()),
+                ocr_text: None,
+                transcript_text: None,
+                transcript_segments_json: None,
+                enrich_model: None,
+            }),
+            // Article 1: standard normalized canonical_key with a purged earlier asset and a present asset.
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:MzA1:100:1".into(),
+                publisher_id: "gh_pub1".into(),
+                publisher_name: Some("Pub 1".into()),
+                title: Some("Normalized Key Article".into()),
+                author: None,
+                published_ts: Some(1_700_000_000),
+                canonical_url: "https://mp.weixin.qq.com/s?__biz=MzA1&mid=100&idx=1&sn=abc".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: "body 1".into(),
+                assets: BTreeMap::from([
+                    ("https://mmbiz.qpic.cn/0_purged.jpg".into(), purged_cover_sha.clone()),
+                    ("https://mmbiz.qpic.cn/1_present.jpg".into(), present_cover1_sha.clone()),
+                ]),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+            // Article 2: custom/demo canonical_key requiring canonical_url fallback lookup.
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:demo:trail-1".into(),
+                publisher_id: "gh_pub2".into(),
+                publisher_name: Some("Pub 2".into()),
+                title: Some("Demo Trail Article".into()),
+                author: None,
+                published_ts: Some(1_700_000_100),
+                canonical_url: "https://mp.weixin.qq.com/s/demo-trail-1".into(),
+                capture_state: "complete".into(),
+                html_sha256: None,
+                body_text: "body 2".into(),
+                assets: BTreeMap::from([(
+                    "https://mmbiz.qpic.cn/trail.jpg".into(),
+                    present_cover2_sha.clone(),
+                )]),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+            // Article 3: pending article with zero assets.
+            IngestRecord::Article(ArticleInput {
+                canonical_key: "mp:s:pending-only".into(),
+                publisher_id: "gh_pub3".into(),
+                publisher_name: None,
+                title: Some("Pending Article".into()),
+                author: None,
+                published_ts: None,
+                canonical_url: "https://mp.weixin.qq.com/s/pending-only".into(),
+                capture_state: "pending".into(),
+                html_sha256: None,
+                body_text: String::new(),
+                assets: BTreeMap::new(),
+                force: false,
+                ref_msg_key: None,
+                ref_item_index: 0,
+            }),
+        ])?;
+
+        // Purge the alphabetically-first cover blob on Article 1 so hydration must skip it.
+        db.purge_blob(&purged_cover_sha, "test purge", false)?;
+
+        let art1_id: i64 = db.conn().query_row(
+            "SELECT id FROM articles WHERE canonical_key = 'mp:MzA1:100:1'",
+            [],
+            |r| r.get(0),
+        )?;
+        let art2_id: i64 = db.conn().query_row(
+            "SELECT id FROM articles WHERE canonical_key = 'mp:demo:trail-1'",
+            [],
+            |r| r.get(0),
+        )?;
+        let art3_id: i64 = db.conn().query_row(
+            "SELECT id FROM articles WHERE canonical_key = 'mp:s:pending-only'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mk_moment = |tid: &str, ts: i64, text: &str, link_url: Option<&str>| {
+            IngestRecord::Moment(MomentInput {
+                tid: tid.into(),
+                author: "wxid_alice".into(),
+                posted_ts: ts,
+                text: text.into(),
+                location: None,
+                link_title: link_url.map(|_| format!("Title for {tid}")),
+                link_url: link_url.map(str::to_string),
+                media_json: None,
+                likes_json: None,
+                comments_json: None,
+                raw_xml: "<TimelineObject/>".into(),
+            })
+        };
+
+        db.ingest_batch(&[
+            mk_moment(
+                "mom_key",
+                1_700_001_000,
+                "sharedtrail key match",
+                Some("http://mp.weixin.qq.com/s?idx=1&mid=100&__biz=MzA1&scene=0&mpshare=1"),
+            ),
+            mk_moment(
+                "mom_url",
+                1_700_001_100,
+                "sharedtrail url fallback",
+                Some("https://mp.weixin.qq.com/s/demo-trail-1?scene=0"),
+            ),
+            mk_moment(
+                "mom_pending",
+                1_700_001_200,
+                "sharedtrail pending article",
+                Some("https://mp.weixin.qq.com/s/pending-only"),
+            ),
+            mk_moment(
+                "mom_unmatched",
+                1_700_001_300,
+                "sharedtrail external unarchived",
+                Some("https://example.com/not-archived"),
+            ),
+            mk_moment(
+                "mom_malformed",
+                1_700_001_400,
+                "sharedtrail bad scheme",
+                Some("javascript:alert(1)"),
+            ),
+            mk_moment("mom_plain", 1_700_001_500, "sharedtrail no link", None),
+        ])?;
+
+        let check_map = |rows: &[MomentRow]| {
+            let by_tid: HashMap<&str, &MomentRow> =
+                rows.iter().map(|r| (r.tid.as_str(), r)).collect();
+            let r_key = by_tid["mom_key"];
+            assert_eq!(r_key.article_id, Some(art1_id));
+            assert_eq!(
+                r_key.cover_sha256.as_deref(),
+                Some(present_cover1_sha.as_str()),
+                "must skip purged cover asset and pick present cover"
+            );
+
+            let r_url = by_tid["mom_url"];
+            assert_eq!(r_url.article_id, Some(art2_id));
+            assert_eq!(
+                r_url.cover_sha256.as_deref(),
+                Some(present_cover2_sha.as_str())
+            );
+
+            let r_pending = by_tid["mom_pending"];
+            assert_eq!(r_pending.article_id, Some(art3_id));
+            assert_eq!(r_pending.cover_sha256, None);
+
+            for tid in ["mom_unmatched", "mom_malformed", "mom_plain"] {
+                let r = by_tid[tid];
+                assert_eq!(r.article_id, None, "unexpected article_id for {tid}");
+                assert_eq!(r.cover_sha256, None, "unexpected cover_sha256 for {tid}");
+            }
+        };
+
+        // 1. Feed listing (`list_moments` -> `query_moments_sql`).
+        let listed = db.list_moments(None, 20)?;
+        assert_eq!(listed.len(), 6);
+        check_map(&listed);
+
+        // 2. Context around anchor (`moment_context`).
+        let mom_url_id = listed.iter().find(|m| m.tid == "mom_url").unwrap().id;
+        let ctx = db.moment_context(mom_url_id, 5, 5)?;
+        check_map(&ctx);
+
+        // 3. FTS5 search (`search::search_moments_query`).
+        let fts_res = crate::search::search_moments_query(
+            &db,
+            &crate::search::MomentSearchQuery {
+                text: "sharedtrail".into(),
+                limit: 20,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(fts_res.total, 6);
+        check_map(&fts_res.hits);
+
+        // 4. ID-batch hydration (`search::hydrate_moments_by_ids`, used by hybrid RRF search).
+        let ids: Vec<i64> = listed.iter().map(|m| m.id).collect();
+        let hydrated = crate::search::hydrate_moments_by_ids(&db, &ids)?;
+        check_map(&hydrated);
+        Ok(())
+    }
+
+    #[test]
+    fn list_solitaires_resolves_message_id_scoring_xml_fallback_and_guards() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(tmp.path(), "wxid_me")?;
+
+        let add_msg = |db: &mut ArchiveDb,
+                       key: &str,
+                       room_id: &str,
+                       msg_type: i64,
+                       sub_type: i64,
+                       sent_ts: i64,
+                       sort_seq: i64,
+                       recalled: bool,
+                       text: &str|
+         -> Result<i64> {
+            db.ingest_batch(&[IngestRecord::Message(MessageInput {
+                msg_key: key.into(),
+                source_key: None,
+                room_id: room_id.into(),
+                sender: "wxid_alice".into(),
+                server_id: Some(sort_seq),
+                msg_type,
+                sub_type,
+                sent_ts,
+                sort_seq,
+                outgoing: false,
+                recalled,
+                text: text.into(),
+                reply_to_key: None,
+                forwarded_json: None,
+                recall_target_server_id: None,
+                raw_json: "{}".into(),
+                attachments: Vec::new(),
+            })])?;
+            let id: i64 = db.conn().query_row(
+                "SELECT id FROM messages WHERE msg_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?;
+            Ok(id)
+        };
+
+        // Room 1 (`hike@chatroom`): Pass 1 ranking with recalled msg, earlier partial rev, and full rev.
+        let _hike_early = add_msg(
+            &mut db,
+            "srv:hike:1",
+            "hike@chatroom",
+            1,
+            0,
+            1_700_000_100,
+            1,
+            false,
+            "#接龙\n周日北高峰清晨看日出\n\n1. 林知夏（带急救包）",
+        )?;
+        let hike_best = add_msg(
+            &mut db,
+            "srv:hike:2",
+            "hike@chatroom",
+            1,
+            0,
+            1_700_000_500,
+            2,
+            false,
+            "#接龙\n周日北高峰清晨看日出\n\n1. 林知夏（带急救包）\n2. 陈一舟（带热姜茶）\n3. 王可（带备用头灯）",
+        )?;
+        let _hike_recalled = add_msg(
+            &mut db,
+            "srv:hike:3",
+            "hike@chatroom",
+            1,
+            0,
+            1_700_000_500,
+            3,
+            true,
+            "#接龙\n周日北高峰清晨看日出\n\n1. 林知夏（带急救包）\n2. 陈一舟（带热姜茶）\n3. 王可（带备用头灯）",
+        )?;
+
+        // Room 2 (`xml@chatroom`): raw `<solitaire>` XML content + Pass 2 drifted timestamp (>1h).
+        let xml_msg = add_msg(
+            &mut db,
+            "srv:xml:1",
+            "xml@chatroom",
+            1,
+            0,
+            1_700_010_000,
+            1,
+            false,
+            "#接龙\n周五团建报名\n\n1. 杭帮菜馆\n2. 潮汕牛肉火锅",
+        )?;
+        let raw_xml_content = "<solitaire><content><i><c>杭帮菜馆</c></i><i><u>wxid_bob</u></i><i><c>潮汕牛肉火锅</c></i></content></solitaire>";
+
+        // Room 3 (`appmsg@chatroom`): appmsg sub_type 53 `#Group Note` + NULL active_ts (Pass 2b).
+        let appmsg_id = add_msg(
+            &mut db,
+            "srv:appmsg:1",
+            "appmsg@chatroom",
+            49,
+            53,
+            1_700_020_000,
+            1,
+            false,
+            "[卡片] #Group Note\nFriday Dinner RSVP\n1. Alice\n2. Bob",
+        )?;
+
+        // Ingest solitaires covering all cases + false-positive guard + orphan room_id=None.
+        db.ingest_batch(&[
+            // Solitaire 1: macOS header/title quirk (`title = "#接龙"`, `header = "#接龙\n周日北高峰清晨看日出"`),
+            // millisecond active_ts to verify >10_000_000_000 normalization.
+            IngestRecord::Solitaire(SolitaireInput {
+                sid: "sol_hike".into(),
+                room_id: Some("hike@chatroom".into()),
+                title: Some("#接龙".into()),
+                header: Some("#接龙\n周日北高峰清晨看日出".into()),
+                footer: None,
+                content: "1. 林知夏（带急救包）\n2. 陈一舟（带热姜茶）\n3. 王可（带备用头灯）"
+                    .into(),
+                active_ts: Some(1_700_000_500_000),
+            }),
+            // Solitaire 2: unrelated solitaire in `hike@chatroom` whose message was never archived
+            // (active_ts 120s away from hike_best -> must NOT false-match hike_best!).
+            IngestRecord::Solitaire(SolitaireInput {
+                sid: "sol_unrelated".into(),
+                room_id: Some("hike@chatroom".into()),
+                title: Some("周三读书会书单".into()),
+                header: Some("#接龙\n周三读书会书单".into()),
+                footer: None,
+                content: "1. 置身事内\n2. 乡土中国".into(),
+                active_ts: Some(1_700_000_620),
+            }),
+            // Solitaire 3: raw XML content + active_ts drifted 2 hours later (hits Pass 2a).
+            IngestRecord::Solitaire(SolitaireInput {
+                sid: "sol_xml".into(),
+                room_id: Some("xml@chatroom".into()),
+                title: Some("#接龙".into()),
+                header: Some("#接龙".into()),
+                footer: None,
+                content: raw_xml_content.into(),
+                active_ts: Some(1_700_017_200),
+            }),
+            // Solitaire 4: appmsg #Group Note with NULL active_ts (hits Pass 2b).
+            IngestRecord::Solitaire(SolitaireInput {
+                sid: "sol_appmsg".into(),
+                room_id: Some("appmsg@chatroom".into()),
+                title: Some("Friday Dinner RSVP".into()),
+                header: Some("#Group Note\nFriday Dinner RSVP".into()),
+                footer: None,
+                content: "1. Alice\n2. Bob".into(),
+                active_ts: None,
+            }),
+            // Solitaire 5: orphaned solitaire without room_id.
+            IngestRecord::Solitaire(SolitaireInput {
+                sid: "sol_orphan".into(),
+                room_id: None,
+                title: Some("Orphan".into()),
+                header: None,
+                footer: None,
+                content: "1. Nobody".into(),
+                active_ts: Some(1_700_000_500),
+            }),
+        ])?;
+
+        let rows = db.list_solitaires_filtered(None, 20)?;
+        let by_sid: HashMap<&str, &SolitaireRow> =
+            rows.iter().map(|r| (r.sid.as_str(), r)).collect();
+
+        assert_eq!(by_sid["sol_hike"].message_id, Some(hike_best));
+        assert_eq!(
+            by_sid["sol_unrelated"].message_id, None,
+            "unrelated solitaire in same room must not false-match another solitaire message"
+        );
+        assert_eq!(by_sid["sol_xml"].message_id, Some(xml_msg));
+        assert_eq!(
+            by_sid["sol_xml"].content, raw_xml_content,
+            "list_solitaires_filtered must not mutate raw XML content"
+        );
+        assert_eq!(by_sid["sol_appmsg"].message_id, Some(appmsg_id));
+        assert_eq!(by_sid["sol_orphan"].message_id, None);
+
+        // Verify room-filtered call returns the same resolved message_id.
+        let filtered = db.list_solitaires_filtered(Some("hike@chatroom"), 10)?;
+        assert_eq!(filtered.len(), 2);
+        let f_hike = filtered.iter().find(|r| r.sid == "sol_hike").unwrap();
+        assert_eq!(f_hike.message_id, Some(hike_best));
         Ok(())
     }
 }

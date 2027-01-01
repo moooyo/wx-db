@@ -517,7 +517,7 @@ fn build_router_and_state(root: PathBuf, config: WebConfig) -> Result<ServerRunt
 #[cfg(all(test, feature = "ts"))]
 mod ts_bindings_tests {
     use super::handlers::{WebMessageRow, WebMessageTransferInfo, WebSearchHit};
-    use super::maintenance::MaintenanceJobState;
+    use super::maintenance::{MaintenanceErrorCode, MaintenanceJobProgress, MaintenanceJobState};
     use std::path::PathBuf;
     use ts_rs::TS;
 
@@ -552,6 +552,7 @@ mod ts_bindings_tests {
             crate::db::MomentNotificationRow::decl(&cfg),
             crate::db::MomentNotificationPage::decl(&cfg),
             crate::db::MomentRow::decl(&cfg),
+            crate::db::SolitaireRow::decl(&cfg),
             crate::search::Snippet::decl(&cfg),
             crate::search::SearchHitAttachment::decl(&cfg),
             crate::search::MessageHit::decl(&cfg),
@@ -560,6 +561,8 @@ mod ts_bindings_tests {
             crate::search::MessageSearchResponse::decl(&cfg),
             crate::search::ArticleHit::decl(&cfg),
             crate::search::ArticleSearchResponse::decl(&cfg),
+            MaintenanceErrorCode::decl(&cfg),
+            MaintenanceJobProgress::decl(&cfg),
             MaintenanceJobState::decl(&cfg),
         ];
 

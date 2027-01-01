@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Button, Switch } from '../glass/ui';
-import { apiJson, fmtMonthKey, fmtMonthLabel, parseJsonSafe, qs } from '../lib/api';
+import { apiJson, fmtMonthKey, fmtMonthLabel, navigate, parseJsonSafe, qs } from '../lib/api';
 import { useQuery } from '../lib/query';
 import type {
   ContactProfile,
@@ -29,6 +29,8 @@ export type PersonProps = {
   onTogglePin?: (next: boolean) => void;
   /** Shared group click handler. */
   onOpenRoom?: (roomId: string) => void;
+  /** Optional jump-to-message handler when inspecting the current room's profile card. */
+  onJumpToMessage?: (messageId: number) => void;
   /** Bottom action buttons provided by the calling page. */
   actions?: PersonAction[];
   /** Callback invoked when ContactProfile finishes loading (e.g. so caller knows `dm_room_id`). */
@@ -47,6 +49,7 @@ export function Person({
   pinned = null,
   onTogglePin,
   onOpenRoom,
+  onJumpToMessage,
   actions = [],
   onProfileLoaded,
 }: PersonProps) {
@@ -102,7 +105,7 @@ export function Person({
   let displayName = fallbackName || room?.title || contactHandle || '';
   let avatarSha = fallbackAvatar ?? room?.avatar_sha256 ?? null;
   let sub = '';
-  const kv: Array<{ k: string; v: string }> = [];
+  const kv: Array<{ k: string; v: string; onClick?: () => void }> = [];
   let sharedRooms: Array<[string, string]> = [];
 
   if (isRoomCard && room) {
@@ -114,7 +117,24 @@ export function Person({
       if (ownerName) kv.push({ k: '群主', v: ownerName });
       if (room.announcement) kv.push({ k: '公告', v: room.announcement });
       const solitaireTitle = latestSolitaire?.title || latestSolitaire?.header || '';
-      if (solitaireTitle) kv.push({ k: '群接龙', v: solitaireTitle });
+      if (solitaireTitle) {
+        const solMsgId = latestSolitaire?.message_id;
+        const solRoomId = latestSolitaire?.room_id || room.room_id;
+        kv.push({
+          k: '群接龙',
+          v: solitaireTitle,
+          onClick:
+            solMsgId != null
+              ? () => {
+                  if (onJumpToMessage) {
+                    onJumpToMessage(solMsgId);
+                  } else {
+                    navigate(`/chat/${encodeURIComponent(solRoomId)}?around=${solMsgId}`);
+                  }
+                }
+              : undefined,
+        });
+      }
     } else if (room.signature) {
       kv.push({ k: '签名', v: room.signature });
     }
@@ -156,7 +176,20 @@ export function Person({
           {kv.map((row) => (
             <div key={row.k} style={{ display: 'contents' }}>
               <dt>{row.k}</dt>
-              <dd>{row.v}</dd>
+              <dd>
+                {row.onClick ? (
+                  <button
+                    type="button"
+                    className="lnk"
+                    style={{ fontSize: 'inherit', textAlign: 'left' }}
+                    onClick={row.onClick}
+                  >
+                    {row.v}
+                  </button>
+                ) : (
+                  row.v
+                )}
+              </dd>
             </div>
           ))}
         </dl>

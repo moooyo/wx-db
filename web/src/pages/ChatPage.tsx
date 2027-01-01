@@ -1588,6 +1588,10 @@ export function ChatPage({
             room={fallbackRoom}
             pinned={pop.fromHeader ? roomPinned : null}
             onTogglePin={pop.fromHeader ? () => void handleTogglePin(fallbackRoom) : undefined}
+            onJumpToMessage={(mid) => {
+              setPop(null);
+              handleJumpToMessage(mid);
+            }}
           />
         )}
         {pop?.kind === 'note' && (

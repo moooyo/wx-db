@@ -79,6 +79,56 @@ struct WhisperOffsets {
 const COMMIT_BATCH_SIZE: usize = 64;
 const SEARCH_SYNC_BATCH_THRESHOLD: usize = 256;
 
+/// Typed error returned when the configured enrichment HTTP sidecar cannot be reached
+/// (transport connect/timeout/request failure or HTTP 502/503/504 after all retries).
+#[derive(Debug, Clone)]
+pub struct EnrichUnreachableError(pub String);
+
+impl std::fmt::Display for EnrichUnreachableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EnrichUnreachableError {}
+
+#[derive(Debug)]
+struct HttpStatusError(reqwest::StatusCode);
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "enrich endpoint returned HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpFailureKind {
+    Connect,
+    Transient,
+    Other,
+}
+
+fn classify_http_error(err: &anyhow::Error) -> HttpFailureKind {
+    for cause in err.chain() {
+        if let Some(req_err) = cause.downcast_ref::<reqwest::Error>() {
+            if req_err.is_connect() {
+                return HttpFailureKind::Connect;
+            }
+            if req_err.is_timeout() || req_err.is_request() {
+                return HttpFailureKind::Transient;
+            }
+        }
+        if let Some(status_err) = cause.downcast_ref::<HttpStatusError>() {
+            if matches!(status_err.0.as_u16(), 502 | 503 | 504) {
+                return HttpFailureKind::Transient;
+            }
+        }
+    }
+    HttpFailureKind::Other
+}
+
 enum WorkerResult {
     MissingFile,
     DecodeErr(String),
@@ -87,6 +137,15 @@ enum WorkerResult {
 }
 
 type CompletedWork = (String, WorkerResult);
+
+enum CandidateOutcome {
+    Completed(CompletedWork),
+    EndpointUnreachable {
+        sha: String,
+        err: String,
+        connect_refused: bool,
+    },
+}
 
 /// Run enrichment without holding `write.lock` during candidate scan or AI inference.
 ///
@@ -100,14 +159,16 @@ type CompletedWork = (String, WorkerResult);
 ///
 /// Accepts an async commit callback so `wx-server` routes all SQLite + Tantivy commit batches
 /// through its persistent `WriteActor` without acquiring a second `write.lock`.
-pub async fn run_enrich_with_commit<F, Fut>(
+pub async fn run_enrich_with_commit<F, Fut, P>(
     root: &Path,
     opts: &EnrichOptions,
     mut commit: F,
+    mut on_progress: P,
 ) -> Result<EnrichReport>
 where
     F: FnMut(Box<dyn FnOnce(&mut ArchiveDb) -> Result<(EnrichReport, usize)> + Send + 'static>) -> Fut,
     Fut: std::future::Future<Output = Result<(EnrichReport, usize)>>,
+    P: FnMut(u64, u64),
 {
     validate_options(opts)?;
     let root_ro = root.to_path_buf();
@@ -119,6 +180,8 @@ where
     .await
     .context("enrich candidate snapshot task panicked")??;
 
+    let total = candidates.len() as u64;
+    on_progress(0, total);
     let mut report = EnrichReport {
         scanned: candidates.len(),
         ..Default::default()
@@ -130,10 +193,22 @@ where
     let mut runner = EnrichRunner::new(candidates, opts)?;
     let mut pending_commit: Vec<CompletedWork> = Vec::with_capacity(COMMIT_BATCH_SIZE);
     let mut enriched_since_search_sync = 0usize;
+    let mut processed = 0u64;
+    let mut any_engine_ok = false;
+    let mut abort_unreachable_err: Option<String> = None;
+    let mut last_unreachable_err: Option<String> = None;
+    let mut non_unreachable_errors = 0usize;
 
     while let Some(joined) = runner.next().await {
         match joined {
-            Ok(item) => {
+            Ok(CandidateOutcome::Completed(item)) => {
+                if matches!(item.1, WorkerResult::EngineOk(_, _)) {
+                    any_engine_ok = true;
+                } else {
+                    non_unreachable_errors += 1;
+                }
+                processed += 1;
+                on_progress(processed, total);
                 pending_commit.push(item);
                 if pending_commit.len() >= COMMIT_BATCH_SIZE {
                     let batch = std::mem::take(&mut pending_commit);
@@ -155,7 +230,32 @@ where
                     enriched_since_search_sync = sync_out;
                 }
             }
+            Ok(CandidateOutcome::EndpointUnreachable {
+                sha,
+                err,
+                connect_refused,
+            }) => {
+                if connect_refused && !any_engine_ok {
+                    // Sidecar refused connection before any blob succeeded: abort quickly
+                    // without writing backoff rows that would mask a down service.
+                    runner.abort_remaining();
+                    abort_unreachable_err = Some(err);
+                    break;
+                }
+                // Per-blob timeout/5xx or mid-batch blip: record backoff on this blob so a single
+                // poison input cannot starve the rest of the queue indefinitely.
+                if connect_refused {
+                    runner.fill();
+                }
+                last_unreachable_err = Some(err.clone());
+                processed += 1;
+                on_progress(processed, total);
+                pending_commit.push((sha, WorkerResult::EngineErr(format!("err:{err}"))));
+            }
             Err(_) => {
+                non_unreachable_errors += 1;
+                processed += 1;
+                on_progress(processed, total);
                 report.failed += 1;
             }
         }
@@ -179,22 +279,36 @@ where
         report = rep_out;
     }
 
+    if let Some(msg) = abort_unreachable_err {
+        return Err(anyhow::Error::new(EnrichUnreachableError(msg)));
+    }
+    if !any_engine_ok && non_unreachable_errors == 0 && report.failed > 0 {
+        if let Some(msg) = last_unreachable_err {
+            return Err(anyhow::Error::new(EnrichUnreachableError(msg)));
+        }
+    }
+
     Ok(report)
 }
 
 pub async fn run_enrich_lock_free(root: &Path, opts: &EnrichOptions) -> Result<EnrichReport> {
     let root_buf = root.to_path_buf();
-    run_enrich_with_commit(root, opts, move |apply| {
-        let root_rw = root_buf.clone();
-        async move {
-            tokio::task::spawn_blocking(move || -> Result<(EnrichReport, usize)> {
-                let mut db = ArchiveDb::open(&root_rw)?;
-                apply(&mut db)
-            })
-            .await
-            .context("enrich commit task panicked")?
-        }
-    })
+    run_enrich_with_commit(
+        root,
+        opts,
+        move |apply| {
+            let root_rw = root_buf.clone();
+            async move {
+                tokio::task::spawn_blocking(move || -> Result<(EnrichReport, usize)> {
+                    let mut db = ArchiveDb::open(&root_rw)?;
+                    apply(&mut db)
+                })
+                .await
+                .context("enrich commit task panicked")?
+            }
+        },
+        |_, _| {},
+    )
     .await
 }
 
@@ -211,13 +325,53 @@ pub async fn run_enrich(db: &mut ArchiveDb, opts: &EnrichOptions) -> Result<Enri
 
     let mut runner = EnrichRunner::new(candidates, opts)?;
     let mut completed: Vec<CompletedWork> = Vec::with_capacity(report.scanned);
+    let mut any_engine_ok = false;
+    let mut abort_unreachable_err: Option<String> = None;
+    let mut last_unreachable_err: Option<String> = None;
+    let mut non_unreachable_errors = 0usize;
     while let Some(joined) = runner.next().await {
         match joined {
-            Ok(item) => completed.push(item),
-            Err(_) => report.failed += 1,
+            Ok(CandidateOutcome::Completed(item)) => {
+                if matches!(item.1, WorkerResult::EngineOk(_, _)) {
+                    any_engine_ok = true;
+                } else {
+                    non_unreachable_errors += 1;
+                }
+                completed.push(item);
+            }
+            Ok(CandidateOutcome::EndpointUnreachable {
+                sha,
+                err,
+                connect_refused,
+            }) => {
+                if connect_refused && !any_engine_ok {
+                    runner.abort_remaining();
+                    abort_unreachable_err = Some(err);
+                    break;
+                }
+                if connect_refused {
+                    runner.fill();
+                }
+                last_unreachable_err = Some(err.clone());
+                completed.push((sha, WorkerResult::EngineErr(format!("err:{err}"))));
+            }
+            Err(_) => {
+                non_unreachable_errors += 1;
+                report.failed += 1;
+            }
         }
     }
-    commit_enrich_batch(db, opts, completed, &mut report, true)?;
+    if !completed.is_empty() {
+        commit_enrich_batch(db, opts, completed, &mut report, true)?;
+    }
+    if let Some(msg) = abort_unreachable_err {
+        return Err(anyhow::Error::new(EnrichUnreachableError(msg)));
+    }
+    if !any_engine_ok && non_unreachable_errors == 0 && report.failed > 0 {
+        if let Some(msg) = last_unreachable_err {
+            return Err(anyhow::Error::new(EnrichUnreachableError(msg)));
+        }
+    }
     Ok(report)
 }
 
@@ -267,7 +421,7 @@ struct WorkerConfig {
 /// Bounded worker feeder keeping at most `concurrency` tasks spawned on `JoinSet` at any time.
 struct EnrichRunner {
     pending: std::vec::IntoIter<(String, PathBuf)>,
-    join_set: JoinSet<CompletedWork>,
+    join_set: JoinSet<CandidateOutcome>,
     concurrency: usize,
     client: reqwest::Client,
     cfg: Arc<WorkerConfig>,
@@ -311,9 +465,24 @@ impl EnrichRunner {
         }
     }
 
-    async fn next(&mut self) -> Option<std::result::Result<CompletedWork, tokio::task::JoinError>> {
+    fn abort_remaining(&mut self) {
+        self.pending = Vec::new().into_iter();
+        self.join_set.abort_all();
+    }
+
+    async fn next(
+        &mut self,
+    ) -> Option<std::result::Result<CandidateOutcome, tokio::task::JoinError>> {
         let res = self.join_set.join_next().await?;
-        self.fill();
+        if !matches!(
+            res,
+            Ok(CandidateOutcome::EndpointUnreachable {
+                connect_refused: true,
+                ..
+            })
+        ) {
+            self.fill();
+        }
         Some(res)
     }
 }
@@ -364,14 +533,14 @@ async fn process_one_candidate(
     path: PathBuf,
     client: reqwest::Client,
     cfg: Arc<WorkerConfig>,
-) -> CompletedWork {
+) -> CandidateOutcome {
     let mut f = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
-        Err(_) => return (sha, WorkerResult::MissingFile),
+        Err(_) => return CandidateOutcome::Completed((sha, WorkerResult::MissingFile)),
     };
     let meta = match f.metadata().await {
         Ok(m) if m.is_file() => m,
-        _ => return (sha, WorkerResult::MissingFile),
+        _ => return CandidateOutcome::Completed((sha, WorkerResult::MissingFile)),
     };
     let mut head = [0u8; 16];
     let mut n = 0usize;
@@ -380,10 +549,10 @@ async fn process_one_candidate(
             Ok(0) => break,
             Ok(k) => n += k,
             Err(err) => {
-                return (
+                return CandidateOutcome::Completed((
                     sha,
                     WorkerResult::DecodeErr(format!("err:read-head:{err}")),
-                );
+                ));
             }
         }
     }
@@ -424,12 +593,12 @@ async fn process_one_candidate(
 
         let (effective_path, _tmp_guard) = match prepared {
             Ok(Ok(pair)) => pair,
-            Ok(Err(msg)) => return (sha, WorkerResult::DecodeErr(msg)),
+            Ok(Err(msg)) => return CandidateOutcome::Completed((sha, WorkerResult::DecodeErr(msg))),
             Err(err) => {
-                return (
+                return CandidateOutcome::Completed((
                     sha,
                     WorkerResult::DecodeErr(format!("err:decode-join:{err}")),
-                );
+                ));
             }
         };
 
@@ -442,11 +611,14 @@ async fn process_one_candidate(
             Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
             Err(err) => WorkerResult::EngineErr(format_error_chain(&err)),
         };
-        return (sha, outcome);
+        return CandidateOutcome::Completed((sha, outcome));
     }
 
     let Some(ep) = cfg.endpoint.clone() else {
-        return (sha, WorkerResult::EngineErr("err:no engine configured".into()));
+        return CandidateOutcome::Completed((
+            sha,
+            WorkerResult::EngineErr("err:no engine configured".into()),
+        ));
     };
 
     // HTTP `--endpoint` path: normalize directly into in-memory `Vec<u8>` without temp WAV/PNG
@@ -503,14 +675,32 @@ async fn process_one_candidate(
 
     let bytes = match payload {
         Ok(b) => b,
-        Err(msg) => return (sha, WorkerResult::DecodeErr(msg)),
+        Err(msg) => return CandidateOutcome::Completed((sha, WorkerResult::DecodeErr(msg))),
     };
 
-    let outcome = match invoke_http_bytes(&client, &ep, bytes).await {
-        Ok((text, segments_json)) => WorkerResult::EngineOk(text, segments_json),
-        Err(err) => WorkerResult::EngineErr(format_error_chain(&err)),
-    };
-    (sha, outcome)
+    match invoke_http_bytes(&client, &ep, bytes).await {
+        Ok((text, segments_json)) => {
+            CandidateOutcome::Completed((sha, WorkerResult::EngineOk(text, segments_json)))
+        }
+        Err(err) => match classify_http_error(&err) {
+            HttpFailureKind::Connect | HttpFailureKind::Transient => {
+                let connect_refused = classify_http_error(&err) == HttpFailureKind::Connect;
+                let formatted = format_error_chain(&err);
+                let msg = formatted
+                    .strip_prefix("err:")
+                    .unwrap_or(&formatted)
+                    .to_string();
+                CandidateOutcome::EndpointUnreachable {
+                    sha,
+                    err: msg,
+                    connect_refused,
+                }
+            }
+            HttpFailureKind::Other => {
+                CandidateOutcome::Completed((sha, WorkerResult::EngineErr(format_error_chain(&err))))
+            }
+        },
+    }
 }
 
 fn invoke_cli(template: &str, file_path: &Path) -> Result<(String, Option<String>)> {
@@ -594,10 +784,10 @@ async fn invoke_http_bytes(
                         }
                     }
                 } else if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
-                    last_err = Some(anyhow::anyhow!("enrich endpoint returned HTTP {status}"));
+                    last_err = Some(anyhow::Error::new(HttpStatusError(status)));
                 } else {
                     // Deterministic 4xx / 500 error: do not retry.
-                    anyhow::bail!("enrich endpoint returned HTTP {status}");
+                    return Err(anyhow::Error::new(HttpStatusError(status)));
                 }
             }
             Err(err) => {

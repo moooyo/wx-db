@@ -240,6 +240,7 @@ pub(in crate::web) async fn api_article_search(
             limit: p.limit.unwrap_or(20),
             relevance,
             mode,
+            tz_offset_mins: 0,
         };
         match super::hybrid::search_articles_hybrid(
             st,

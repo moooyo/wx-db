@@ -622,3 +622,306 @@ fn smart_search_fallback_and_fts5_parity_across_messages_articles_and_moments() 
     Ok(())
 }
 
+#[test]
+fn search_day_facets_timezone_shift_and_disjunctive_tantivy_and_sqlite_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "day-facets")?;
+
+    let make_msg = |id: i64, room: &str, sender: &str, ts: i64, text: &str| {
+        IngestRecord::Message(MessageInput {
+            msg_key: format!("srv:{room}:{id}"),
+            source_key: None,
+            room_id: room.into(),
+            sender: sender.into(),
+            server_id: Some(id),
+            msg_type: 1,
+            sub_type: 0,
+            sent_ts: ts,
+            sort_seq: id,
+            outgoing: false,
+            recalled: false,
+            text: text.into(),
+            reply_to_key: None,
+            forwarded_json: None,
+            recall_target_server_id: None,
+            raw_json: "{}".into(),
+            attachments: vec![],
+        })
+    };
+
+    // 2026-03-31 20:00:00 UTC -> UTC+8: 2026-04-01, UTC-5: 2026-03-31
+    let ts_mar31_20utc: i64 = 1_774_987_200;
+    // 2026-04-01 01:00:00 UTC -> UTC+8: 2026-04-01, UTC-5: 2026-03-31
+    let ts_apr01_01utc: i64 = 1_775_005_200;
+    // 2026-04-02 10:00:00 UTC -> 2026-04-02 in UTC, UTC+8, and UTC-5
+    let ts_apr02_10utc: i64 = 1_775_124_000;
+    // 2026-04-03 10:00:00 UTC (other room, must be excluded when room="room_a")
+    let ts_apr03_10utc: i64 = 1_775_210_400;
+
+    db.ingest_batch(&[
+        make_msg(1, "room_a", "alice", ts_mar31_20utc, "季度预算讨论"),
+        make_msg(2, "room_a", "bob", ts_apr01_01utc, "季度预算确认"),
+        make_msg(3, "room_a", "alice", ts_apr02_10utc, "季度预算归档"),
+        make_msg(4, "room_b", "alice", ts_apr03_10utc, "季度预算其他群"),
+    ])?;
+    for id in [1i64, 2, 3] {
+        db.set_annotation("message", id, None, Some(&["finance".into()]))?;
+    }
+
+    let expected_utc_day = BTreeMap::from([
+        ("2026-03-31".to_string(), 1),
+        ("2026-04-01".to_string(), 1),
+        ("2026-04-02".to_string(), 1),
+    ]);
+    let expected_utc_month =
+        BTreeMap::from([("2026-03".to_string(), 1), ("2026-04".to_string(), 2)]);
+    let expected_plus8_day = BTreeMap::from([
+        ("2026-04-01".to_string(), 2),
+        ("2026-04-02".to_string(), 1),
+    ]);
+    let expected_plus8_month = BTreeMap::from([("2026-04".to_string(), 3)]);
+    let expected_minus5_day = BTreeMap::from([
+        ("2026-03-31".to_string(), 2),
+        ("2026-04-02".to_string(), 1),
+    ]);
+    let expected_minus5_month =
+        BTreeMap::from([("2026-03".to_string(), 2), ("2026-04".to_string(), 1)]);
+
+    // 1. SQLite fallback path (`db.filter_messages`) before Tantivy sync.
+    let sql_utc = db.filter_messages(&MessageSearchQuery {
+        room: Some("room_a".into()),
+        limit: 10,
+        ..Default::default()
+    })?;
+    assert_eq!(sql_utc.total, 3);
+    assert_eq!(sql_utc.facets.day, expected_utc_day);
+    assert_eq!(sql_utc.facets.month, expected_utc_month);
+
+    let sql_plus8 = db.filter_messages(&MessageSearchQuery {
+        room: Some("room_a".into()),
+        limit: 10,
+        tz_offset_mins: 480,
+        ..Default::default()
+    })?;
+    assert_eq!(sql_plus8.total, 3);
+    assert_eq!(sql_plus8.facets.day, expected_plus8_day);
+    assert_eq!(sql_plus8.facets.month, expected_plus8_month);
+
+    let sql_minus5 = db.filter_messages(&MessageSearchQuery {
+        room: Some("room_a".into()),
+        limit: 10,
+        tz_offset_mins: -300,
+        ..Default::default()
+    })?;
+    assert_eq!(sql_minus5.total, 3);
+    assert_eq!(sql_minus5.facets.day, expected_minus5_day);
+    assert_eq!(sql_minus5.facets.month, expected_minus5_month);
+
+    // Disjunctive date filter on SQLite fallback (narrowed to 1 hit and to 0 hits).
+    let sql_disj = db.filter_messages(&MessageSearchQuery {
+        room: Some("room_a".into()),
+        after: Some(ts_apr02_10utc - 3600),
+        before: Some(ts_apr02_10utc + 3600),
+        limit: 10,
+        tz_offset_mins: 480,
+        ..Default::default()
+    })?;
+    assert_eq!(sql_disj.total, 1);
+    assert_eq!(sql_disj.facets.day, expected_plus8_day);
+    assert_eq!(sql_disj.facets.month, expected_plus8_month);
+
+    let sql_zero_hits = db.filter_messages(&MessageSearchQuery {
+        room: Some("room_a".into()),
+        after: Some(1_776_000_000),
+        before: Some(1_776_086_400),
+        limit: 10,
+        tz_offset_mins: -300,
+        ..Default::default()
+    })?;
+    assert_eq!(sql_zero_hits.total, 0);
+    assert_eq!(sql_zero_hits.facets.day, expected_minus5_day);
+    assert_eq!(sql_zero_hits.facets.month, expected_minus5_month);
+
+    let sql_skip = db.filter_messages(&MessageSearchQuery {
+        room: Some("room_a".into()),
+        skip_facets: true,
+        tz_offset_mins: 480,
+        ..Default::default()
+    })?;
+    assert!(sql_skip.facets.day.is_empty());
+
+    // 2. Tantivy search path (exact parity with SQLite fallback).
+    sync_dirty(&db)?;
+    let reader = SearchReader::open(db.paths(), &db.meta().archive_uid)?;
+
+    let tv_utc = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            room: Some("room_a".into()),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tv_utc.total, 3);
+    assert_eq!(tv_utc.facets.day, expected_utc_day);
+    assert_eq!(tv_utc.facets.month, expected_utc_month);
+
+    let tv_plus8 = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            room: Some("room_a".into()),
+            limit: 10,
+            tz_offset_mins: 480,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tv_plus8.total, 3);
+    assert_eq!(tv_plus8.facets.day, expected_plus8_day);
+    assert_eq!(tv_plus8.facets.month, expected_plus8_month);
+
+    let tv_minus5 = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            room: Some("room_a".into()),
+            limit: 10,
+            tz_offset_mins: -300,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tv_minus5.total, 3);
+    assert_eq!(tv_minus5.facets.day, expected_minus5_day);
+    assert_eq!(tv_minus5.facets.month, expected_minus5_month);
+
+    // Disjunctive date filter on Tantivy (1-hit window and 0-hit window).
+    let tv_disj = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            room: Some("room_a".into()),
+            after: Some(ts_apr02_10utc - 3600),
+            before: Some(ts_apr02_10utc + 3600),
+            limit: 10,
+            tz_offset_mins: 480,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tv_disj.total, 1);
+    assert_eq!(tv_disj.facets.day, expected_plus8_day);
+    assert_eq!(tv_disj.facets.month, expected_plus8_month);
+
+    let tv_zero = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            room: Some("room_a".into()),
+            after: Some(1_776_000_000),
+            before: Some(1_776_086_400),
+            limit: 10,
+            tz_offset_mins: -300,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tv_zero.total, 0);
+    assert_eq!(tv_zero.facets.day, expected_minus5_day);
+    assert_eq!(tv_zero.facets.month, expected_minus5_month);
+
+    // Tagged search (text + tag) with disjunctive date facets even on a 0-hit window.
+    let tagged_zero = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            tag: Some("finance".into()),
+            after: Some(1_776_000_000),
+            before: Some(1_776_086_400),
+            limit: 10,
+            tz_offset_mins: 480,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tagged_zero.total, 0);
+    assert_eq!(tagged_zero.facets.day, expected_plus8_day);
+    assert_eq!(tagged_zero.facets.month, expected_plus8_month);
+
+    // Empty-text tagged search routes to SQLite fallback and preserves timezone day facets.
+    let tagged_empty_text = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            tag: Some("finance".into()),
+            limit: 10,
+            tz_offset_mins: 480,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(tagged_empty_text.total, 3);
+    assert_eq!(tagged_empty_text.facets.day, expected_plus8_day);
+    assert_eq!(tagged_empty_text.facets.month, expected_plus8_month);
+
+    let tv_skip = reader.search_messages(
+        &db,
+        &MessageSearchQuery {
+            text: "季度预算".into(),
+            room: Some("room_a".into()),
+            skip_facets: true,
+            tz_offset_mins: 480,
+            ..Default::default()
+        },
+    )?;
+    assert!(tv_skip.facets.day.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn rebuild_and_sync_dirty_report_progress_and_busy_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = ArchiveDb::init(dir.path(), "rebuild-progress")?;
+    let records: Vec<_> = (1..=5).map(|i| message(i, "progress probe")).collect();
+    db.ingest_batch(&records)?;
+
+    let mut sync_events = Vec::new();
+    let flushed = sync_dirty_with_progress(&db, |done, total| {
+        sync_events.push((done, total));
+    })?;
+    assert_eq!(flushed, 5);
+    assert_eq!(sync_events.first().copied(), Some((0, 5)));
+    assert_eq!(sync_events.last().copied(), Some((5, 5)));
+    for &(done, total) in &sync_events {
+        assert!(done <= total);
+    }
+
+    let session = rebuild_begin(&db)?;
+    let busy_err = match rebuild_begin(&db) {
+        Ok(_) => bail!("expected concurrent rebuild_begin to fail with RebuildBusyError"),
+        Err(err) => err,
+    };
+    assert!(
+        busy_err.downcast_ref::<RebuildBusyError>().is_some(),
+        "expected RebuildBusyError, got {busy_err:#}"
+    );
+
+    let mut stage_events = Vec::new();
+    let staged = session.stage_with_progress(|done, total| {
+        stage_events.push((done, total));
+    })?;
+    assert_eq!(stage_events.first().copied(), Some((0, 5)));
+    assert_eq!(stage_events.last().copied(), Some((5, 5)));
+    for &(done, total) in &stage_events {
+        assert!(done <= total);
+    }
+    let report = rebuild_finalize_commit(&db, staged)?;
+    assert_eq!(report.messages_indexed, 5);
+
+    let mut offline_events = Vec::new();
+    let offline_report = rebuild_with_progress(&db, |done, total| {
+        offline_events.push((done, total));
+    })?;
+    assert_eq!(offline_report.messages_indexed, 5);
+    assert_eq!(offline_events.first().copied(), Some((0, 5)));
+    assert_eq!(offline_events.last().copied(), Some((5, 5)));
+
+    Ok(())
+}
+

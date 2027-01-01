@@ -18,6 +18,7 @@ import type {
   EmoticonPackageRow,
   EmoticonRow,
   FriendRequestRow,
+  MaintenanceErrorCode,
   MaintenanceStatusResponse,
   SolitaireRow,
 } from '../lib/ui-types';
@@ -200,12 +201,42 @@ async function blobToPng(blob: Blob): Promise<Blob> {
   }
 }
 
-function mapJobError(err: string | null | undefined, isEnrich: boolean): string | null {
-  if (!err) return null;
-  if (isEnrich && /connect|timed out|refused/i.test(err)) {
-    return '上次没有完成，识别服务没有回应';
+function maintenanceEndpoint(jobKey: string): string {
+  if (jobKey === 'enrich-ocr') return '/api/admin/maintenance/enrich?kind=ocr&async=1';
+  if (jobKey === 'enrich-transcript') {
+    return '/api/admin/maintenance/enrich?kind=transcript&async=1';
   }
-  return '上次没有完成';
+  if (jobKey === 'flush-index') return '/api/admin/maintenance/flush-index';
+  return `/api/admin/maintenance/${encodeURIComponent(jobKey)}?async=1`;
+}
+
+function mapJobError(
+  code: MaintenanceErrorCode | null | undefined,
+  err: string | null | undefined,
+  isEnrich: boolean
+): string | null {
+  if (!code && !err) return null;
+  if (!code) return '上次没有完成';
+  switch (code) {
+    case 'service_unreachable':
+      return isEnrich ? '上次没有完成，识别服务没有回应' : '上次没有完成，外部服务没有回应';
+    case 'source_blocked':
+      return '上次没有完成，触发微信验证';
+    case 'rate_limited':
+      return '上次没有完成，请求过于频繁，请稍后重试';
+    case 'busy':
+      return '上次没有完成，同类任务正在运行';
+    case 'cancelled':
+      return '上次没有完成，任务被中断';
+    case 'io_error':
+    case 'internal':
+      return '上次没有完成';
+    default: {
+      const _exhaustive: never = code;
+      void _exhaustive;
+      return '上次没有完成';
+    }
+  }
 }
 
 export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: ArchivePageProps) {
@@ -273,8 +304,9 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
   const hasRunningJob = useMemo(
     () =>
       Object.values(jobs).some((j) => j.running) ||
-      Object.keys(pendingJobs).length > 0,
-    [jobs, pendingJobs]
+      Object.keys(pendingJobs).length > 0 ||
+      syncRunningJob !== null,
+    [jobs, pendingJobs, syncRunningJob]
   );
 
   useEffect(() => {
@@ -290,7 +322,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
       const finishedFast = Boolean(pend && !j.running && j.run_count > pend.prevRuns);
       if (finishedFromRunning || finishedFast) {
         if (pend) completedKeys.push(k);
-        if (!j.last_error) {
+        if (!j.last_error && !j.last_error_code) {
           setJustDone((d) => ({ ...d, [k]: true }));
         }
         void refetchStatus();
@@ -337,7 +369,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
       if (jobKey === 'flush-index') {
         setSyncRunningJob(jobKey);
         try {
-          await apiPost('/api/admin/maintenance/flush-index');
+          await apiPost(maintenanceEndpoint(jobKey));
           prevRunningRef.current[jobKey] = false;
           setJustDone((d) => ({ ...d, [jobKey]: true }));
           void refetchStatus();
@@ -357,7 +389,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
       }
 
       try {
-        await apiPost(`/api/admin/maintenance/${encodeURIComponent(jobKey)}?async=1`);
+        await apiPost(maintenanceEndpoint(jobKey));
         markPending(jobKey, prevRuns);
         void refetchJobs();
         window.setTimeout(() => void refetchJobs(), 400);
@@ -365,7 +397,11 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
         if (e instanceof ApiError && e.status === 409) {
           markPending(jobKey, prevRuns);
           void refetchJobs();
-        } else if (jobKey === 'enrich' && e instanceof ApiError && e.status === 503) {
+        } else if (
+          (jobKey === 'enrich-ocr' || jobKey === 'enrich-transcript') &&
+          e instanceof ApiError &&
+          e.status === 503
+        ) {
           setEnrichUnavailable(true);
         } else {
           fail(`没有启动${label}`, () => void startJob(jobKey, label));
@@ -609,7 +645,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
       },
       {
         id: 'ocr',
-        jobKey: 'enrich',
+        jobKey: 'enrich-ocr',
         name: '识别图片文字',
         st: enrUnconfigured ? '未配置' : `${ocrDone} / ${ocrTotal}`,
         unconfigured: enrUnconfigured,
@@ -617,7 +653,7 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
       },
       {
         id: 'voice',
-        jobKey: 'enrich',
+        jobKey: 'enrich-transcript',
         name: '转写语音',
         st: enrUnconfigured ? '未配置' : `${voiceDone} / ${voiceTotal}`,
         unconfigured: enrUnconfigured,
@@ -631,10 +667,24 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
         Boolean(live?.running) ||
         Boolean(pendingJobs[d.jobKey]) ||
         syncRunningJob === d.jobKey;
-      const why = !running && !d.unconfigured ? mapJobError(live?.last_error, Boolean(d.isEnrich)) : null;
+      const progress =
+        !d.unconfigured && running && live?.running && live.progress && live.progress.total > 0
+          ? live.progress
+          : null;
+      const pct = progress
+        ? progress.done >= progress.total
+          ? 100
+          : Math.min(99, Math.max(0, Math.floor((progress.done / progress.total) * 100)))
+        : null;
+      const why =
+        !running && !d.unconfigured
+          ? mapJobError(live?.last_error_code, live?.last_error, Boolean(d.isEnrich))
+          : null;
       return {
         ...d,
         running,
+        progress,
+        pct,
         why,
       };
     });
@@ -774,20 +824,43 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
                             {j.name}
                             {j.why && <span className="meta">{j.why}</span>}
                           </span>
-                          <span className={`v${j.warn ? ' warn' : ''}`}>{j.st}</span>
+                          {!j.unconfigured && j.running && j.pct != null ? (
+                            <span
+                              className="meter"
+                              style={{ flex: 'none' }}
+                              role="progressbar"
+                              aria-valuenow={j.pct}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-valuetext={`${j.progress!.done.toLocaleString('en-US')} / ${j.progress!.total.toLocaleString('en-US')} (${j.pct}%)`}
+                              aria-label={`${j.name}进度`}
+                            >
+                              <i style={{ width: `${j.pct}%` }} />
+                            </span>
+                          ) : (
+                            <span className={`v${j.warn ? ' warn' : ''}`}>{j.st}</span>
+                          )}
                           {!j.unconfigured && (
                             <button
                               type="button"
-                              className="run"
+                              className={j.running && j.pct != null ? 'run mono' : 'run'}
                               disabled={j.running}
                               aria-label={
                                 j.running
-                                  ? `${j.name}运行中`
+                                  ? j.pct != null
+                                    ? `${j.name}运行中 ${j.pct}%`
+                                    : `${j.name}运行中`
                                   : `${j.why ? '重试' : '运行'}${j.name}`
                               }
                               onClick={() => void startJob(j.jobKey, j.name)}
                             >
-                              {j.running ? '运行中' : j.why ? '重试' : '运行'}
+                              {j.running
+                                ? j.pct != null
+                                  ? `${j.pct}%`
+                                  : '运行中'
+                                : j.why
+                                  ? '重试'
+                                  : '运行'}
                             </button>
                           )}
                         </div>
@@ -933,18 +1006,24 @@ export function ArchivePage({ tabParam, stale, onRetryLink, isOffline }: Archive
                 ) : (
                   solitaires.map((s) => {
                     const parsed = parseArchiveSolitaire(s);
+                    const activeDate = fmtDate(s.active_ts);
                     return (
                       <Fragment key={s.sid}>
                         <h2 className="row">
                           <span className="grow">
-                            {s.room_title || s.room_id || '群聊'}，{fmtDate(s.active_ts)}
+                            {s.room_title || s.room_id || '群聊'}
+                            {activeDate ? `，${activeDate}` : ''}
                           </span>
                           {s.room_id && (
                             <button
                               type="button"
                               className="lnk"
                               onClick={() =>
-                                navigate(`/chat/${encodeURIComponent(s.room_id!)}`)
+                                navigate(
+                                  s.message_id != null
+                                    ? `/chat/${encodeURIComponent(s.room_id!)}?around=${s.message_id}`
+                                    : `/chat/${encodeURIComponent(s.room_id!)}`
+                                )
                               }
                             >
                               打开会话
