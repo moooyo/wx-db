@@ -22,31 +22,70 @@ use super::schema::{
 };
 use super::{Hit, Results};
 
-/// Convert Unix seconds to UTC `YYYY-MM` key for month histogram faceting.
-/// Uses Howard Hinnant's civil-from-days algorithm (exact across Gregorian calendar).
+/// Clamp a client timezone offset in minutes to `[-840, 840]` (UTC-14..UTC+14)
+/// and convert it to seconds.
 #[inline]
-pub(crate) fn unix_secs_to_month_key(ts: i64) -> Option<i32> {
-    if ts == i64::MIN || !(-62_135_596_800..=253_402_300_799).contains(&ts) {
+pub(crate) fn clamp_tz_secs(tz_offset_mins: i32) -> i64 {
+    i64::from(tz_offset_mins.clamp(-840, 840)) * 60
+}
+
+/// Convert Unix seconds shifted by `tz_secs` to an integer civil day key (days since 1970-01-01).
+/// Rejects the `i64::MIN` unknown-timestamp sentinel and out-of-range Gregorian timestamps.
+#[inline]
+pub(crate) fn unix_secs_to_day_key(ts: i64, tz_secs: i64) -> Option<i32> {
+    if ts == i64::MIN {
         return None;
     }
-    let days = ts.div_euclid(86_400);
-    let z = days + 719_468;
+    let local = ts.saturating_add(tz_secs);
+    if !(-62_135_596_800..=253_402_300_799).contains(&local) {
+        return None;
+    }
+    Some(local.div_euclid(86_400) as i32)
+}
+
+/// Convert days since Unix epoch (1970-01-01) to Gregorian `(year, month, day)`.
+/// Uses Howard Hinnant's civil-from-days algorithm (exact across Gregorian calendar).
+#[inline]
+pub(crate) fn civil_from_day_key(day_num: i32) -> (i32, u32, u32) {
+    let z = i64::from(day_num) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
-    Some(year * 12 + (m - 1))
+    (year, m, d)
+}
+
+/// Convert Unix seconds shifted by `tz_secs` to a `YYYY-MM` integer key for month histogram faceting.
+#[inline]
+pub(crate) fn unix_secs_to_month_key_with_tz(ts: i64, tz_secs: i64) -> Option<i32> {
+    let day_num = unix_secs_to_day_key(ts, tz_secs)?;
+    let (year, month, _) = civil_from_day_key(day_num);
+    Some(year * 12 + (month as i32 - 1))
+}
+
+/// Convert Unix seconds to UTC `YYYY-MM` key for month histogram faceting.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn unix_secs_to_month_key(ts: i64) -> Option<i32> {
+    unix_secs_to_month_key_with_tz(ts, 0)
 }
 
 #[inline]
-fn format_month_key(ym: i32) -> String {
+pub(crate) fn format_month_key(ym: i32) -> String {
     let year = ym.div_euclid(12);
     let month = ym.rem_euclid(12) + 1;
     format!("{year:04}-{month:02}")
+}
+
+#[inline]
+pub(crate) fn format_day_key(day_num: i32) -> String {
+    let (year, month, day) = civil_from_day_key(day_num);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Bitmask flags controlling which facet dimensions a collector computes.
@@ -55,7 +94,9 @@ pub(crate) const FACET_ROOM: u8 = 1;
 pub(crate) const FACET_SENDER: u8 = 2;
 pub(crate) const FACET_MONTH: u8 = 4;
 pub(crate) const FACET_KIND: u8 = 8;
-pub(crate) const FACET_ALL: u8 = FACET_ROOM | FACET_SENDER | FACET_MONTH | FACET_KIND;
+pub(crate) const FACET_DAY: u8 = 16;
+pub(crate) const FACET_ALL: u8 =
+    FACET_ROOM | FACET_SENDER | FACET_MONTH | FACET_KIND | FACET_DAY;
 
 /// Fast non-cryptographic hasher for `u64`/`i32` facet keys.
 #[derive(Default, Clone, Copy)]
@@ -98,6 +139,11 @@ impl Hasher for FxHasher {
             .rotate_left(5)
             .bitxor(i)
             .wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u64(i as u64);
     }
 }
 
@@ -183,6 +229,22 @@ fn merge_month_map(
         *entry = entry
             .checked_add(count_usize)
             .ok_or_else(|| TantivyError::InternalError("month facet count overflow".to_string()))?;
+    }
+    Ok(())
+}
+
+fn merge_i32_map(
+    target: &mut BTreeMap<i32, usize>,
+    pairs: Vec<(i32, u64)>,
+) -> tantivy::Result<()> {
+    for (k, count) in pairs {
+        let count_usize = usize::try_from(count).map_err(|_| {
+            TantivyError::InternalError("day facet count overflowed usize".to_string())
+        })?;
+        let entry = target.entry(k).or_insert(0);
+        *entry = entry
+            .checked_add(count_usize)
+            .ok_or_else(|| TantivyError::InternalError("day facet count overflow".to_string()))?;
     }
     Ok(())
 }
@@ -400,6 +462,7 @@ pub struct SegmentFruit<M: OrderMode> {
     room_pairs: Vec<(u64, u64)>,
     sender_pairs: Vec<(u64, u64)>,
     month_pairs: Vec<(i32, u64)>,
+    day_pairs: Vec<(i32, u64)>,
     single_kind_counts: [u64; 5],
     multi_kind_mask: u8,
     winners: Vec<RankedWinner<M::ScoreKey>>,
@@ -409,6 +472,7 @@ pub struct SegmentFruit<M: OrderMode> {
 pub struct FacetCollector<M: OrderMode> {
     pub boundary: Option<M::Boundary>,
     pub facet_mask: u8,
+    pub tz_offset_mins: i32,
     limit: usize,
     fixed_room: Option<u64>,
 }
@@ -421,6 +485,7 @@ impl<M: OrderMode> FacetCollector<M> {
         Self {
             boundary: None,
             facet_mask: FACET_ALL,
+            tz_offset_mins: 0,
             limit,
             fixed_room,
         }
@@ -431,6 +496,8 @@ pub struct FacetSegmentCollector<M: OrderMode> {
     boundary: Option<M::Boundary>,
     limit: usize,
     want_month: bool,
+    want_day: bool,
+    tz_secs: i64,
     room_col: Option<Column<u64>>,
     sender_col: Option<Column<u64>>,
     time_col: Option<Column<i64>>,
@@ -441,6 +508,7 @@ pub struct FacetSegmentCollector<M: OrderMode> {
     counter: Option<RoomCounter>,
     sender_counts: HashMap<u64, u32, BuildFxHasher>,
     month_counts: HashMap<i32, u32, BuildFxHasher>,
+    day_counts: HashMap<i32, u32, BuildFxHasher>,
     single_kind_counts: [u64; 5],
     multi_kind_mask: u8,
     total: u64,
@@ -461,6 +529,7 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
         let want_room = (self.facet_mask & FACET_ROOM) != 0;
         let want_sender = (self.facet_mask & FACET_SENDER) != 0;
         let want_month = (self.facet_mask & FACET_MONTH) != 0;
+        let want_day = (self.facet_mask & FACET_DAY) != 0;
         let want_kind = (self.facet_mask & FACET_KIND) != 0;
 
         let (room_col, counter) = if want_room {
@@ -473,7 +542,7 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
         } else {
             None
         };
-        let time_col = if want_month || self.limit > 0 {
+        let time_col = if want_month || want_day || self.limit > 0 {
             Some(ff.i64(FIELD_EVENT_TIME)?)
         } else {
             None
@@ -488,6 +557,8 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             boundary: self.boundary,
             limit: self.limit,
             want_month,
+            want_day,
+            tz_secs: clamp_tz_secs(self.tz_offset_mins),
             room_col,
             sender_col,
             time_col,
@@ -498,6 +569,7 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             counter,
             sender_counts: HashMap::with_hasher(BuildFxHasher),
             month_counts: HashMap::with_hasher(BuildFxHasher),
+            day_counts: HashMap::with_hasher(BuildFxHasher),
             single_kind_counts: [0; 5],
             multi_kind_mask: 0,
             total: 0,
@@ -511,11 +583,15 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
     }
 
     fn merge_fruits(&self, segment_fruits: Vec<SegmentFruit<M>>) -> tantivy::Result<Results> {
+        let want_month = (self.facet_mask & FACET_MONTH) != 0;
+        let want_day = (self.facet_mask & FACET_DAY) != 0;
         let mut total = 0usize;
         let mut eligible_total = 0u64;
         let mut facets = BTreeMap::new();
         let mut sender_facets = BTreeMap::new();
         let mut month_facets = BTreeMap::new();
+        let mut day_facets = BTreeMap::new();
+        let mut merged_day_counts: BTreeMap<i32, usize> = BTreeMap::new();
         let mut single_kind_counts = [0u64; 5];
         let mut multi_kind_mask = 0u8;
         let mut all_winners = Vec::with_capacity(self.limit.saturating_mul(segment_fruits.len()));
@@ -524,12 +600,35 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             eligible_total = eligible_total.saturating_add(fruit.eligible_total);
             merge_facets(&mut total, &mut facets, fruit.total, fruit.room_pairs)?;
             merge_u64_map(&mut sender_facets, fruit.sender_pairs)?;
-            merge_month_map(&mut month_facets, fruit.month_pairs)?;
+            if want_day {
+                merge_i32_map(&mut merged_day_counts, fruit.day_pairs)?;
+            } else if want_month {
+                merge_month_map(&mut month_facets, fruit.month_pairs)?;
+            }
             for (dst, src) in single_kind_counts.iter_mut().zip(fruit.single_kind_counts) {
                 *dst = dst.saturating_add(src);
             }
             multi_kind_mask |= fruit.multi_kind_mask;
             all_winners.extend(fruit.winners);
+        }
+
+        if want_day {
+            let mut month_totals: BTreeMap<(i32, u32), usize> = BTreeMap::new();
+            for (day_num, count) in merged_day_counts {
+                let (year, month, day) = civil_from_day_key(day_num);
+                day_facets.insert(format!("{year:04}-{month:02}-{day:02}"), count);
+                if want_month {
+                    let entry = month_totals.entry((year, month)).or_insert(0);
+                    *entry = entry.checked_add(count).ok_or_else(|| {
+                        TantivyError::InternalError("month facet count overflow".to_string())
+                    })?;
+                }
+            }
+            if want_month {
+                for ((year, month), count) in month_totals {
+                    month_facets.insert(format!("{year:04}-{month:02}"), count);
+                }
+            }
         }
 
         all_winners.sort_unstable_by(|a, b| {
@@ -560,6 +659,7 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             facets,
             sender_facets,
             month_facets,
+            day_facets,
             single_kind_counts,
             multi_kind_mask,
             hits,
@@ -594,8 +694,12 @@ impl<M: OrderMode> SegmentCollector for FacetSegmentCollector<M> {
         }
         let time = if let Some(time_col) = &self.time_col {
             let t = time_col.first(doc).unwrap_or(i64::MIN);
-            if self.want_month {
-                if let Some(ym) = unix_secs_to_month_key(t) {
+            if self.want_day {
+                if let Some(day_num) = unix_secs_to_day_key(t, self.tz_secs) {
+                    *self.day_counts.entry(day_num).or_insert(0) += 1;
+                }
+            } else if self.want_month {
+                if let Some(ym) = unix_secs_to_month_key_with_tz(t, self.tz_secs) {
                     *self.month_counts.entry(ym).or_insert(0) += 1;
                 }
             }
@@ -709,6 +813,11 @@ impl<M: OrderMode> SegmentCollector for FacetSegmentCollector<M> {
                 .collect(),
             month_pairs: self
                 .month_counts
+                .into_iter()
+                .map(|(k, c)| (k, u64::from(c)))
+                .collect(),
+            day_pairs: self
+                .day_counts
                 .into_iter()
                 .map(|(k, c)| (k, u64::from(c)))
                 .collect(),

@@ -674,6 +674,7 @@ pub async fn dispatch(root: &Path, cmd: ServerCmd) -> Result<()> {
                 cursor: None,
                 skip_facets: false,
                 mode,
+                tz_offset_mins: 0,
             };
             let res = search::search_messages(&db, &q)?;
             print_json(&res)

@@ -24,7 +24,7 @@ pub const DEFAULT_OCR_MIN_BYTES: i64 = 10_240;
 /// HD secondary upgrades. WeChat generates ~883-byte uniform blank JPEG thumbnails for some cropped
 /// or solid-color screenshots that collide across unrelated images.
 pub const MIN_REUSE_THUMB_BYTES: i64 = 1_024;
-const EXTENSIONS_VERSION: i64 = 15;
+const EXTENSIONS_VERSION: i64 = 16;
 const STALE_INCOMING_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Convert Unix seconds to proleptic Gregorian `(year, month, day)` in UTC without invoking
@@ -411,23 +411,46 @@ impl ArchiveDb {
         started_ms: i64,
         finished_ms: i64,
         last_error: Option<&str>,
+        last_error_code: Option<&str>,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO maintenance_jobs (name, last_started_ms, last_finished_ms, last_error, run_count, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, 1, ?3)
+            "INSERT INTO maintenance_jobs (name, last_started_ms, last_finished_ms, last_error, last_error_code, run_count, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?3)
              ON CONFLICT(name) DO UPDATE SET
                last_started_ms = excluded.last_started_ms,
                last_finished_ms = excluded.last_finished_ms,
                last_error = excluded.last_error,
+               last_error_code = excluded.last_error_code,
                run_count = maintenance_jobs.run_count + 1,
-               updated_ms = excluded.updated_ms",
-            params![name, started_ms, finished_ms, last_error],
+               updated_ms = excluded.updated_ms
+             WHERE excluded.last_finished_ms >= COALESCE(maintenance_jobs.last_finished_ms, 0)",
+            params![name, started_ms, finished_ms, last_error, last_error_code],
         )?;
         Ok(())
     }
 
     /// Load all persisted maintenance job history rows from `maintenance_jobs`.
     pub fn list_maintenance_jobs(&self) -> Result<Vec<MaintenanceJobRow>> {
+        if let Ok(mut st) = self.conn.prepare(
+            "SELECT name, last_started_ms, last_finished_ms, last_error, last_error_code, run_count
+             FROM maintenance_jobs
+             ORDER BY name ASC",
+        ) {
+            let rows = st
+                .query_map([], |r| {
+                    Ok(MaintenanceJobRow {
+                        name: r.get(0)?,
+                        last_started_ms: r.get(1)?,
+                        last_finished_ms: r.get(2)?,
+                        last_error: r.get(3)?,
+                        last_error_code: r.get(4)?,
+                        run_count: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            return Ok(rows);
+        }
+        // Strictly read-only pre-v16 archives lack `last_error_code`; preserve existing rows.
         let mut st = match self.conn.prepare(
             "SELECT name, last_started_ms, last_finished_ms, last_error, run_count
              FROM maintenance_jobs
@@ -443,6 +466,7 @@ impl ArchiveDb {
                     last_started_ms: r.get(1)?,
                     last_finished_ms: r.get(2)?,
                     last_error: r.get(3)?,
+                    last_error_code: None,
                     run_count: r.get(4)?,
                 })
             })?

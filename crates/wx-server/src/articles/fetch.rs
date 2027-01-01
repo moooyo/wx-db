@@ -373,6 +373,23 @@ where
     F: FnOnce(Box<dyn FnOnce(&mut ArchiveDb) -> Result<FetchReport> + Send + 'static>) -> Fut,
     Fut: std::future::Future<Output = Result<FetchReport>>,
 {
+    fetch_pending_with_commit_with_progress(root, policy, limit, selection, commit, |_, _| {}).await
+}
+
+/// Three-phase article fetcher with incremental `(done, total)` progress reporting.
+pub async fn fetch_pending_with_commit_with_progress<F, Fut, P>(
+    root: &Path,
+    policy: &FetchPolicy,
+    limit: usize,
+    selection: FetchSelection,
+    commit: F,
+    on_progress: P,
+) -> Result<FetchReport>
+where
+    F: FnOnce(Box<dyn FnOnce(&mut ArchiveDb) -> Result<FetchReport> + Send + 'static>) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchReport>>,
+    P: FnMut(u64, u64),
+{
     let root_ro = root.to_path_buf();
     let (paths, rows) = tokio::task::spawn_blocking(move || -> Result<_> {
         let ro = ArchiveDb::open_readonly(&root_ro)?;
@@ -398,7 +415,7 @@ where
     } else {
         None
     };
-    let outcome = execute_fetch_batch(&paths, policy, rows, selection).await?;
+    let outcome = execute_fetch_batch(&paths, policy, rows, selection, on_progress).await?;
     commit(Box::new(move |db| {
         if let Some((id, sha)) = expected_html {
             let unchanged: bool = db.conn().query_row(
@@ -446,15 +463,17 @@ pub async fn fetch_pending(
     }
 
     let paths = db.paths().clone();
-    let outcome = execute_fetch_batch(&paths, policy, rows, FetchSelection::Pending).await?;
+    let outcome =
+        execute_fetch_batch(&paths, policy, rows, FetchSelection::Pending, |_, _| {}).await?;
     commit_fetch_batch(db, outcome)
 }
 
-async fn execute_fetch_batch(
+async fn execute_fetch_batch<P: FnMut(u64, u64)>(
     paths: &ArchivePaths,
     policy: &FetchPolicy,
     rows: Vec<PendingRow>,
     selection: FetchSelection,
+    mut on_progress: P,
 ) -> Result<FetchBatchOutcome> {
     let started = Instant::now();
     let deadline = match selection {
@@ -466,6 +485,11 @@ async fn execute_fetch_batch(
     let tracker = Arc::new(Mutex::new(objects::BatchSyncTracker::new()));
     let mut report = FetchReport::default();
     let mut downloads = DownloadStats::default();
+    let total_articles = rows.len() as u64;
+    let mut completed_articles = 0u64;
+    if !selection.archived_only() {
+        on_progress(0, total_articles);
+    }
     let mut batch_records: Vec<IngestRecord> = Vec::with_capacity(rows.len());
     let mut backoff_updates: Vec<(i64, Option<BackoffUpdate>)> = Vec::with_capacity(rows.len());
     let mut has_searchable_changes = false;
@@ -504,6 +528,7 @@ async fn execute_fetch_batch(
         }
         report.attempted += 1;
 
+        let image_progress = selection.archived_only().then_some(&mut on_progress);
         match fetch_one(
             paths,
             &tracker,
@@ -512,6 +537,7 @@ async fn execute_fetch_batch(
             &row,
             selection,
             &mut downloads,
+            image_progress,
         )
         .await
         {
@@ -583,6 +609,10 @@ async fn execute_fetch_batch(
                     }
                 }
                 batch_records.push(record);
+                if !selection.archived_only() {
+                    completed_articles += 1;
+                    on_progress(completed_articles, total_articles);
+                }
                 if pause_source || downloads.budget_exhausted || downloads.paused {
                     break;
                 }
@@ -640,6 +670,10 @@ async fn execute_fetch_batch(
                     }),
                 ));
                 report.failed += 1;
+                if !selection.archived_only() {
+                    completed_articles += 1;
+                    on_progress(completed_articles, total_articles);
+                }
             }
         }
     }
@@ -781,7 +815,7 @@ fn classify_extract_error(err: anyhow::Error) -> FetchOneError {
     }
 }
 
-async fn fetch_one(
+async fn fetch_one<P: FnMut(u64, u64)>(
     paths: &ArchivePaths,
     tracker: &Arc<Mutex<objects::BatchSyncTracker>>,
     http: &ArticleHttp<'_>,
@@ -789,6 +823,7 @@ async fn fetch_one(
     row: &PendingRow,
     selection: FetchSelection,
     downloads: &mut DownloadStats,
+    mut on_image_progress: Option<&mut P>,
 ) -> std::result::Result<FetchOneResult, FetchOneError> {
     let archived_only = selection.archived_only();
     // If partial and HTML already exists on disk, reuse saved HTML and retry only missing images!
@@ -956,8 +991,12 @@ async fn fetch_one(
                 }
             }
 
+            let total_imgs = missing_groups.len() as u64;
+            if let Some(cb) = on_image_progress.as_deref_mut() {
+                cb(0, total_imgs);
+            }
             let mut missing_any = false;
-            for (base_url, raw_urls) in missing_groups {
+            for (idx, (base_url, raw_urls)) in missing_groups.into_iter().enumerate() {
                 match http
                     .fetch(
                         RequestKind::Image,
@@ -985,6 +1024,9 @@ async fn fetch_one(
                         break;
                     }
                     _ => missing_any = true,
+                }
+                if let Some(cb) = on_image_progress.as_deref_mut() {
+                    cb((idx + 1) as u64, total_imgs);
                 }
             }
 

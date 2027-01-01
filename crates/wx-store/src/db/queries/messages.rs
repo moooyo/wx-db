@@ -291,7 +291,7 @@ impl ArchiveDb {
                 .max(0) as usize
         };
 
-        // Disjunctive facets: room, sender, month, kind. Skipped when facets are disabled or
+        // Disjunctive facets: room, sender, month, day, kind. Skipped when facets are disabled or
         // paginating via cursor.
         let mut facets = crate::search::StructuredFacets::default();
         if !q.skip_facets && !is_cursor_page {
@@ -335,19 +335,29 @@ impl ArchiveDb {
                 }
             }
             {
-                let (mc, mb) = build_where(Some("month"));
+                let (mc, mut mb) = build_where(Some("month"));
                 let w = if mc.is_empty() {
                     "1=1".to_string()
                 } else {
                     mc.join(" AND ")
                 };
+                let tz_secs = i64::from(q.tz_offset_mins.clamp(-840, 840)) * 60;
+                mb.push(rusqlite::types::Value::Integer(tz_secs));
+                let tz_idx = mb.len();
                 let mut stmt = self.conn.prepare(&format!(
-                    "SELECT strftime('%Y-%m', m.sent_ts, 'unixepoch') AS ym, COUNT(*) FROM messages m WHERE {w} GROUP BY ym"
+                    "SELECT strftime('%Y-%m-%d', m.sent_ts + ?{tz_idx}, 'unixepoch') AS ymd, COUNT(*)
+                     FROM messages m
+                     WHERE {w}
+                     GROUP BY ymd"
                 ))?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(mb.iter()))?;
                 while let Some(r) = rows.next()? {
-                    if let Ok(Some(ym)) = r.get::<_, Option<String>>(0) {
-                        facets.month.insert(ym, r.get::<_, i64>(1)?.max(0) as usize);
+                    if let Ok(Some(ymd)) = r.get::<_, Option<String>>(0) {
+                        let cnt = r.get::<_, i64>(1)?.max(0) as usize;
+                        if cnt > 0 && ymd.len() >= 7 && ymd.is_ascii() {
+                            *facets.month.entry(ymd[..7].to_string()).or_default() += cnt;
+                            facets.day.insert(ymd, cnt);
+                        }
                     }
                 }
             }

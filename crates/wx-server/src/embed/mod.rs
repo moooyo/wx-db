@@ -29,6 +29,19 @@ const BATCH_EMBED_TIMEOUT: Duration = Duration::from_secs(120);
 const QUERY_CACHE_CAP: usize = 128;
 const RRF_K: f32 = 60.0;
 
+/// Typed error returned when the configured embedding HTTP endpoint is unreachable
+/// (HTTP 502/503/504 gateway/service unavailability responses).
+#[derive(Debug, Clone)]
+pub struct EmbedUnreachableError(pub String);
+
+impl std::fmt::Display for EmbedUnreachableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EmbedUnreachableError {}
+
 /// Runtime configuration for semantic query & background embedding.
 #[derive(Debug, Clone)]
 pub struct EmbedConfig {
@@ -255,12 +268,16 @@ impl EmbedClient {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            bail!(
+            let msg = format!(
                 "embedding endpoint {} returned HTTP {}: {}",
                 self.config.endpoint,
                 status.as_u16(),
                 body.chars().take(240).collect::<String>()
             );
+            if matches!(status.as_u16(), 502 | 503 | 504) {
+                return Err(anyhow::Error::new(EmbedUnreachableError(msg)));
+            }
+            bail!("{msg}");
         }
         let mut parsed: OpenAiEmbedResponse = resp
             .json()
@@ -317,6 +334,16 @@ pub struct EmbedReport {
 
 /// Runs lock-free (wrt `write.lock`) incremental semantic embedding into `views/vector/`.
 pub async fn run_embed_incremental(root: &Path, opts: &EmbedRunOptions) -> Result<EmbedReport> {
+    run_embed_incremental_with_progress(root, opts, |_, _| {}).await
+}
+
+/// Runs lock-free incremental semantic embedding while reporting `(done, total)` chunk progress
+/// whenever `opts.limit > 0`. When `opts.limit == 0` (unlimited), progress is left indeterminate.
+pub async fn run_embed_incremental_with_progress<P: FnMut(u64, u64)>(
+    root: &Path,
+    opts: &EmbedRunOptions,
+    mut on_progress: P,
+) -> Result<EmbedReport> {
     let client = EmbedClient::new(opts.config.clone())?;
     let db = ArchiveDb::open_readonly(root)?;
     let archive_uid = db.meta().archive_uid.clone();
@@ -370,6 +397,10 @@ pub async fn run_embed_incremental(root: &Path, opts: &EmbedRunOptions) -> Resul
             break;
         }
 
+        if opts.limit > 0 && batches_flushed == 0 {
+            on_progress(0, opts.limit as u64);
+        }
+
         let mut pairs: Vec<(ChunkMeta, Vec<f32>)> = Vec::with_capacity(pending.chunks.len());
         for slice in pending.chunks.chunks(batch_size) {
             let texts: Vec<String> = slice.iter().map(|c| c.text.clone()).collect();
@@ -383,6 +414,9 @@ pub async fn run_embed_incremental(root: &Path, opts: &EmbedRunOptions) -> Resul
         let written = writer.append_batch_and_commit(&pairs)?;
         embedded_chunks += written;
         batches_flushed += 1;
+        if opts.limit > 0 {
+            on_progress(embedded_chunks as u64, opts.limit as u64);
+        }
 
         if !pending.has_more {
             has_more = false;

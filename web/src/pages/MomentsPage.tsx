@@ -969,10 +969,18 @@ export function MomentsPage({
                     const media = parseJsonSafe<MomentMediaItem[]>(m.media_json, []).filter(
                       (it) => it.blob_sha256 || it.thumb_sha256
                     );
-                    const hasLink = Boolean(m.link_title || m.link_url);
+                    const hasLink = Boolean(m.link_title || m.link_url || m.article_id != null);
                     const isLinkCoverOnly =
                       hasLink && media.length === 1 && media[0].kind !== 'video';
                     const displayMedia = isLinkCoverOnly ? [] : media;
+                    const linkCoverSha =
+                      m.cover_sha256 ||
+                      (isLinkCoverOnly
+                        ? media[0].thumb_sha256 || media[0].blob_sha256 || null
+                        : null);
+                    const linkLabel =
+                      m.link_title || m.link_url || (m.article_id != null ? '未命名文章' : '');
+                    const articleId = m.article_id;
                     const one = displayMedia.length === 1;
                     const gridCls =
                       displayMedia.length === 1
@@ -986,6 +994,19 @@ export function MomentsPage({
                     const comments = m.comments_resolved || [];
                     const hasSoc = likes.length > 0 || comments.length > 0;
                     const safeLink = safeHttpUrl(m.link_url);
+                    const linkInner = hasLink ? (
+                      <>
+                        {linkCoverSha && (
+                          <img
+                            className="thumb"
+                            src={blobUrl(linkCoverSha, { thumb: 240 })}
+                            alt=""
+                            loading="lazy"
+                          />
+                        )}
+                        <span className="t2">{linkLabel}</span>
+                      </>
+                    ) : null;
 
                     const openProf = (e: { currentTarget: EventTarget & Element }) => {
                       setLoadedProfile((prevProf) =>
@@ -1151,7 +1172,15 @@ export function MomentsPage({
                             )}
 
                             {hasLink &&
-                              (safeLink ? (
+                              (articleId != null ? (
+                                <button
+                                  type="button"
+                                  className="lkc"
+                                  onClick={() => navigate(`/articles/${articleId}`)}
+                                >
+                                  {linkInner}
+                                </button>
+                              ) : safeLink ? (
                                 <button
                                   type="button"
                                   className="lkc"
@@ -1159,11 +1188,11 @@ export function MomentsPage({
                                     window.open(safeLink, '_blank', 'noopener,noreferrer');
                                   }}
                                 >
-                                  <span className="t2">{m.link_title || m.link_url}</span>
+                                  {linkInner}
                                 </button>
                               ) : (
                                 <div className="lkc" style={{ cursor: 'default' }}>
-                                  <span className="t2">{m.link_title || m.link_url}</span>
+                                  {linkInner}
                                 </div>
                               ))}
 

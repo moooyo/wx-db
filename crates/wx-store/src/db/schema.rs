@@ -224,6 +224,7 @@ CREATE INDEX idx_articles_state_sort_ts ON articles (capture_state, COALESCE(pub
 CREATE INDEX idx_articles_pub_sort_ts ON articles (publisher_id, COALESCE(published_ts, updated_ms / 1000) DESC, id DESC);
 CREATE INDEX idx_articles_capture_pub ON articles (capture_state, published_ts DESC, id DESC)
     WHERE published_ts IS NOT NULL;
+CREATE INDEX idx_articles_canonical_url ON articles (canonical_url);
 
 CREATE TABLE article_assets (
     article_id  INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
@@ -412,6 +413,7 @@ CREATE TABLE maintenance_jobs (
     last_started_ms  INTEGER,
     last_finished_ms INTEGER,
     last_error       TEXT,
+    last_error_code  TEXT,
     run_count        INTEGER NOT NULL DEFAULT 0,
     updated_ms       INTEGER NOT NULL
 ) STRICT;
@@ -520,6 +522,22 @@ pub(super) fn ensure_extensions(conn: &mut Connection) -> Result<()> {
                  WHERE published_ts IS NOT NULL;",
         )?;
         tx.pragma_update(None, "user_version", 15)?;
+        tx.commit()?;
+    }
+    if cur_ver < 16 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let has_last_error_code: bool = tx
+            .prepare("PRAGMA table_info(maintenance_jobs)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "last_error_code");
+        if !has_last_error_code {
+            tx.execute_batch("ALTER TABLE maintenance_jobs ADD COLUMN last_error_code TEXT;")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_articles_canonical_url ON articles (canonical_url);",
+        )?;
+        tx.pragma_update(None, "user_version", 16)?;
         tx.commit()?;
     }
     Ok(())

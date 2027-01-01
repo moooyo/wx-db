@@ -388,6 +388,7 @@ pub struct EmoticonRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct SolitaireRow {
     pub sid: String,
     pub room_id: Option<String>,
@@ -397,6 +398,8 @@ pub struct SolitaireRow {
     pub footer: Option<String>,
     pub content: String,
     pub active_ts: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +519,10 @@ pub struct MomentRow {
     pub comments_json: Option<String>,
     pub note: Option<String>,
     pub tags_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -596,6 +603,7 @@ pub struct MaintenanceJobRow {
     pub last_started_ms: Option<i64>,
     pub last_finished_ms: Option<i64>,
     pub last_error: Option<String>,
+    pub last_error_code: Option<String>,
     pub run_count: i64,
 }
 

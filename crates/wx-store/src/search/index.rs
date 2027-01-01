@@ -71,11 +71,39 @@ pub(crate) fn pending_message_count(db: &ArchiveDb) -> Result<i64> {
     )?)
 }
 
+/// Error returned when another index rebuild already holds the exclusive rebuild lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebuildBusyError;
+
+impl std::fmt::Display for RebuildBusyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another index rebuild is running")
+    }
+}
+
+impl std::error::Error for RebuildBusyError {}
+
 /// Publish pending messages and combine only tiny segments (caller holds `write.lock`).
 pub fn sync_dirty(db: &ArchiveDb) -> Result<usize> {
+    sync_dirty_with_progress(db, |_, _| {})
+}
+
+/// Publish pending messages while reporting incremental `(done, total)` progress (caller holds `write.lock`).
+pub fn sync_dirty_with_progress<F: FnMut(u64, u64)>(
+    db: &ArchiveDb,
+    mut on_progress: F,
+) -> Result<usize> {
     let dir = ensure_index_dir(db.paths(), &db.meta().archive_uid)?;
     let rebuild_through = live_rebuild_through(db)?;
-    sync_pending_into_dir(db, &dir, None, rebuild_through)
+    let total = pending_message_count(db)?.max(0) as u64;
+    on_progress(0, total);
+    let processed = sync_pending_into_dir(db, &dir, None, rebuild_through, |done| {
+        on_progress(done.min(total), total);
+    })?;
+    if total > 0 {
+        on_progress(total, total);
+    }
+    Ok(processed)
 }
 
 /// Run one full compaction pass over the active message index without rewriting base segments.
@@ -88,11 +116,12 @@ pub fn compact_message_index(db: &ArchiveDb) -> Result<usize> {
 
 /// A live flush acknowledges each durable commit. A staged rebuild instead reconciles both
 /// pending and already acknowledged mutations and leaves the queues intact until publication.
-fn sync_pending_into_dir(
+fn sync_pending_into_dir<F: FnMut(u64)>(
     db: &ArchiveDb,
     dir: &Path,
     replay_after: Option<i64>,
     rebuild_through: Option<i64>,
+    mut on_chunk_done: F,
 ) -> Result<usize> {
     let mut total_processed = 0;
     let mut after = 0i64;
@@ -211,6 +240,7 @@ fn sync_pending_into_dir(
         }
         after = last_id;
         total_processed += ids.len();
+        on_chunk_done(total_processed as u64);
     }
     if replay_after.is_none() && first_id.is_some_and(|first| after < first) {
         // Every remaining append was removed before it could be indexed.
@@ -222,8 +252,17 @@ fn sync_pending_into_dir(
 
 /// Full offline rebuild of Tantivy and SQLite FTS5 while the caller owns the archive writer.
 pub fn rebuild(db: &ArchiveDb) -> Result<RebuildReport> {
+    rebuild_with_progress(db, |_, _| {})
+}
+
+/// Full offline rebuild of Tantivy and SQLite FTS5 reporting `(done, total)` message progress.
+pub fn rebuild_with_progress<F: FnMut(u64, u64)>(
+    db: &ArchiveDb,
+    on_progress: F,
+) -> Result<RebuildReport> {
     let (staging, _lease) = new_rebuild_directory(db.paths())?;
-    let messages_indexed = build_staging_from_db(db, staging.path(), i64::MAX)?;
+    let messages_indexed =
+        build_staging_from_db_with_progress(db, staging.path(), i64::MAX, on_progress)?;
     publish_rebuild(db, staging, messages_indexed)
 }
 
@@ -261,8 +300,16 @@ pub fn rebuild_begin(db: &ArchiveDb) -> Result<RebuildSession> {
 impl RebuildSession {
     /// Scan in short read-only chunks without holding `write.lock` or pinning the WAL.
     pub fn stage(self) -> Result<StagedRebuild> {
+        self.stage_with_progress(|_, _| {})
+    }
+
+    /// Scan in short read-only chunks while reporting `(done, total)` message progress.
+    pub fn stage_with_progress<F: FnMut(u64, u64)>(
+        self,
+        on_progress: F,
+    ) -> Result<StagedRebuild> {
         let ro = ArchiveDb::open_readonly(&self.root)?;
-        build_staging_from_db(&ro, self.staging.path(), self.through)?;
+        build_staging_from_db_with_progress(&ro, self.staging.path(), self.through, on_progress)?;
         Ok(StagedRebuild(self))
     }
 }
@@ -284,7 +331,7 @@ pub fn rebuild_finalize_commit(db: &ArchiveDb, staged: StagedRebuild) -> Result<
         [],
         |r| r.get(0),
     )?;
-    sync_pending_into_dir(db, staging.path(), Some(replay_after), None)?;
+    sync_pending_into_dir(db, staging.path(), Some(replay_after), None, |_| {})?;
     let messages_indexed =
         LexicalReadOnly::open(&staging.path().join("messages"), &db.meta().archive_uid)?.num_docs();
     publish_rebuild(db, staging, messages_indexed)
@@ -300,7 +347,7 @@ pub fn rebuild_lock_free(root: &Path) -> Result<RebuildReport> {
 fn new_rebuild_directory(paths: &ArchivePaths) -> Result<(TempDir, File)> {
     let views = paths.views_dir();
     fs::create_dir_all(&views)?;
-    let lease = try_rebuild_lease(&views)?.context("another index rebuild is running")?;
+    let lease = try_rebuild_lease(&views)?.ok_or(RebuildBusyError)?;
     // Reclaim space before building: drop any retained previous generation or abandoned staging dir.
     prune_inactive_generations(paths, None)?;
     let staging = tempfile::Builder::new()
@@ -379,7 +426,22 @@ fn clear_rebuild_tracking(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn build_staging_from_db(db: &ArchiveDb, staging: &Path, through: i64) -> Result<u64> {
+fn build_staging_from_db_with_progress<F: FnMut(u64, u64)>(
+    db: &ArchiveDb,
+    staging: &Path,
+    through: i64,
+    mut on_progress: F,
+) -> Result<u64> {
+    let total_msgs = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE id > 0 AND id <= ?1",
+            [through],
+            |r| r.get::<_, i64>(0),
+        )?
+        .max(0) as u64;
+    on_progress(0, total_msgs);
+
     let epoch = &db.meta().archive_uid;
     fs::create_dir_all(staging.join("messages"))?;
 
@@ -407,6 +469,7 @@ fn build_staging_from_db(db: &ArchiveDb, staging: &Path, through: i64) -> Result
         if !chunk_docs.is_empty() {
             msg_idx.add_fresh_docs(&chunk_docs)?;
             expected_msgs += chunk_docs.len() as u64;
+            on_progress(expected_msgs.min(total_msgs), total_msgs);
             if expected_msgs % 500_000 < INDEX_CHUNK_SIZE as u64 {
                 eprintln!("[rebuild] messages streamed: {expected_msgs}");
             }
@@ -415,6 +478,7 @@ fn build_staging_from_db(db: &ArchiveDb, staging: &Path, through: i64) -> Result
     if expected_msgs > 0 {
         msg_idx.commit_fresh(1)?;
     }
+    on_progress(total_msgs, total_msgs);
     let messages_indexed = msg_idx.num_docs();
     ensure!(
         messages_indexed == expected_msgs,
