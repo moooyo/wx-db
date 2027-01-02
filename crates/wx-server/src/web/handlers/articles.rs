@@ -1,6 +1,8 @@
 //! Article search, offline article rendering, refetch queueing, and MHTML import.
 use super::super::*;
 
+const MAX_SEARCH_LIMIT: usize = 200;
+
 #[derive(Deserialize)]
 pub(in crate::web) struct ArticleSearchParams {
     q: Option<String>,
@@ -40,7 +42,7 @@ pub(in crate::web) async fn api_article_search(
     run_read(st, move |st, db| {
         let tag_filter = p.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         if text.trim().is_empty() {
-            let lim = p.limit.unwrap_or(200).clamp(1, 500) as i64;
+            let lim = p.limit.unwrap_or(MAX_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT) as i64;
             let state_filter = p
                 .state
                 .as_deref()
@@ -237,7 +239,10 @@ pub(in crate::web) async fn api_article_search(
             after: p.after,
             before: p.before,
             cursor: p.cursor,
-            limit: p.limit.unwrap_or(20),
+            limit: match p.limit {
+                None | Some(0) => 20,
+                Some(n) => n.min(MAX_SEARCH_LIMIT),
+            },
             relevance,
             mode,
             tz_offset_mins: 0,

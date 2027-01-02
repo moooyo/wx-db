@@ -127,6 +127,8 @@ pub fn build_allowlisted_client(
     });
     let mut builder = Client::builder()
         .redirect(redirect)
+        .retry(reqwest::retry::never())
+        .no_proxy()
         .user_agent(user_agent);
     if let Some(t) = default_timeout {
         builder = builder.timeout(t);
@@ -265,5 +267,17 @@ mod tests {
             true
         )
         .is_ok());
+    }
+
+    #[test]
+    fn build_allowlisted_client_succeeds_with_no_proxy() {
+        let client = build_allowlisted_client(
+            vec!["mmbiz.qpic.cn".to_string()],
+            false,
+            3,
+            "wx-db-test",
+            Some(Duration::from_secs(5)),
+        );
+        assert!(client.is_ok());
     }
 }

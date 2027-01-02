@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -36,14 +36,13 @@ fn confirmed_shard_dirs() -> &'static Mutex<HashSet<PathBuf>> {
 
 pub use wx_protocol::wire::{sha256_bytes, validate_sha256};
 
-/// Compute lowercase hex SHA-256 and byte length of a file by streaming.
-pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
-    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+/// Compute lowercase hex SHA-256 and byte length by streaming from `r`.
+fn sha256_reader(r: &mut impl Read) -> Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
-        let n = f.read(&mut buf)?;
+        let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -51,6 +50,68 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
         total += n as u64;
     }
     Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Stream `src` into `dst` while computing the SHA-256 digest and byte length of the copied bytes.
+fn copy_and_hash(src: &mut impl Read, dst: &mut impl Write) -> Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Create `dir` (and any missing parents) and restrict `dir` to owner-only (`0o700`) on Unix.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Create a private temporary file in `dir` restricted to `0o600` on Unix.
+fn create_private_tempfile_in(dir: &Path) -> Result<tempfile::NamedTempFile> {
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(tmp)
+}
+
+/// Unlink a symlink without following it or touching its target (handles Windows dir symlinks too).
+fn unlink_symlink(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(e) => {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                fs::remove_dir(path)
+            } else {
+                Err(e)
+            }
+        }
+        #[cfg(not(windows))]
+        Err(e) => Err(e),
+    }
+}
+
+/// Compute lowercase hex SHA-256 and byte length of a file by streaming.
+pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    sha256_reader(&mut f)
 }
 
 /// Canonical path for an immutable blob under `objects/<xx>/<sha256>`.
@@ -116,8 +177,8 @@ impl BatchSyncTracker {
                 None
             } else {
                 let parent = dst.parent().expect("shard dir");
-                fs::create_dir_all(parent)?;
-                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                ensure_private_dir(parent)?;
+                let mut tmp = create_private_tempfile_in(parent)?;
                 tmp.write_all(bytes)?;
                 Some(tmp.into_temp_path())
             };
@@ -232,16 +293,26 @@ pub fn sync_object_files(paths: &ArchivePaths, files: &[PathBuf]) -> Result<()> 
 }
 
 /// Stream a local file into `objects/<xx>/<sha256>` atomically.
-/// Hashes `src` first so already-archived files are not copied again.
+/// Opens `src` once, hashes first so already-archived files are not copied again,
+/// and re-verifies the SHA-256 of the exact copied byte stream prior to publication.
 pub fn put_file(paths: &ArchivePaths, src: &Path) -> Result<(String, u64)> {
-    let (hash, total) = sha256_file(src)
+    let mut f =
+        File::open(src).with_context(|| format!("failed to open source {}", src.display()))?;
+    let (hash, total) = sha256_reader(&mut f)
         .with_context(|| format!("failed to hash source {}", src.display()))?;
     let dst = object_path(paths, &hash)?;
     if !dst.try_exists()? {
         let parent = dst.parent().expect("shard dir");
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        io::copy(&mut File::open(src)?, &mut tmp)?;
+        ensure_private_dir(parent)?;
+        let mut tmp = create_private_tempfile_in(parent)?;
+        f.seek(SeekFrom::Start(0))?;
+        let (copied_hash, copied_total) = copy_and_hash(&mut f, &mut tmp)?;
+        ensure!(
+            copied_hash == hash && copied_total == total,
+            "source file {} changed while copying (expected {hash}/{total}B, got {copied_hash}/{copied_total}B)",
+            src.display()
+        );
+        tmp.flush()?;
         publish_verified_blob_temp(paths, &hash, tmp.into_temp_path())?;
     } else {
         sync_object_files(paths, &[dst])?;
@@ -270,18 +341,46 @@ pub fn publish_verified_blob_temp(
 }
 
 fn take_private(src: &Path, dst: &Path) -> Result<tempfile::TempPath> {
+    let src_meta =
+        fs::symlink_metadata(src).with_context(|| format!("failed to inspect {}", src.display()))?;
+    ensure!(
+        src_meta.file_type().is_file(),
+        "refusing to take non-regular file {}",
+        src.display()
+    );
     let parent = dst.parent().expect("shard dir");
-    fs::create_dir_all(parent)?;
-    let private = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    ensure_private_dir(parent)?;
+    let private = create_private_tempfile_in(parent)?.into_temp_path();
     fs::rename(src, &private)?;
+    // Re-verify after moving into the private shard directory in case `src` was raced with a symlink.
+    let private_meta = fs::symlink_metadata(&private)?;
+    if !private_meta.file_type().is_file() {
+        if private_meta.file_type().is_symlink() {
+            let _ = unlink_symlink(&private);
+        }
+        bail!(
+            "refusing to stage non-regular file moved from {}",
+            src.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
+    }
     Ok(private)
 }
 
 fn publish_noclobber(tmp: tempfile::TempPath, dst: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(&tmp)?;
+    ensure!(
+        meta.file_type().is_file(),
+        "refusing to publish non-regular staged object"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400))?;
     }
     match tmp.persist_noclobber(dst) {
         Ok(()) => Ok(false),
@@ -301,7 +400,7 @@ fn has_incoming_hex_shards(incoming_root: &Path) -> bool {
         if let Some(s) = name.to_str() {
             if s.len() == 2
                 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && ent.path().is_dir()
+                && ent.file_type().is_ok_and(|ft| ft.is_dir())
             {
                 return true;
             }
@@ -347,8 +446,12 @@ pub fn install_batch_from_incoming(
                 Ok(meta) => {
                     if has_incoming_root {
                         let src = incoming_path(paths, sha)?;
-                        if src.exists() {
-                            let _ = fs::remove_file(&src);
+                        if let Ok(src_meta) = fs::symlink_metadata(&src) {
+                            if src_meta.file_type().is_symlink() {
+                                let _ = unlink_symlink(&src);
+                            } else if src_meta.file_type().is_file() {
+                                let _ = fs::remove_file(&src);
+                            }
                         }
                     }
                     local_present.push((sha.clone(), meta.len()));
@@ -364,21 +467,35 @@ pub fn install_batch_from_incoming(
                 continue;
             }
             let src = incoming_path(paths, sha)?;
-            if !src.exists() {
-                continue;
+            let src_meta = match fs::symlink_metadata(&src) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !src_meta.file_type().is_file() {
+                if src_meta.file_type().is_symlink() {
+                    let _ = unlink_symlink(&src);
+                }
+                bail!(
+                    "incoming blob {} is not a regular file (refusing symlink or special file)",
+                    sha
+                );
             }
-            let (actual, len) = sha256_file(&src)?;
+            // Move into a private temp path inside objects/<xx>/ BEFORE hashing to eliminate
+            // hash-before-take TOCTOU and external chmod via symlink.
+            let private = take_private(&src, &dst)
+                .with_context(|| format!("failed to stage {sha} into objects/"))?;
+            let (actual, len) = sha256_file(&private)?;
             if actual != *sha {
-                // Remove corrupt landing file so `rsync --size-only` re-uploads on retry
-                // instead of deadlocking forever on a same-size corrupted file.
-                let _ = fs::remove_file(&src);
+                // Dropping `private` removes the corrupt temp file while `src` has already been
+                // moved out of `incoming/`, so `rsync --size-only` re-uploads cleanly on retry.
                 bail!(
                     "incoming blob {} failed SHA-256 check (got {})",
                     sha,
                     actual
                 );
             }
-            let existed = publish_noclobber(take_private(&src, &dst)?, &dst)
+            let existed = publish_noclobber(private, &dst)
                 .with_context(|| format!("failed to install {sha} into objects/"))?;
             installed += usize::from(!existed);
             unconfirmed.push(dst);
@@ -477,9 +594,14 @@ pub fn remove_object_and_derivatives(paths: &ArchivePaths, sha256: &str) -> Resu
 }
 
 /// Sweep unreferenced orphan files in `incoming/` older than `max_age` (skipping `.rsync-partial`).
+/// Never follows symlinks: unexpected symlinks inside `incoming/` are unlinked directly without
+/// recursing into or touching targets outside `incoming/`.
 pub fn sweep_stale_incoming(paths: &ArchivePaths, max_age: Duration) -> Result<usize> {
     let root = paths.incoming_dir();
-    if !root.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(&root) else {
+        return Ok(0);
+    };
+    if !root_meta.file_type().is_dir() {
         return Ok(0);
     }
     let now = SystemTime::now();
@@ -491,18 +613,36 @@ pub fn sweep_stale_incoming(paths: &ArchivePaths, max_age: Duration) -> Result<u
             continue;
         }
         let p = entry.path();
-        if p.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            if unlink_symlink(&p).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        if ft.is_dir() {
             for sub in fs::read_dir(&p)? {
                 let sub = sub?;
                 let sp = sub.path();
-                if sp.is_file() {
-                    if let Ok(meta) = fs::metadata(&sp) {
-                        if let Ok(modified) = meta.modified() {
-                            if now.duration_since(modified).unwrap_or_default() > max_age
-                                && fs::remove_file(&sp).is_ok()
-                            {
-                                removed += 1;
-                            }
+                let Ok(sub_meta) = fs::symlink_metadata(&sp) else {
+                    continue;
+                };
+                let sub_ft = sub_meta.file_type();
+                if sub_ft.is_symlink() {
+                    if unlink_symlink(&sp).is_ok() {
+                        removed += 1;
+                    }
+                    continue;
+                }
+                if sub_ft.is_file() {
+                    if let Ok(modified) = sub_meta.modified() {
+                        if now.duration_since(modified).unwrap_or_default() > max_age
+                            && fs::remove_file(&sp).is_ok()
+                        {
+                            removed += 1;
                         }
                     }
                 }
@@ -688,7 +828,9 @@ pub struct RepairReport {
 /// The replacement's SHA-256 must match a registered `present` blob in `archive.db`.
 /// Any existing damaged file is parked under `suspect/` before atomic replacement.
 pub fn repair_blob(db: &ArchiveDb, replacement: &Path) -> Result<RepairReport> {
-    let (sha256, len) = sha256_file(replacement)?;
+    let mut src = File::open(replacement)
+        .with_context(|| format!("failed to open replacement {}", replacement.display()))?;
+    let (sha256, len) = sha256_reader(&mut src)?;
     let expected = db.blob_status_and_len(&sha256)?;
     let Some((status, expected_len)) = expected else {
         bail!("blob {sha256} is not registered in archive.db");
@@ -704,19 +846,30 @@ pub fn repair_blob(db: &ArchiveDb, replacement: &Path) -> Result<RepairReport> {
 
     let dst = object_path(db.paths(), &sha256)?;
     let parent = dst.parent().expect("shard dir");
-    fs::create_dir_all(parent)?;
+    ensure_private_dir(parent)?;
 
-    // Copy verified bytes into a sibling temp file first.
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut src = File::open(replacement)?;
-    io::copy(&mut src, &mut tmp)?;
+    // Copy and re-hash from the single open handle into a sibling private temp file.
+    let mut tmp = create_private_tempfile_in(parent)?;
+    src.seek(SeekFrom::Start(0))?;
+    let (copied_sha, copied_len) = copy_and_hash(&mut src, &mut tmp)?;
+    ensure!(
+        copied_sha == sha256 && copied_len == len,
+        "replacement file {} changed while copying (expected {sha256}/{len}B, got {copied_sha}/{copied_len}B)",
+        replacement.display()
+    );
+    tmp.flush()?;
     tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o400))?;
+    }
 
     // Park damaged existing file under suspect/ if present.
     let mut parked_suspect = None;
     if dst.exists() {
         let suspect_dir = db.paths().root().join("suspect");
-        fs::create_dir_all(&suspect_dir)?;
+        ensure_private_dir(&suspect_dir)?;
         let parked = suspect_dir.join(format!("{sha256}-{}", now_ms()));
         fs::rename(&dst, &parked)?;
         parked_suspect = Some(parked.display().to_string());
@@ -768,7 +921,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&dst)?.permissions().mode() & 0o777;
-            assert_eq!(mode, 0o444, "batch-published objects must be read-only 0o444");
+            assert_eq!(mode, 0o400, "batch-published objects must be owner read-only 0o400");
         }
         Ok(())
     }
@@ -1012,6 +1165,126 @@ mod tests {
         })?;
         assert_eq!(empty_rep.checked, 0);
         assert_eq!(empty_events.into_inner().unwrap(), vec![(0, 0)]);
+        Ok(())
+    }
+
+    /// Helper that creates a symlink in tests, returning `Ok(false)` on Windows when the process
+    /// lacks `SeCreateSymbolicLinkPrivilege` (Developer Mode disabled).
+    fn try_create_symlink(target: &Path, link: &Path, is_dir: bool) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            let _ = is_dir;
+            std::os::unix::fs::symlink(target, link)?;
+            Ok(true)
+        }
+        #[cfg(windows)]
+        {
+            let res = if is_dir {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            };
+            match res {
+                Ok(()) => Ok(true),
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(1314) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_stale_incoming_unlinks_symlinks_without_deleting_external_targets() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path().join("archive"));
+        let external_dir = tmp.path().join("external");
+        fs::create_dir_all(&external_dir)?;
+        let external_victim = external_dir.join("do-not-delete.txt");
+        fs::write(&external_victim, b"precious-external-data")?;
+        let external_file = tmp.path().join("external-file.txt");
+        fs::write(&external_file, b"precious-single-file")?;
+
+        let shard = paths.incoming_dir().join("aa");
+        fs::create_dir_all(&shard)?;
+
+        let dir_link = paths.incoming_dir().join("evil-dir-link");
+        if !try_create_symlink(&external_dir, &dir_link, true)? {
+            return Ok(());
+        }
+        let file_link = shard.join("evil-file-link");
+        assert!(try_create_symlink(&external_file, &file_link, false)?);
+
+        let removed = sweep_stale_incoming(&paths, Duration::ZERO)?;
+        assert_eq!(removed, 2, "both symlinks inside incoming/ should be unlinked");
+        assert!(
+            fs::symlink_metadata(&dir_link).is_err(),
+            "directory symlink must be unlinked"
+        );
+        assert!(
+            fs::symlink_metadata(&file_link).is_err(),
+            "file symlink must be unlinked"
+        );
+        assert!(
+            external_victim.exists(),
+            "files inside symlinked external directory must NOT be deleted"
+        );
+        assert!(
+            external_file.exists(),
+            "target of symlinked external file must NOT be deleted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn install_batch_rejects_incoming_symlink_without_chmod_or_install() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path().join("archive"));
+        fs::create_dir_all(paths.objects_dir())?;
+        fs::create_dir_all(paths.incoming_dir())?;
+
+        let payload = b"external-secret-payload";
+        let sha = sha256_bytes(payload);
+        let external_target = tmp.path().join("secret.txt");
+        fs::write(&external_target, payload)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&external_target, fs::Permissions::from_mode(0o640))?;
+        }
+
+        let inc_link = incoming_path(&paths, &sha)?;
+        fs::create_dir_all(inc_link.parent().unwrap())?;
+        if !try_create_symlink(&external_target, &inc_link, false)? {
+            return Ok(());
+        }
+
+        let res = install_batch_from_incoming(&paths, std::slice::from_ref(&sha), &HashSet::new());
+        assert!(
+            res.is_err(),
+            "incoming symlink must be rejected even when target matches SHA-256"
+        );
+        assert!(
+            fs::symlink_metadata(&inc_link).is_err(),
+            "rejected incoming symlink should be unlinked"
+        );
+        assert!(
+            !object_path(&paths, &sha)?.exists(),
+            "symlink must never be installed into objects/"
+        );
+        assert_eq!(fs::read(&external_target)?, payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&external_target)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o640,
+                "external symlink target permissions must remain untouched"
+            );
+        }
         Ok(())
     }
 }

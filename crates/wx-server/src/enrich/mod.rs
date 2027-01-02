@@ -78,6 +78,9 @@ struct WhisperOffsets {
 
 const COMMIT_BATCH_SIZE: usize = 64;
 const SEARCH_SYNC_BATCH_THRESHOLD: usize = 256;
+const MAX_ENRICH_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ENRICH_AUDIO_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FFMPEG_IMAGE_PIXELS: &str = "64000000";
 
 /// Typed error returned when the configured enrichment HTTP sidecar cannot be reached
 /// (transport connect/timeout/request failure or HTTP 502/503/504 after all retries).
@@ -542,6 +545,15 @@ async fn process_one_candidate(
         Ok(m) if m.is_file() => m,
         _ => return CandidateOutcome::Completed((sha, WorkerResult::MissingFile)),
     };
+    if meta.len() > MAX_ENRICH_MEDIA_BYTES {
+        return CandidateOutcome::Completed((
+            sha,
+            WorkerResult::DecodeErr(format!(
+                "err:blob-too-large:{} > {MAX_ENRICH_MEDIA_BYTES}",
+                meta.len()
+            )),
+        ));
+    }
     let mut head = [0u8; 16];
     let mut n = 0usize;
     while n < head.len() {
@@ -625,17 +637,27 @@ async fn process_one_candidate(
     // writes or blocking `std::fs::read` calls on Tokio worker threads.
     let payload: std::result::Result<Vec<u8>, String> = match fmt {
         DetectedFormat::Plain => {
-            let mut bytes = Vec::with_capacity((meta.len() as usize).max(n));
+            let cap = (meta.len() as usize).min(MAX_ENRICH_MEDIA_BYTES as usize);
+            let mut bytes = Vec::with_capacity(cap.max(n));
             bytes.extend_from_slice(&head[..n]);
-            match f.read_to_end(&mut bytes).await {
-                Ok(_) => Ok(bytes),
+            let remaining = MAX_ENRICH_MEDIA_BYTES.saturating_sub(n as u64);
+            match f
+                .take(remaining.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .await
+            {
+                Ok(_) if bytes.len() as u64 <= MAX_ENRICH_MEDIA_BYTES => Ok(bytes),
+                Ok(_) => Err(format!(
+                    "err:blob-too-large:{} > {MAX_ENRICH_MEDIA_BYTES}",
+                    bytes.len()
+                )),
                 Err(err) => Err(format!("err:read:{err}")),
             }
         }
         DetectedFormat::RawHevc | DetectedFormat::Heic => {
             drop(f);
             let cached = match cached_webp_derivative_path(&path) {
-                Some(cand) => tokio::fs::read(&cand).await.ok(),
+                Some(cand) => read_file_bounded_async(&cand, MAX_ENRICH_MEDIA_BYTES).await,
                 None => None,
             };
             if let Some(webp_bytes) = cached {
@@ -873,8 +895,31 @@ fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> 
     crate::media::decode_silk_to_pcm24k_scratch(src)
 }
 
+async fn read_file_bounded_async(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
 fn write_bytes_to_scratch_file(suffix: &str, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
+    ensure!(
+        bytes.len() as u64 <= crate::media::MAX_SCRATCH_OUTPUT_BYTES,
+        "scratch payload exceeds limit ({} > {} bytes)",
+        bytes.len(),
+        crate::media::MAX_SCRATCH_OUTPUT_BYTES
+    );
     let mut tmp = new_scratch_tempfile(suffix)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
@@ -912,14 +957,23 @@ fn resample_pcm24k_to_16k_mono(pcm24: &[u8]) -> Vec<u8> {
 
 fn decode_silk_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
     let pcm_tmp = decode_silk_to_pcm24k_scratch(src)?;
-    let pcm24 = fs::read(pcm_tmp.path()).context("failed to read decoded SILK 24kHz PCM")?;
+    let pcm_len = fs::metadata(pcm_tmp.path())?.len();
+    ensure!(
+        pcm_len <= crate::media::MAX_SCRATCH_OUTPUT_BYTES,
+        "decoded SILK 24kHz PCM exceeds limit ({pcm_len} > {} bytes)",
+        crate::media::MAX_SCRATCH_OUTPUT_BYTES
+    );
+    let pcm24 =
+        crate::media::read_file_bounded(pcm_tmp.path(), crate::media::MAX_SCRATCH_OUTPUT_BYTES)
+            .context("failed to read decoded SILK 24kHz PCM")?;
     ensure!(!pcm24.is_empty(), "silk-v3-decoder produced empty PCM audio");
     let pcm16 = resample_pcm24k_to_16k_mono(&pcm24);
     pcm16le_mono_to_wav(16_000, &pcm16)
 }
 
 fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
-    let raw = fs::read(src)?;
+    let raw = crate::media::read_file_bounded(src, MAX_ENRICH_AUDIO_INPUT_BYTES)
+        .context("failed to read OPUS_RAW_V1 input")?;
     let ogg_bytes = crate::media::remux_opus_raw_v1_to_ogg(&raw)?;
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -929,6 +983,8 @@ fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
         "ogg",
         "-i",
         "pipe:0",
+        "-t",
+        "600",
         "-ar",
         "16000",
         "-ac",
@@ -953,12 +1009,19 @@ fn decode_opus_raw_v1_to_wav16k_bytes(src: &Path) -> Result<Vec<u8>> {
 }
 
 fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
+    let src_len = fs::metadata(src)?.len();
+    ensure!(
+        src_len <= MAX_ENRICH_MEDIA_BYTES,
+        "image input exceeds limit ({src_len} > {MAX_ENRICH_MEDIA_BYTES} bytes)"
+    );
     if is_raw_hevc {
         if let Some(resliced) = crate::media::load_resliced_raw_hevc(src)? {
             let mut cmd = Command::new("ffmpeg");
             cmd.args([
                 "-loglevel",
                 "error",
+                "-max_pixels",
+                MAX_FFMPEG_IMAGE_PIXELS,
                 "-f",
                 "hevc",
                 "-i",
@@ -988,7 +1051,12 @@ fn decode_image_to_png_bytes(src: &Path, is_raw_hevc: bool) -> Result<Vec<u8>> {
         }
     }
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-loglevel", "error"]);
+    cmd.args([
+        "-loglevel",
+        "error",
+        "-max_pixels",
+        MAX_FFMPEG_IMAGE_PIXELS,
+    ]);
     if is_raw_hevc {
         cmd.args(["-f", "hevc"]);
     }

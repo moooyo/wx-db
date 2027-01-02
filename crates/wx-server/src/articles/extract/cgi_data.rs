@@ -8,14 +8,24 @@ use scraper::Html;
 
 use super::{
     body::{emit_figure_image, is_svg_image_url, simple_node},
-    check_url, collect_plain_text, normalize_inline, ImageRole, NodeKind, Scan, State, UrlVal,
-    MAX_IMAGES, MAX_OUTPUT_NODES, MAX_TEXT_BYTES,
+    check_url, collect_plain_text, normalize_inline, preflight, GapKind, ImageRole, NodeKind, Scan,
+    State, UrlVal, MAX_IMAGES, MAX_OUTPUT_NODES, MAX_TEXT_BYTES,
 };
 
 /// Upper bound on bytes scanned inside `window.cgiDataNew = { ... }`.
 const MAX_CGI_SCAN_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound on a single extracted JS string literal before unescaping.
 const MAX_JS_STRING_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound on newline-delimited lines scanned in `cgiDataNew` text bodies.
+const MAX_CGI_TEXT_LINES: usize = 8_192;
+/// Upper bound on total bytes fed to `Html::parse_fragment` across a `cgiDataNew` text body.
+const MAX_CGI_FRAGMENT_BYTES: usize = MAX_TEXT_BYTES;
+/// Per-line and cumulative pre-parse tag bounds for `cgiDataNew` HTML fragments.
+const MAX_FRAGMENT_TAGS: usize = 4_096;
+const MAX_FRAGMENT_TOTAL_TAGS: usize = 16_384;
+const MAX_FRAGMENT_NESTING: usize = 128;
+/// Upper bound on raw metadata field bytes decoded via HTML fragment parsing.
+const MAX_METADATA_DECODE_BYTES: usize = 8 * 1024;
 
 /// Detects WeChat's JS-rendered security verification shell (`mmbizwap:secitptpage/verify.html`),
 /// which ships an empty `<div class="weui-msg">` in static HTML and renders its challenge via JS.
@@ -155,23 +165,60 @@ pub(super) fn extract_cgi_data_new(
 
 fn emit_text_paragraphs(raw: &str, state: &mut State) -> usize {
     let mut count = 0usize;
-    for line in raw.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-        let cleaned = strip_inline_html(line);
-        let text = normalize_inline(&cleaned);
-        // Skip empty, NBSP-only, or zero-width-space-only separator lines common in WeChat posts.
-        if text
-            .chars()
-            .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
-        {
-            continue;
-        }
-        if state.push_node(simple_node(NodeKind::Paragraph, text)).is_some() {
-            count += 1;
-        } else {
-            break;
-        }
-        if state.nodes.len() >= MAX_OUTPUT_NODES || state.text_bytes >= MAX_TEXT_BYTES {
-            break;
+    let mut lines_seen = 0usize;
+    let mut fragment_bytes = 0usize;
+    let mut remaining_tags = MAX_FRAGMENT_TOTAL_TAGS;
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        for subline in line.split('\r') {
+            lines_seen += 1;
+            if lines_seen > MAX_CGI_TEXT_LINES {
+                state.mark_cap(GapKind::OutputNodeLimit, "cgiDataNew text line cap reached");
+                return count;
+            }
+            if subline.trim().is_empty() {
+                continue;
+            }
+            let cleaned = if !subline.contains('<') && !subline.contains('&') {
+                subline.to_string()
+            } else {
+                if fragment_bytes.saturating_add(subline.len()) > MAX_CGI_FRAGMENT_BYTES {
+                    state.mark_cap(GapKind::TextLimit, "cgiDataNew HTML fragment byte cap reached");
+                    return count;
+                }
+                let max_tags = remaining_tags.min(MAX_FRAGMENT_TAGS);
+                match strip_inline_html(subline, max_tags) {
+                    Some((stripped, tags_used)) => {
+                        remaining_tags = remaining_tags.saturating_sub(tags_used);
+                        fragment_bytes += subline.len();
+                        stripped
+                    }
+                    None => {
+                        state.mark_cap(
+                            GapKind::DepthLimit,
+                            "cgiDataNew HTML fragment exceeds pre-parse bounds",
+                        );
+                        return count;
+                    }
+                }
+            };
+            let text = normalize_inline(&cleaned);
+            // Skip empty, NBSP-only, or zero-width-space-only separator lines common in WeChat posts.
+            if text
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '\u{200b}' | '\u{feff}'))
+            {
+                continue;
+            }
+            if state.push_node(simple_node(NodeKind::Paragraph, text)).is_some() {
+                count += 1;
+            } else {
+                return count;
+            }
+            if state.nodes.len() >= MAX_OUTPUT_NODES || state.text_bytes >= MAX_TEXT_BYTES {
+                return count;
+            }
         }
     }
     count
@@ -179,21 +226,35 @@ fn emit_text_paragraphs(raw: &str, state: &mut State) -> usize {
 
 fn decode_metadata_field(raw: &str) -> String {
     let decoded = if raw.contains('&') {
-        let escaped = raw.replace('<', "&lt;");
-        let frag = Html::parse_fragment(&escaped);
-        collect_plain_text(*frag.root_element(), 4096).unwrap_or_default()
+        let end = floor_char_boundary(raw, raw.len().min(MAX_METADATA_DECODE_BYTES));
+        let capped = &raw[..end];
+        let escaped = capped.replace('<', "&lt;");
+        if preflight::check_html_bounds(
+            escaped.as_bytes(),
+            MAX_FRAGMENT_TAGS,
+            MAX_FRAGMENT_NESTING,
+        )
+        .is_ok()
+        {
+            let frag = Html::parse_fragment(&escaped);
+            collect_plain_text(*frag.root_element(), 4096).unwrap_or_default()
+        } else {
+            capped.to_string()
+        }
     } else {
         raw.to_string()
     };
     normalize_inline(&decoded)
 }
 
-fn strip_inline_html(line: &str) -> String {
+fn strip_inline_html(line: &str, max_tags: usize) -> Option<(String, usize)> {
     if !line.contains('<') && !line.contains('&') {
-        return line.to_string();
+        return Some((line.to_string(), 0));
     }
+    let tags = preflight::check_html_bounds(line.as_bytes(), max_tags, MAX_FRAGMENT_NESTING).ok()?;
     let frag = Html::parse_fragment(line);
-    collect_plain_text(*frag.root_element(), MAX_TEXT_BYTES).unwrap_or_default()
+    let plain = collect_plain_text(*frag.root_element(), MAX_TEXT_BYTES).unwrap_or_default();
+    Some((plain, tags))
 }
 
 fn find_cgi_data_new_object(html: &str) -> Option<&str> {
@@ -538,7 +599,7 @@ fn unescape_js_string(raw: &str) -> String {
                 i += 1;
             }
             b'x' if i + 2 < bytes.len() => {
-                if let Some(code) = parse_hex(&raw[i + 1..i + 3]) {
+                if let Some(code) = parse_hex_bytes(&bytes[i + 1..i + 3]) {
                     if let Some(ch) = char::from_u32(code) {
                         out.push(ch);
                         i += 3;
@@ -548,14 +609,14 @@ fn unescape_js_string(raw: &str) -> String {
                 out.push('\\');
             }
             b'u' if i + 4 < bytes.len() => {
-                if let Some(code) = parse_hex(&raw[i + 1..i + 5]) {
+                if let Some(code) = parse_hex_bytes(&bytes[i + 1..i + 5]) {
                     // Handle UTF-16 surrogate pairs (`😂`).
                     if (0xD800..=0xDBFF).contains(&code)
                         && i + 10 < bytes.len()
                         && bytes[i + 5] == b'\\'
                         && bytes[i + 6] == b'u'
                     {
-                        if let Some(low) = parse_hex(&raw[i + 7..i + 11]) {
+                        if let Some(low) = parse_hex_bytes(&bytes[i + 7..i + 11]) {
                             if (0xDC00..=0xDFFF).contains(&low) {
                                 let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
                                 if let Some(ch) = char::from_u32(cp) {
@@ -584,8 +645,18 @@ fn unescape_js_string(raw: &str) -> String {
     out
 }
 
-fn parse_hex(s: &str) -> Option<u32> {
-    u32::from_str_radix(s, 16).ok()
+fn parse_hex_bytes(bytes: &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {

@@ -793,6 +793,146 @@ fn tiny_decorative_wrappers_are_skipped_and_medium_icons_preserve_display_width(
     assert_eq!(doc.images[1].display_width_px, None);
 }
 
+#[test]
+fn wx_sec_001_repeated_unclosed_css_background_url_completes_quickly() {
+    use std::time::{Duration, Instant};
+
+    let unclosed = format!("background: {}", "url(".repeat(100_000));
+    let html_unclosed = wechat_page(
+        "",
+        &format!(
+            r#"<div id="js_content"><section style="{unclosed}"><p>Readable text.</p></section></div>"#
+        ),
+    );
+    let start = Instant::now();
+    let doc = extract(&html_unclosed).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "repeated unclosed url( scan took too long: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(doc.plain_text(), "Readable text.");
+
+    let trailing_close = format!("background: {})", "url(".repeat(100_000));
+    let html_trailing = wechat_page(
+        "",
+        &format!(
+            r#"<div id="js_content"><section style="{trailing_close}"><p>Still fast.</p></section></div>"#
+        ),
+    );
+    let start2 = Instant::now();
+    let doc2 = extract(&html_trailing).unwrap();
+    assert!(
+        start2.elapsed() < Duration::from_secs(2),
+        "repeated url( with trailing ')' scan took too long: {:?}",
+        start2.elapsed()
+    );
+    assert_eq!(doc2.plain_text(), "Still fast.");
+}
+
+#[test]
+fn wx_sec_002_abrupt_comments_and_unquoted_quotes_cannot_bypass_preflight() {
+    let deep = format!("{}{}", "<div>".repeat(1_200), "</div>".repeat(1_200));
+    for prefix in [
+        "<!-->",
+        "<!--->",
+        "<!-- --!>",
+        r#"<div ">"#,
+        r#"<div a=x">"#,
+        r#"<div=">"#,
+        r#"<script">"#,
+    ] {
+        let hostile = format!("{prefix}{deep}");
+        assert!(
+            extract(hostile.as_bytes()).is_err(),
+            "prefix {prefix:?} must not bypass preflight nesting bounds"
+        );
+    }
+
+    // Legitimate quoted attributes containing `>` must still parse normally.
+    let legit = wechat_page(
+        "",
+        r#"<div id="js_content" data-expr="a > b"><p>Quoted comparison works.</p></div>"#,
+    );
+    let doc = extract(&legit).unwrap();
+    assert_eq!(doc.plain_text(), "Quoted comparison works.");
+
+    // Deeply nested HTML inside `window.cgiDataNew` must be bounded before Html::parse_fragment.
+    let nested_frag = format!("{}{}", "<b><p>".repeat(300), "</p></b>".repeat(300));
+    let cgi_hostile = format!(
+        r#"<!DOCTYPE html>
+<html>
+<head><meta property="og:url" content="https://mp.weixin.qq.com/s/hostile-cgi" /></head>
+<body>
+  <script>
+    window.cgiDataNew = {{
+      title: 'Hostile Fragment',
+      item_show_type: '10' * 1,
+      content_noencode: 'Safe intro line.\x0a{nested_frag}'
+    }};
+  </script>
+</body>
+</html>"#
+    );
+    let cgi_doc = extract(cgi_hostile.as_bytes()).unwrap();
+    assert!(cgi_doc.hints.truncated_by_caps);
+    assert!(cgi_doc.gaps.iter().any(|g| g.kind == GapKind::DepthLimit));
+    assert_eq!(cgi_doc.plain_text(), "Safe intro line.");
+}
+
+#[test]
+fn wx_sec_005_multibyte_utf8_urls_and_js_escapes_do_not_panic() {
+    // Multibyte UTF-8 URLs where `len() - 4` lands inside a UTF-8 character must never panic.
+    let utf8_url_html = wechat_page(
+        "",
+        r#"<div id="js_content">
+             <p>Multibyte URL test.</p>
+             <img data-src="https://mmbiz.qpic.cn/中文" alt="UTF8 Photo">
+             <img data-src="https://mmbiz.qpic.cn/中文.SVG" alt="UTF8 SVG">
+             <section style="background-image: url('https://mmbiz.qpic.cn/中文')"></section>
+             <svg><image href="https://mmbiz.qpic.cn/中文"/></svg>
+           </div>"#,
+    );
+    let doc = extract(&utf8_url_html).unwrap();
+    assert_eq!(doc.kind, DocumentKind::RichText);
+    assert!(doc
+        .images
+        .iter()
+        .any(|im| im.url.as_deref() == Some("https://mmbiz.qpic.cn/中文")));
+    assert!(doc
+        .images
+        .iter()
+        .all(|im| im.url.as_deref() != Some("https://mmbiz.qpic.cn/中文.SVG")));
+
+    // Malformed `\x` / `\u` JS escapes followed by multibyte UTF-8 in `window.cgiDataNew`.
+    let cgi_utf8 = r#"<!DOCTYPE html>
+<html>
+<head><meta property="og:url" content="https://mp.weixin.qq.com/s/utf8-cgi" /></head>
+<body>
+  <script>
+    window.cgiDataNew = {
+      nick_name: '账号\x中',
+      title: '标题\x中\u12中\uD83D\u12中',
+      content_noencode: '正文\x中\u12中\uD83D\u12中\uD83D\uDE02',
+      item_show_type: '8' * 1,
+      picture_page_info_list: [
+        { cdn_url: 'https://mmbiz.qpic.cn/中文' },
+        { cdn_url: 'https://mmbiz.qpic.cn/图标.svg' }
+      ]
+    };
+  </script>
+</body>
+</html>"#;
+    let cdoc = extract(cgi_utf8.as_bytes()).unwrap();
+    assert_eq!(cdoc.kind, DocumentKind::Gallery);
+    assert_eq!(cdoc.images.len(), 1);
+    assert_eq!(
+        cdoc.images[0].url.as_deref(),
+        Some("https://mmbiz.qpic.cn/中文")
+    );
+    assert!(cdoc.plain_text().contains('😂'));
+}
+
 
 
 

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use rusqlite::params;
 
+use super::messages::MAX_SEARCH_LIMIT;
 use super::{
     can_try_smart_fallback, ArticleHit, ArticleSearchQuery, ArticleSearchResponse,
     MomentSearchQuery, MomentSearchResponse, SearchMode, Snippet, SQL_IN_CHUNK_SIZE,
@@ -252,7 +253,11 @@ pub(super) fn execute_article_search_fts(
     db: &ArchiveDb,
     q: &ArticleSearchQuery,
 ) -> Result<ArticleSearchResponse> {
-    let limit = if q.limit == 0 { 20 } else { q.limit };
+    let limit = if q.limit == 0 {
+        20
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    };
     let offset: usize = q
         .cursor
         .as_deref()
@@ -395,7 +400,7 @@ pub(super) fn execute_article_search_fts(
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let hits = hydrate_article_hits_batch(db, &hit_ids, &q.text, q.mode)?;
-    let next_offset = offset + hits.len();
+    let next_offset = offset.saturating_add(hits.len());
     let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
 
     Ok(ArticleSearchResponse {
@@ -609,7 +614,11 @@ pub(super) fn execute_moment_search_fts(
     db: &ArchiveDb,
     q: &MomentSearchQuery,
 ) -> Result<MomentSearchResponse> {
-    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let limit = if q.limit == 0 {
+        30
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    };
     let offset: usize = q
         .cursor
         .as_deref()
@@ -751,7 +760,7 @@ pub(super) fn execute_moment_search_fts(
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     db.hydrate_moment_articles(&mut hits)?;
-    let next_offset = offset + hits.len();
+    let next_offset = offset.saturating_add(hits.len());
     let next_cursor = (next_offset < total && !hits.is_empty()).then(|| next_offset.to_string());
 
     Ok(MomentSearchResponse {
@@ -777,4 +786,82 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fts_search_clamps_extreme_limit_preventing_negative_sqlite_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = ArchiveDb::init(dir.path(), "owner")?;
+
+        // Insert 205 articles and 205 moments so an unclamped `usize::MAX` (casting to -1 in SQLite)
+        // would return all 205 rows instead of capping at `MAX_SEARCH_LIMIT` (200).
+        let tx = db.conn().unchecked_transaction()?;
+        for i in 1..=205i64 {
+            tx.execute(
+                "INSERT INTO articles (canonical_key, canonical_url, publisher_id, title, body_text, published_ts, capture_state, updated_ms)
+                 VALUES (?1, ?2, 'pub1', ?3, ?4, ?5, 'complete', ?6)",
+                params![
+                    format!("art-{i}"),
+                    format!("https://mp.weixin.qq.com/s/art-{i}"),
+                    format!("Article {i}"),
+                    format!("ftsclampprobe article body {i}"),
+                    1_700_000_000 + i,
+                    (1_700_000_000 + i) * 1000
+                ],
+            )?;
+            let art_id = tx.last_insert_rowid();
+            let body = format!("Article {i}\nftsclampprobe article body {i}");
+            let (pair, unit) = crate::lexical::fts5_encode_passage(&body);
+            tx.execute(
+                "INSERT INTO articles_fts(rowid, body_pair, body_unit) VALUES (?1, ?2, ?3)",
+                params![art_id, pair, unit],
+            )?;
+
+            tx.execute(
+                "INSERT INTO moments (tid, author, posted_ts, text, raw_xml, updated_ms)
+                 VALUES (?1, 'alice', ?2, ?3, '<TimelineObject/>', ?4)",
+                params![
+                    format!("mom-{i}"),
+                    1_700_000_000 + i,
+                    format!("ftsclampprobe moment body {i}"),
+                    (1_700_000_000 + i) * 1000
+                ],
+            )?;
+            let mom_id = tx.last_insert_rowid();
+            let mtext = format!("ftsclampprobe moment body {i}");
+            let (mpair, munit) = crate::lexical::fts5_encode_passage(&mtext);
+            tx.execute(
+                "INSERT INTO moments_fts(rowid, body_pair, body_unit, comment_pair, comment_unit) VALUES (?1, ?2, ?3, '', '')",
+                params![mom_id, mpair, munit],
+            )?;
+        }
+        tx.commit()?;
+
+        let art_res = execute_article_search_fts(
+            &db,
+            &ArticleSearchQuery {
+                text: "ftsclampprobe".into(),
+                limit: usize::MAX,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(art_res.total, 205);
+        assert_eq!(art_res.hits.len(), MAX_SEARCH_LIMIT);
+
+        let mom_res = execute_moment_search_fts(
+            &db,
+            &MomentSearchQuery {
+                text: "ftsclampprobe".into(),
+                limit: usize::MAX,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(mom_res.total, 205);
+        assert_eq!(mom_res.hits.len(), MAX_SEARCH_LIMIT);
+        Ok(())
+    }
 }

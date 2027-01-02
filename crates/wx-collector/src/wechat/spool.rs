@@ -34,6 +34,7 @@ pub use wx_protocol::sync_wire::{
 };
 
 use crate::wechat::{
+    normalize::is_safe_single_path_component,
     progress::SyncProgressReporter,
     realtime::{RealtimeEvent, RealtimeEventKind},
     try_lock_deliver,
@@ -493,11 +494,11 @@ impl MemorySpool {
         if self.records.is_empty() && self.blobs.is_empty() {
             return Ok(());
         }
-        fs::create_dir_all(&self.cfg.spool_dir)?;
+        ensure_private_dir(&self.cfg.spool_dir)?;
         let outbox_dir = self.cfg.spool_dir.join("outbox");
         let staged_dir = self.cfg.spool_dir.join("staged");
-        fs::create_dir_all(&outbox_dir)?;
-        fs::create_dir_all(&staged_dir)?;
+        ensure_private_dir(&outbox_dir)?;
+        ensure_private_dir(&staged_dir)?;
 
         for (sha, bytes) in &self.blobs {
             stage_blob_atomic(&staged_dir, sha, bytes)?;
@@ -569,19 +570,292 @@ impl MemorySpool {
     }
 }
 
+#[cfg(unix)]
+fn current_euid() -> Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::OnceLock;
+
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+
+    // Fast path on Linux: parse effective UID from `/proc/self/status` with zero disk writes.
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(euid_str) = rest.split_whitespace().nth(1) {
+                    if let Ok(uid) = euid_str.parse::<u32>() {
+                        let _ = CACHED_UID.set(uid);
+                        return Ok(uid);
+                    }
+                }
+            }
+        }
+    }
+
+    // Portable POSIX fallback (macOS, BSD, or Linux without /proc): an anonymous unlinked
+    // temporary file is always created owned by the process effective UID.
+    let tmp = tempfile::tempfile()
+        .context("failed to determine current effective UID via anonymous tempfile")?;
+    let uid = tmp
+        .metadata()
+        .context("failed to inspect anonymous tempfile for current UID")?
+        .uid();
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
+}
+
+fn is_existing_owned_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let is_real_dir = !meta.file_type().is_symlink() && meta.file_type().is_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        is_real_dir && current_euid().is_ok_and(|expected_uid| meta.uid() == expected_uid)
+    }
+    #[cfg(not(unix))]
+    {
+        is_real_dir
+    }
+}
+
+/// Ensure `dir` exists as a private, non-symlink directory owned by the current user with
+/// mode `0o700` on Unix. Refuses symlinks and foreign-owned directories.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                if !parent.as_os_str().is_empty() && fs::symlink_metadata(parent).is_err() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create parent directory {}", parent.display())
+                    })?;
+                }
+            }
+            #[cfg(unix)]
+            let create_res = {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(dir)
+            };
+            #[cfg(not(unix))]
+            let create_res = fs::DirBuilder::new().create(dir);
+            match create_res {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to create private spool directory {}", dir.display())
+                    });
+                }
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("failed to inspect spool directory {}", dir.display())
+            });
+        }
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to inspect spool directory {}", dir.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "refusing to use symlinked spool directory: {}",
+        dir.display()
+    );
+    ensure!(
+        meta.file_type().is_dir(),
+        "spool path is not a directory: {}",
+        dir.display()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let expected_uid = current_euid()?;
+        ensure!(
+            meta.uid() == expected_uid,
+            "refusing to use spool directory {} owned by uid {} (expected {})",
+            dir.display(),
+            meta.uid(),
+            expected_uid
+        );
+        if (meta.mode() & 0o777) != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!("failed to set mode 0700 on spool directory {}", dir.display())
+            })?;
+        }
+        let after = fs::symlink_metadata(dir)
+            .with_context(|| format!("failed to re-verify spool directory {}", dir.display()))?;
+        ensure!(
+            !after.file_type().is_symlink()
+                && after.file_type().is_dir()
+                && after.uid() == expected_uid
+                && (after.mode() & 0o077) == 0,
+            "spool directory {} failed private 0700 ownership verification",
+            dir.display()
+        );
+    }
+
+    Ok(())
+}
+
+/// Verify an existing regular (non-symlink) file inside the spool is owned by the current user
+/// on Unix. Returns the verified `Metadata`.
+pub(crate) fn verify_private_file(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect spool file {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "refusing to access symlinked spool file: {}",
+        path.display()
+    );
+    ensure!(
+        meta.file_type().is_file(),
+        "spool path is not a regular file: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let expected_uid = current_euid()?;
+        ensure!(
+            meta.uid() == expected_uid,
+            "refusing to access spool file {} owned by uid {} (expected {})",
+            path.display(),
+            meta.uid(),
+            expected_uid
+        );
+    }
+    Ok(meta)
+}
+
+/// Enforce `0o600` (owner read/write only) on an open spool file handle on Unix.
+pub(crate) fn set_private_file_permissions(file: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .context("failed to set mode 0600 on spool file")?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+    Ok(())
+}
+
+fn non_empty_abs_env_path(key: &str) -> Option<PathBuf> {
+    let val = std::env::var_os(key)?;
+    if val.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(val);
+    p.is_absolute().then_some(p)
+}
+
+fn default_user_spool_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = non_empty_abs_env_path("HOME") {
+            return Some(home.join("Library/Application Support/wx-db/spool"));
+        }
+        if let Some(state) = non_empty_abs_env_path("XDG_STATE_HOME") {
+            return Some(state.join("wx-db/spool"));
+        }
+        if let Some(cache) = non_empty_abs_env_path("XDG_CACHE_HOME") {
+            return Some(cache.join("wx-db/spool"));
+        }
+        None
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(state) = non_empty_abs_env_path("XDG_STATE_HOME") {
+            return Some(state.join("wx-db/spool"));
+        }
+        if let Some(cache) = non_empty_abs_env_path("XDG_CACHE_HOME") {
+            return Some(cache.join("wx-db/spool"));
+        }
+        if let Some(home) = non_empty_abs_env_path("HOME") {
+            return Some(home.join(".local/state/wx-db/spool"));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(local_app_data) = non_empty_abs_env_path("LOCALAPPDATA") {
+            return Some(local_app_data.join("wx-db").join("spool"));
+        }
+        if let Some(profile) = non_empty_abs_env_path("USERPROFILE") {
+            return Some(profile.join(".wx-db").join("spool"));
+        }
+        if let Some(home) = non_empty_abs_env_path("HOME") {
+            return Some(home.join(".wx-db").join("spool"));
+        }
+        None
+    }
+}
+
+/// Resolve a private per-user default spool directory (never a predictable shared `/tmp/wx-db-spool`).
+///
+/// Prefers a per-user state/cache directory under `HOME` / `XDG_STATE_HOME` / `XDG_CACHE_HOME`
+/// (or `LOCALAPPDATA` / `USERPROFILE` on Windows), validating ownership and `0o700` permissions
+/// if it already exists. Falls back to an atomic private `0o700` `tempfile::TempDir` when no
+/// user home/state environment variable is available.
+pub(crate) fn resolve_default_spool_dir() -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+    if let Some(dir) = default_user_spool_dir() {
+        if fs::symlink_metadata(&dir).is_ok() {
+            ensure_private_dir(&dir)?;
+        }
+        return Ok((dir, None));
+    }
+    let td = tempfile::Builder::new()
+        .prefix("wx-db-spool-")
+        .tempdir()
+        .context("failed to create private ephemeral spool directory")?;
+    ensure_private_dir(td.path())?;
+    let path = td.path().to_path_buf();
+    Ok((path, Some(td)))
+}
+
 /// Atomically stage one content-addressed blob into `staged_dir/<xx>/<sha>` via temp file + rename.
 /// Returns `Ok(true)` if the blob was newly written, `Ok(false)` if already present.
 pub(crate) fn stage_blob_atomic(staged_dir: &Path, sha: &str, bytes: &[u8]) -> Result<bool> {
-    if sha.len() < 2 {
-        return Ok(false);
+    validate_sha256(sha)?;
+    if staged_dir.file_name().and_then(|n| n.to_str()) == Some("staged") {
+        if let Some(parent) = staged_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_private_dir(parent)?;
+            }
+        }
     }
+    ensure_private_dir(staged_dir)?;
     let shard = staged_dir.join(&sha[..2]);
-    fs::create_dir_all(&shard)?;
+    ensure_private_dir(&shard)?;
     let dst = shard.join(sha);
-    if dst.exists() {
-        return Ok(false);
+    match fs::symlink_metadata(&dst) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "refusing to use non-regular or symlinked staged blob {}",
+                dst.display()
+            );
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to inspect staged blob {}", dst.display()));
+        }
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&shard)?;
+    set_private_file_permissions(tmp.as_file())?;
     tmp.write_all(bytes)?;
     match tmp.persist_noclobber(&dst) {
         Ok(_) => Ok(true),
@@ -599,9 +873,22 @@ pub(crate) fn write_outbox_batch_atomic<F>(
 where
     F: FnOnce(&mut std::io::BufWriter<&mut tempfile::NamedTempFile>) -> Result<()>,
 {
-    fs::create_dir_all(outbox_dir)?;
+    ensure!(
+        is_safe_single_path_component(filename),
+        "invalid outbox batch filename: {:?}",
+        filename
+    );
+    if outbox_dir.file_name().and_then(|n| n.to_str()) == Some("outbox") {
+        if let Some(parent) = outbox_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_private_dir(parent)?;
+            }
+        }
+    }
+    ensure_private_dir(outbox_dir)?;
     let batch_path = outbox_dir.join(filename);
     let mut tmp = tempfile::NamedTempFile::new_in(outbox_dir)?;
+    set_private_file_permissions(tmp.as_file())?;
     {
         let mut writer = std::io::BufWriter::new(&mut tmp);
         write_lines(&mut writer)?;
@@ -892,8 +1179,10 @@ impl HttpSyncTransport {
         path: &Path,
         size: u64,
     ) -> Result<()> {
+        verify_private_file(path)?;
         let url = format!("{}/api/sync/blobs/{sha256}", self.base_url);
         let resp = Self::send_with_retry(&format!("PUT {url}"), || async {
+            verify_private_file(path)?;
             let file = tokio::fs::File::open(path)
                 .await
                 .with_context(|| format!("failed to open staged blob {}", path.display()))?;
@@ -1053,6 +1342,7 @@ impl HttpSyncTransport {
         path: &Path,
         total_bytes: u64,
     ) -> Result<()> {
+        verify_private_file(path)?;
         let file = File::open(path)
             .with_context(|| format!("failed to open staged blob {}", path.display()))?;
         self.upload_blob_chunked_reader_async(sha256, file, total_bytes)
@@ -1103,6 +1393,7 @@ impl HttpSyncTransport {
     }
 
     async fn post_jsonl_batch_file_async(&self, batch_path: &Path) -> Result<usize> {
+        verify_private_file(batch_path)?;
         let raw = fs::read(batch_path)
             .with_context(|| format!("failed to read outbox batch {}", batch_path.display()))?;
         let record_count = count_non_empty_jsonl_lines(&raw);
@@ -1130,27 +1421,50 @@ impl HttpSyncTransport {
         &self,
         staged_dir: &Path,
     ) -> Result<(usize, Vec<PathBuf>)> {
-        if !staged_dir.is_dir() {
-            return Ok((0, Vec::new()));
+        match fs::symlink_metadata(staged_dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to inspect staged dir {}", staged_dir.display())
+                });
+            }
         }
+        ensure_private_dir(staged_dir)?;
         let mut staged_files: Vec<(String, PathBuf, u64)> = Vec::new();
         for shard_ent in fs::read_dir(staged_dir)?.flatten() {
-            if !shard_ent.path().is_dir() {
+            let Ok(shard_ft) = shard_ent.file_type() else {
+                continue;
+            };
+            if !shard_ft.is_dir() {
                 continue;
             }
-            for ent in fs::read_dir(shard_ent.path())?.flatten() {
-                let p = ent.path();
-                if !p.is_file() {
+            let shard_path = shard_ent.path();
+            let Some(shard_name) = shard_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if shard_name.len() != 2 || !shard_name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            ensure_private_dir(&shard_path)?;
+            for ent in fs::read_dir(&shard_path)?.flatten() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
                     continue;
                 }
+                let p = ent.path();
                 let Some(sha) = p.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if validate_sha256(sha).is_err() {
+                if validate_sha256(sha).is_err() || !sha[..2].eq_ignore_ascii_case(shard_name) {
                     continue;
                 }
-                let size = ent.metadata()?.len();
-                staged_files.push((sha.to_string(), p, size));
+                let Ok(meta) = verify_private_file(&p) else {
+                    continue;
+                };
+                staged_files.push((sha.to_string(), p, meta.len()));
             }
         }
         if staged_files.is_empty() {
@@ -1283,10 +1597,27 @@ impl HttpSyncTransport {
         if !disk_outbox_has_batches(spool_dir) {
             return Ok(DiskSpoolDeliveryStats::default());
         }
+        ensure_private_dir(spool_dir)?;
+        ensure_private_dir(&outbox_dir)?;
+        let lock_path = spool_dir.join("deliver.lock");
+        if fs::symlink_metadata(&lock_path).is_ok() {
+            verify_private_file(&lock_path)?;
+        }
         let _deliver_lock = try_lock_deliver(spool_dir)?;
+        set_private_file_permissions(&_deliver_lock)?;
         let mut batches: Vec<PathBuf> = fs::read_dir(&outbox_dir)?
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .filter_map(|e| {
+                let entry = e.ok()?;
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
+                }
+                let p = entry.path();
+                if p.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                    return None;
+                }
+                verify_private_file(&p).ok()?;
+                Some(p)
+            })
             .collect();
         batches.sort();
         if batches.is_empty() {
@@ -1371,13 +1702,21 @@ fn maybe_compress_zstd(raw: Vec<u8>, level: i32) -> (Vec<u8>, bool) {
 }
 
 fn disk_outbox_has_batches(spool_dir: &Path) -> bool {
+    if !is_existing_owned_dir(spool_dir) {
+        return false;
+    }
     let outbox = spool_dir.join("outbox");
+    if !is_existing_owned_dir(&outbox) {
+        return false;
+    }
     let Ok(entries) = fs::read_dir(&outbox) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
+    entries.flatten().any(|e| {
+        e.file_type().ok().is_some_and(|ft| ft.is_file())
+            && e.path().extension().and_then(|x| x.to_str()) == Some("jsonl")
+            && verify_private_file(&e.path()).is_ok()
+    })
 }
 
 #[cfg(test)]
@@ -2039,6 +2378,75 @@ mod tests {
         }
 
         srv.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn default_spool_dir_is_private_and_never_shared_tmp_wx_db_spool() -> Result<()> {
+        let (path, _guard) = resolve_default_spool_dir()?;
+        assert_ne!(
+            path,
+            std::env::temp_dir().join("wx-db-spool"),
+            "default spool dir must never fall back to predictable shared /tmp/wx-db-spool"
+        );
+        assert!(path.is_absolute());
+        Ok(())
+    }
+
+    #[test]
+    fn spool_enforces_private_permissions_and_rejects_symlinks_and_traversal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let spool_dir = tmp.path().join("spool");
+        let mut spool = MemorySpool::new(MemorySpoolConfig::new(&spool_dir));
+        let ev = sample_event(7, RealtimeEventKind::Message, Some(b"private-media"));
+        let sha = ev.blobs[0].sha256.clone();
+        spool.push_event(ev, 1_000)?;
+        spool.spill_to_disk(1_000)?;
+
+        let outbox = spool_dir.join("outbox");
+        let staged = spool_dir.join("staged");
+        let shard = staged.join(&sha[..2]);
+        let blob_path = shard.join(&sha);
+        assert!(blob_path.is_file());
+
+        // Reject invalid SHA and path traversal batch names.
+        assert!(stage_blob_atomic(&staged, "../bad", b"x").is_err());
+        assert!(write_outbox_batch_atomic(&outbox, "../evil.jsonl", |_| Ok(())).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+            for dir in [&spool_dir, &outbox, &staged, &shard] {
+                let mode = fs::symlink_metadata(dir)?.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "dir {} must be 0700", dir.display());
+            }
+
+            let blob_mode = fs::symlink_metadata(&blob_path)?.permissions().mode() & 0o777;
+            assert_eq!(blob_mode, 0o600, "staged blob must be 0600");
+
+            let batch_file = fs::read_dir(&outbox)?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .find(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+                .expect("outbox batch file");
+            let batch_mode = fs::symlink_metadata(&batch_file)?.permissions().mode() & 0o777;
+            assert_eq!(batch_mode, 0o600, "outbox batch must be 0600");
+
+            // Symlinked spool directory must be rejected.
+            let target = tmp.path().join("real-target");
+            fs::create_dir_all(&target)?;
+            let sym_spool = tmp.path().join("sym-spool");
+            symlink(&target, &sym_spool)?;
+            assert!(ensure_private_dir(&sym_spool).is_err());
+
+            // Symlinked outbox file must be ignored/rejected.
+            let outside_jsonl = tmp.path().join("outside.jsonl");
+            fs::write(&outside_jsonl, b"{}\n")?;
+            let sym_batch = outbox.join("injected.jsonl");
+            symlink(&outside_jsonl, &sym_batch)?;
+            assert!(verify_private_file(&sym_batch).is_err());
+        }
+
         Ok(())
     }
 }

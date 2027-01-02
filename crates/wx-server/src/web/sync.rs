@@ -633,38 +633,187 @@ impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
     }
 }
 
-#[derive(Deserialize)]
-struct JsonBatch {
-    records: Vec<IngestRecord>,
+const MAX_ZSTD_WINDOW_LOG: u32 = 23; // 8 MiB max decoder window (prevents 128 MiB zstd window DoS)
+const MAX_BATCH_RECORDS: usize = sync_wire::MAX_STREAM_RECORDS;
+pub(super) const MAX_CONCURRENT_SYNC_DECODES: usize = 4;
+
+/// Streaming serde seed that enforces an upper bound on `records` array elements during
+/// deserialization so zstd-compressed record bombs abort immediately before exhausting RAM.
+struct BoundedRecordsSeed {
+    max_records: usize,
+    exceeded: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
-fn parse_json_batch_slice(payload: &[u8]) -> Result<Vec<IngestRecord>> {
-    let b: JsonBatch = serde_json::from_slice(payload).context("invalid JSON batch payload")?;
-    Ok(b.records)
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedRecordsSeed {
+    type Value = Vec<IngestRecord>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RecordsSeqVisitor {
+            max_records: usize,
+            exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+        }
+
+        impl<'de> serde::de::Visitor<'de> for RecordsSeqVisitor {
+            type Value = Vec<IngestRecord>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a sequence of IngestRecord objects")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut records = Vec::new();
+                while let Some(rec) = seq.next_element::<IngestRecord>()? {
+                    if records.len() >= self.max_records {
+                        self.exceeded.set(true);
+                        return Err(serde::de::Error::custom(format!(
+                            "batch exceeds maximum record count ({})",
+                            self.max_records
+                        )));
+                    }
+                    records.push(rec);
+                }
+                Ok(records)
+            }
+        }
+
+        deserializer.deserialize_seq(RecordsSeqVisitor {
+            max_records: self.max_records,
+            exceeded: self.exceeded,
+        })
+    }
 }
 
-fn parse_json_batch_reader<R: std::io::Read>(r: R) -> Result<Vec<IngestRecord>> {
+struct JsonBatchSeed {
+    max_records: usize,
+    exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonBatchSeed {
+    type Value = Vec<IngestRecord>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct JsonBatchVisitor {
+            max_records: usize,
+            exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+        }
+
+        impl<'de> serde::de::Visitor<'de> for JsonBatchVisitor {
+            type Value = Vec<IngestRecord>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a JSON batch object with a 'records' array")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut records: Option<Vec<IngestRecord>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "records" {
+                        if records.is_some() {
+                            return Err(serde::de::Error::duplicate_field("records"));
+                        }
+                        let seed = BoundedRecordsSeed {
+                            max_records: self.max_records,
+                            exceeded: std::rc::Rc::clone(&self.exceeded),
+                        };
+                        records = Some(map.next_value_seed(seed)?);
+                    } else {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                records.ok_or_else(|| serde::de::Error::missing_field("records"))
+            }
+        }
+
+        deserializer.deserialize_map(JsonBatchVisitor {
+            max_records: self.max_records,
+            exceeded: self.exceeded,
+        })
+    }
+}
+
+fn parse_json_batch_slice_limited(
+    payload: &[u8],
+    max_records: usize,
+) -> std::result::Result<Vec<IngestRecord>, SyncDecodeError> {
+    let records_exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    let seed = JsonBatchSeed {
+        max_records,
+        exceeded: std::rc::Rc::clone(&records_exceeded),
+    };
+    let res = serde::de::DeserializeSeed::deserialize(seed, &mut de)
+        .and_then(|records| {
+            de.end()?;
+            Ok(records)
+        })
+        .context("invalid JSON batch payload");
+    res.map_err(|e| {
+        if records_exceeded.get() {
+            SyncDecodeError::PayloadTooLarge(format!(
+                "batch exceeds maximum record count ({max_records})"
+            ))
+        } else {
+            SyncDecodeError::BadRequest(e)
+        }
+    })
+}
+
+fn parse_json_batch_reader_limited<R: std::io::Read>(
+    r: R,
+    max_records: usize,
+    records_exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+) -> Result<Vec<IngestRecord>> {
     let mut de = serde_json::Deserializer::from_reader(r);
-    let b = JsonBatch::deserialize(&mut de).context("invalid JSON batch payload")?;
+    let seed = JsonBatchSeed {
+        max_records,
+        exceeded: records_exceeded,
+    };
+    let records = serde::de::DeserializeSeed::deserialize(seed, &mut de)
+        .context("invalid JSON batch payload")?;
     de.end().context("invalid JSON batch payload")?;
-    Ok(b.records)
+    Ok(records)
 }
 
-fn parse_jsonl_batch_slice(payload: &[u8]) -> Result<Vec<IngestRecord>> {
+fn parse_jsonl_batch_slice_limited(
+    payload: &[u8],
+    max_records: usize,
+) -> std::result::Result<Vec<IngestRecord>, SyncDecodeError> {
     let mut records = Vec::new();
     for (idx, line) in payload.split(|&b| b == b'\n').enumerate() {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
+        if records.len() >= max_records {
+            return Err(SyncDecodeError::PayloadTooLarge(format!(
+                "batch exceeds maximum record count ({max_records})"
+            )));
+        }
         let rec: IngestRecord = serde_json::from_slice(line)
-            .with_context(|| format!("invalid JSONL ingest record on line {}", idx + 1))?;
+            .with_context(|| format!("invalid JSONL ingest record on line {}", idx + 1))
+            .map_err(SyncDecodeError::BadRequest)?;
         records.push(rec);
     }
     Ok(records)
 }
 
-fn parse_jsonl_batch_reader<R: std::io::BufRead>(mut r: R) -> Result<Vec<IngestRecord>> {
+fn parse_jsonl_batch_reader_limited<R: std::io::BufRead>(
+    mut r: R,
+    max_records: usize,
+    records_exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+) -> Result<Vec<IngestRecord>> {
     let mut records = Vec::new();
     let mut line_buf = Vec::new();
     let mut line_no = 0usize;
@@ -680,11 +829,28 @@ fn parse_jsonl_batch_reader<R: std::io::BufRead>(mut r: R) -> Result<Vec<IngestR
         if line.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
+        if records.len() >= max_records {
+            records_exceeded.set(true);
+            anyhow::bail!("batch exceeds maximum record count ({max_records})");
+        }
         let rec: IngestRecord = serde_json::from_slice(line)
             .with_context(|| format!("invalid JSONL ingest record on line {line_no}"))?;
         records.push(rec);
     }
     Ok(records)
+}
+
+fn new_bounded_zstd_decoder(
+    raw: &[u8],
+) -> std::result::Result<zstd::stream::read::Decoder<'static, BufReader<&[u8]>>, SyncDecodeError> {
+    let mut decoder = zstd::stream::read::Decoder::new(raw)
+        .context("invalid zstd header")
+        .map_err(SyncDecodeError::BadRequest)?;
+    decoder
+        .window_log_max(MAX_ZSTD_WINDOW_LOG)
+        .context("failed to configure zstd decoder window limit")
+        .map_err(SyncDecodeError::BadRequest)?;
+    Ok(decoder)
 }
 
 fn decode_batch_payload(
@@ -693,31 +859,64 @@ fn decode_batch_payload(
     is_json: bool,
     max_bytes: usize,
 ) -> std::result::Result<Vec<IngestRecord>, SyncDecodeError> {
+    decode_batch_payload_with_limit(raw, is_zstd, is_json, max_bytes, MAX_BATCH_RECORDS)
+}
+
+fn decode_batch_payload_with_limit(
+    raw: &[u8],
+    is_zstd: bool,
+    is_json: bool,
+    max_bytes: usize,
+    max_records: usize,
+) -> std::result::Result<Vec<IngestRecord>, SyncDecodeError> {
     if is_zstd {
-        let exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
-        let decoder = zstd::stream::read::Decoder::new(raw)
-            .context("invalid zstd header")
-            .map_err(SyncDecodeError::BadRequest)?;
-        let bounded = BoundedReader::new(decoder, max_bytes, "batch", std::rc::Rc::clone(&exceeded));
+        let bytes_exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let records_exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let decoder = new_bounded_zstd_decoder(raw)?;
+        let bounded = BoundedReader::new(
+            decoder,
+            max_bytes,
+            "batch",
+            std::rc::Rc::clone(&bytes_exceeded),
+        );
         let mut reader = BufReader::new(bounded);
         let res = if is_json {
-            parse_json_batch_reader(&mut reader)
+            parse_json_batch_reader_limited(
+                &mut reader,
+                max_records,
+                std::rc::Rc::clone(&records_exceeded),
+            )
         } else {
-            parse_jsonl_batch_reader(&mut reader)
+            parse_jsonl_batch_reader_limited(
+                &mut reader,
+                max_records,
+                std::rc::Rc::clone(&records_exceeded),
+            )
         };
         res.map_err(|e| {
-            if exceeded.get() {
+            if bytes_exceeded.get() {
                 SyncDecodeError::PayloadTooLarge(format!(
                     "decompressed batch exceeds maximum allowed size ({max_bytes} bytes)"
+                ))
+            } else if records_exceeded.get() {
+                SyncDecodeError::PayloadTooLarge(format!(
+                    "batch exceeds maximum record count ({max_records})"
                 ))
             } else {
                 SyncDecodeError::BadRequest(e)
             }
         })
-    } else if is_json {
-        parse_json_batch_slice(raw).map_err(SyncDecodeError::BadRequest)
     } else {
-        parse_jsonl_batch_slice(raw).map_err(SyncDecodeError::BadRequest)
+        if raw.len() > max_bytes {
+            return Err(SyncDecodeError::PayloadTooLarge(format!(
+                "batch exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        if is_json {
+            parse_json_batch_slice_limited(raw, max_records)
+        } else {
+            parse_jsonl_batch_slice_limited(raw, max_records)
+        }
     }
 }
 
@@ -786,6 +985,22 @@ fn stage_ingest_stream<R: std::io::BufRead, F: Fn(&str) -> bool>(
     })
 }
 
+fn map_ingest_stream_err(
+    err: anyhow::Error,
+    bytes_exceeded: bool,
+    max_bytes: usize,
+) -> SyncDecodeError {
+    if bytes_exceeded {
+        SyncDecodeError::PayloadTooLarge(format!(
+            "decompressed ingest-stream exceeds maximum allowed size ({max_bytes} bytes)"
+        ))
+    } else if err.downcast_ref::<sync_wire::StreamLimitExceeded>().is_some() {
+        SyncDecodeError::PayloadTooLarge(format!("{err}"))
+    } else {
+        SyncDecodeError::BadRequest(err)
+    }
+}
+
 fn decode_and_stage_ingest_stream<F: Fn(&str) -> bool>(
     raw: &[u8],
     is_zstd: bool,
@@ -795,26 +1010,23 @@ fn decode_and_stage_ingest_stream<F: Fn(&str) -> bool>(
 ) -> std::result::Result<StagedIngest, SyncDecodeError> {
     if is_zstd {
         let exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
-        let decoder = zstd::stream::read::Decoder::new(raw)
-            .context("invalid zstd header")
-            .map_err(SyncDecodeError::BadRequest)?;
+        let decoder = new_bounded_zstd_decoder(raw)?;
         let bounded = BoundedReader::new(
             decoder,
             max_bytes,
             "ingest-stream",
             std::rc::Rc::clone(&exceeded),
         );
-        stage_ingest_stream(BufReader::new(bounded), paths, is_blocked).map_err(|e| {
-            if exceeded.get() {
-                SyncDecodeError::PayloadTooLarge(format!(
-                    "decompressed ingest-stream exceeds maximum allowed size ({max_bytes} bytes)"
-                ))
-            } else {
-                SyncDecodeError::BadRequest(e)
-            }
-        })
+        stage_ingest_stream(BufReader::new(bounded), paths, is_blocked)
+            .map_err(|e| map_ingest_stream_err(e, exceeded.get(), max_bytes))
     } else {
-        stage_ingest_stream(raw, paths, is_blocked).map_err(SyncDecodeError::BadRequest)
+        if raw.len() > max_bytes {
+            return Err(SyncDecodeError::PayloadTooLarge(format!(
+                "ingest-stream exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        stage_ingest_stream(raw, paths, is_blocked)
+            .map_err(|e| map_ingest_stream_err(e, false, max_bytes))
     }
 }
 
@@ -824,6 +1036,16 @@ pub(super) async fn api_sync_ingest_stream(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let decode_permit = match st.sync_decode_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync ingest decoder unavailable",
+            )
+                .into_response();
+        }
+    };
     let raw = match body::to_bytes(body, MAX_SYNC_STREAM_BYTES).await {
         Ok(b) => b,
         Err(e) => {
@@ -859,6 +1081,7 @@ pub(super) async fn api_sync_ingest_stream(
         )
     })
     .await;
+    drop(decode_permit);
 
     let StagedIngest {
         blobs_received,
@@ -897,6 +1120,16 @@ pub(super) async fn api_sync_batch(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let decode_permit = match st.sync_decode_sem.clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sync batch decoder unavailable",
+            )
+                .into_response();
+        }
+    };
     let raw = match body::to_bytes(body, MAX_SYNC_BATCH_BYTES).await {
         Ok(b) => b,
         Err(e) => {
@@ -921,6 +1154,7 @@ pub(super) async fn api_sync_batch(
         decode_batch_payload(raw.as_ref(), is_zstd, is_json, MAX_SYNC_BATCH_BYTES)
     })
     .await;
+    drop(decode_permit);
 
     let records = match parsed {
         Ok(Ok(r)) => r,
@@ -1073,6 +1307,61 @@ mod tests {
             err_json.into_response().status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    #[test]
+    fn batch_record_count_cap_returns_413_for_json_and_jsonl() {
+        let rec = sample_record_json();
+        let mut jsonl = Vec::new();
+        for _ in 0..3 {
+            jsonl.extend_from_slice(&rec);
+            jsonl.push(b'\n');
+        }
+        let zstd_jsonl = zstd::bulk::compress(&jsonl, 1).expect("compress jsonl");
+
+        // Exactly at cap succeeds.
+        assert_eq!(
+            decode_batch_payload_with_limit(&jsonl, false, false, 1024 * 1024, 3)
+                .expect("raw jsonl at limit")
+                .len(),
+            3
+        );
+        assert_eq!(
+            decode_batch_payload_with_limit(&zstd_jsonl, true, false, 1024 * 1024, 3)
+                .expect("zstd jsonl at limit")
+                .len(),
+            3
+        );
+
+        // Exceeding record cap fails with 413 Payload Too Large.
+        for (payload, is_zstd) in [(&jsonl[..], false), (&zstd_jsonl[..], true)] {
+            let err = decode_batch_payload_with_limit(payload, is_zstd, false, 1024 * 1024, 2)
+                .expect_err("jsonl over record cap must fail");
+            assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        // JSON object batch over record cap fails with 413 Payload Too Large (raw & zstd).
+        let mut json_obj = b"{\"records\":[".to_vec();
+        for i in 0..3 {
+            if i > 0 {
+                json_obj.push(b',');
+            }
+            json_obj.extend_from_slice(&rec);
+        }
+        json_obj.extend_from_slice(b"]}");
+        let zstd_json = zstd::bulk::compress(&json_obj, 1).expect("compress json");
+
+        assert_eq!(
+            decode_batch_payload_with_limit(&json_obj, false, true, 1024 * 1024, 3)
+                .expect("raw json at limit")
+                .len(),
+            3
+        );
+        for (payload, is_zstd) in [(&json_obj[..], false), (&zstd_json[..], true)] {
+            let err = decode_batch_payload_with_limit(payload, is_zstd, true, 1024 * 1024, 2)
+                .expect_err("json over record cap must fail");
+            assert_eq!(err.into_response().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
     }
 }
 

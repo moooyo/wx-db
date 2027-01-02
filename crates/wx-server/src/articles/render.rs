@@ -40,8 +40,14 @@ pub(crate) fn read_cached_article_doc(
     html_sha256: &str,
 ) -> Option<extract::Document> {
     let path = article_doc_cache_path(paths, html_sha256).ok()?;
-    let compressed = fs::read(&path).ok()?;
-    let decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).ok()?;
+    let meta_len = fs::metadata(&path).ok()?.len();
+    if meta_len > MAX_ARTICLE_DOC_CACHE_BYTES as u64 {
+        return None;
+    }
+    let compressed =
+        crate::media::read_file_bounded(&path, MAX_ARTICLE_DOC_CACHE_BYTES as u64).ok()?;
+    let mut decoder = zstd::stream::read::Decoder::new(compressed.as_slice()).ok()?;
+    let _ = decoder.window_log_max(23);
     let mut raw = Vec::new();
     decoder
         .take((MAX_ARTICLE_DOC_CACHE_BYTES + 1) as u64)
@@ -211,19 +217,26 @@ where
                 render_document_with_stats(&doc, &assets)
             } else {
                 let p = objects::object_path(db.paths(), sha)?;
-                if p.exists() {
-                    let raw = fs::read(&p)?;
-                    let decoded = super::decode_archived_html(raw)?;
-                    let html = match mhtml::parse_html_only(&decoded) {
-                        Ok(html) => html,
-                        Err(_) => decoded,
-                    };
-                    match extract::extract(&html) {
-                        Ok(doc) => {
-                            let _ = write_cached_article_doc(db.paths(), sha, &doc);
-                            render_document_with_stats(&doc, &assets)
+                if let Ok(meta) = fs::metadata(&p) {
+                    if meta.len() <= extract::MAX_INPUT_BYTES as u64 {
+                        let raw = crate::media::read_file_bounded(
+                            &p,
+                            extract::MAX_INPUT_BYTES as u64,
+                        )?;
+                        let decoded = super::decode_archived_html(raw)?;
+                        let html = match mhtml::parse_html_only(&decoded) {
+                            Ok(html) => html,
+                            Err(_) => decoded,
+                        };
+                        match extract::extract(&html) {
+                            Ok(doc) => {
+                                let _ = write_cached_article_doc(db.paths(), sha, &doc);
+                                render_document_with_stats(&doc, &assets)
+                            }
+                            Err(_) => (render_fallback_text(&row.body_text), 0),
                         }
-                        Err(_) => (render_fallback_text(&row.body_text), 0),
+                    } else {
+                        (render_fallback_text(&row.body_text), 0)
                     }
                 } else {
                     (render_fallback_text(&row.body_text), 0)

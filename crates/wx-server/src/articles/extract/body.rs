@@ -30,6 +30,20 @@ pub(super) fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     find_ignore_ascii_case(haystack, needle).is_some()
 }
 
+/// Upper bound on bytes inspected inside a single inline `style` attribute.
+const MAX_INLINE_STYLE_SCAN_BYTES: usize = 16 * 1024;
+
+fn cap_inline_style(style: &str) -> &str {
+    if style.len() <= MAX_INLINE_STYLE_SCAN_BYTES {
+        return style;
+    }
+    let mut end = MAX_INLINE_STYLE_SCAN_BYTES;
+    while end > 0 && !style.is_char_boundary(end) {
+        end -= 1;
+    }
+    &style[..end]
+}
+
 pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
     let mut out = Resources::default();
     let mut stack = vec![(root, 0)];
@@ -64,22 +78,21 @@ pub(super) fn inventory_body(root: TreeNode<'_>) -> Resources {
                 out.embedded = true;
             }
             if let Some(style) = el.attr("style") {
+                let style = cap_inline_style(style);
                 if contains_ignore_ascii_case(style, "background") {
                     let mut rest = style;
                     while let Some(idx) = find_ignore_ascii_case(rest, "url(") {
                         let after = &rest[idx + 4..];
-                        let is_svg = after
-                            .find(')')
-                            .map(|end| {
-                                after[..end]
-                                    .trim()
-                                    .trim_matches(|c| c == '"' || c == '\'')
-                            })
-                            .is_some_and(is_svg_image_url);
-                        if !is_svg {
+                        let Some(end) = after.find(')') else {
+                            break;
+                        };
+                        let candidate = after[..end]
+                            .trim()
+                            .trim_matches(|c| c == '"' || c == '\'');
+                        if !is_svg_image_url(candidate) {
                             out.backgrounds += 1;
                         }
-                        rest = after;
+                        rest = &after[end + 1..];
                     }
                 }
             }
@@ -548,9 +561,11 @@ pub(crate) fn is_svg_image_url(raw: &str) -> bool {
         Some((p, q)) => (p, Some(q)),
         None => (without_frag, None),
     };
+    let path_bytes = path_part.as_bytes();
     if contains_ignore_ascii_case(path_part, "/mmbiz_svg/")
         || contains_ignore_ascii_case(path_part, "/mmecoa_svg/")
-        || (path_part.len() >= 4 && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".svg"))
+        || (path_bytes.len() >= 4
+            && path_bytes[path_bytes.len() - 4..].eq_ignore_ascii_case(b".svg"))
     {
         return true;
     }
@@ -821,7 +836,7 @@ fn extract_bg_or_attr_image(el: &Element) -> Option<(String, &'static str)> {
 }
 
 fn extract_css_bg_url(el: &Element) -> Option<String> {
-    let style = el.attr("style")?;
+    let style = cap_inline_style(el.attr("style")?);
     let bg_idx = find_ignore_ascii_case(style, "background")?;
     let rel_url = find_ignore_ascii_case(&style[bg_idx..], "url(")?;
     let rest = &style[bg_idx + rel_url + 4..];

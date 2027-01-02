@@ -27,11 +27,44 @@ export function getLocation(): AppLocation {
   };
 }
 
+/**
+ * Validates that a History API navigation target is a same-origin root-relative path.
+ * Rejects protocol-relative URLs (`//...`), backslashes, control characters, and cross-origin resolutions.
+ */
+export function sanitizeInternalPath(
+  raw: string | null | undefined,
+  fallback = '/chat'
+): string {
+  if (
+    typeof raw !== 'string' ||
+    !raw.startsWith('/') ||
+    raw.startsWith('//') ||
+    raw.includes('\\')
+  ) {
+    return fallback;
+  }
+  if (/[\u0000-\u001F\u007F]/.test(raw)) {
+    return fallback;
+  }
+  if (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null') {
+    try {
+      const resolved = new URL(raw, window.location.origin);
+      if (resolved.origin !== window.location.origin) {
+        return fallback;
+      }
+    } catch {
+      return fallback;
+    }
+  }
+  return raw;
+}
+
 export function navigate(to: string, { replace = false }: { replace?: boolean } = {}): void {
+  const safeTo = sanitizeInternalPath(to, '/chat');
   const cur = window.location.pathname + window.location.search;
-  if (cur === to) return;
-  if (replace) window.history.replaceState(null, '', to);
-  else window.history.pushState(null, '', to);
+  if (cur === safeTo) return;
+  if (replace) window.history.replaceState(null, '', safeTo);
+  else window.history.pushState(null, '', safeTo);
   const loc = getLocation();
   listeners.forEach((fn) => fn(loc));
 }
@@ -496,11 +529,83 @@ export function extractUrlHost(raw: string | null | undefined): string {
   }
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/g;
+const PATH_SEP_RE = /[/\\]/g;
+const RESERVED_OS_FILENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const MAX_DOWNLOAD_FILENAME_LEN = 200;
+
+function truncateCodeUnits(str: string, maxUnits: number): string {
+  if (str.length <= maxUnits) return str;
+  let end = maxUnits;
+  // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return str.slice(0, end);
+}
+
+function cleanFilenameSegment(raw: string): string {
+  let name = raw
+    .replace(BIDI_CONTROL_RE, '')
+    .replace(CONTROL_CHAR_RE, '')
+    .replace(PATH_SEP_RE, '')
+    .replace(/^[\s.]+/, '')
+    .replace(/[\s.]+$/, '');
+
+  if (!name) return '';
+
+  if (RESERVED_OS_FILENAME_RE.test(name)) {
+    name = `_${name}`;
+  }
+
+  if (name.length > MAX_DOWNLOAD_FILENAME_LEN) {
+    const lastDot = name.lastIndexOf('.');
+    const hasReasonableExt = lastDot > 0 && name.length - lastDot <= 16;
+    if (hasReasonableExt) {
+      const ext = name.slice(lastDot);
+      const maxStemLen = MAX_DOWNLOAD_FILENAME_LEN - ext.length;
+      const stem = truncateCodeUnits(name.slice(0, lastDot), maxStemLen).replace(/[\s.]+$/, '');
+      name = stem
+        ? `${stem}${ext}`
+        : truncateCodeUnits(name, MAX_DOWNLOAD_FILENAME_LEN).replace(/[\s.]+$/, '');
+    } else {
+      name = truncateCodeUnits(name, MAX_DOWNLOAD_FILENAME_LEN).replace(/[\s.]+$/, '');
+    }
+    if (RESERVED_OS_FILENAME_RE.test(name)) {
+      name = `_${truncateCodeUnits(name, MAX_DOWNLOAD_FILENAME_LEN - 1).replace(/[\s.]+$/, '')}`;
+    }
+  }
+
+  return name;
+}
+
+/**
+ * Sanitizes an untrusted attachment filename for safe display and `<a download>` attributes.
+ * Strips Unicode BiDi overrides/isolates, ASCII/C1 control characters, path separators,
+ * leading/trailing dots and whitespace, guards Windows reserved names, and caps length.
+ */
+export function sanitizeDownloadFilename(
+  raw: string | null | undefined,
+  fallback = 'file'
+): string {
+  const safeFallback =
+    typeof fallback === 'string' ? cleanFilenameSegment(fallback) || 'file' : 'file';
+  if (typeof raw !== 'string') return safeFallback;
+  return cleanFilenameSegment(raw) || safeFallback;
+}
+
 export function blobUrl(
   sha: string | null | undefined,
   { thumb = null, raw = false }: { thumb?: number | null; raw?: boolean } = {}
 ): string {
-  if (!sha) return '';
+  if (typeof sha !== 'string') return '';
+  const cleanSha = sha.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(cleanSha)) return '';
   const p = new URLSearchParams();
   if (thumb && thumb > 0) {
     // Backend allowlists longest-edge thumbnail buckets: 240, 480, 800
@@ -509,7 +614,7 @@ export function blobUrl(
   }
   if (raw) p.set('raw', '1');
   const q = p.toString();
-  return `/blob/${sha}${q ? `?${q}` : ''}`;
+  return `/blob/${cleanSha}${q ? `?${q}` : ''}`;
 }
 
 export interface VideoLikeAttachment {

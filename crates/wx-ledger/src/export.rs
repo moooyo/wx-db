@@ -58,7 +58,7 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
     let refund_links = index_refund_links(&report.refund_allocations)?;
 
     let mut buf = String::new();
-    write_csv_record(&mut buf, CSV_HEADERS.iter().copied());
+    write_csv_record(&mut buf, CSV_HEADERS.iter().copied().map(CsvCell::Raw));
 
     for s in confirmed {
         if s.status != SettlementStatus::Confirmed {
@@ -125,27 +125,27 @@ pub fn write_csv(report: &super::Report, mut out: impl std::io::Write) -> anyhow
             .unwrap_or_default();
         let obs_uids = join_sorted_unique(&s.supporting_observation_uids);
 
-        let fields: [&str; 20] = [
-            s.id.as_str(),
-            journal_entry_id.as_str(),
-            occurred_at_iso.as_str(),
-            occurred_at_unix.as_str(),
-            s.tx_kind.as_str(),
-            direction_str(s.direction),
-            s.amount.currency.as_str(),
-            amount_str.as_str(),
-            amount_minor_str.as_str(),
-            discount_str.as_str(),
-            fee_str.as_str(),
-            s.counterparty.as_deref().unwrap_or(""),
-            s.description.as_deref().unwrap_or(""),
-            s.pay_method.as_deref().unwrap_or(""),
-            s.category.as_deref().unwrap_or(""),
-            tags.as_str(),
-            s.remark.as_deref().unwrap_or(""),
-            identifiers.as_str(),
-            links.as_str(),
-            obs_uids.as_str(),
+        let fields: [CsvCell<'_>; 20] = [
+            CsvCell::Text(s.id.as_str()),
+            CsvCell::Text(journal_entry_id.as_str()),
+            CsvCell::Raw(occurred_at_iso.as_str()),
+            CsvCell::Raw(occurred_at_unix.as_str()),
+            CsvCell::Raw(s.tx_kind.as_str()),
+            CsvCell::Raw(direction_str(s.direction)),
+            CsvCell::Raw(s.amount.currency.as_str()),
+            CsvCell::Raw(amount_str.as_str()),
+            CsvCell::Raw(amount_minor_str.as_str()),
+            CsvCell::Raw(discount_str.as_str()),
+            CsvCell::Raw(fee_str.as_str()),
+            CsvCell::Text(s.counterparty.as_deref().unwrap_or("")),
+            CsvCell::Text(s.description.as_deref().unwrap_or("")),
+            CsvCell::Text(s.pay_method.as_deref().unwrap_or("")),
+            CsvCell::Text(s.category.as_deref().unwrap_or("")),
+            CsvCell::Text(tags.as_str()),
+            CsvCell::Text(s.remark.as_deref().unwrap_or("")),
+            CsvCell::Text(identifiers.as_str()),
+            CsvCell::Text(links.as_str()),
+            CsvCell::Text(obs_uids.as_str()),
         ];
         write_csv_record(&mut buf, fields);
     }
@@ -468,12 +468,36 @@ fn write_beancount_meta(buf: &mut String, key: &str, value: &str, je_id: &str) -
     Ok(())
 }
 
-fn write_csv_record<'a>(buf: &mut String, fields: impl IntoIterator<Item = &'a str>) {
-    for (idx, field) in fields.into_iter().enumerate() {
+enum CsvCell<'a> {
+    /// Structured or numeric column written verbatim with RFC-4180 quoting only.
+    Raw(&'a str),
+    /// Untrusted free-text column neutralized against spreadsheet formula / DDE injection.
+    Text(&'a str),
+}
+
+/// Returns true when `field` (ignoring leading ASCII spaces) begins with a spreadsheet
+/// formula / DDE trigger character (`=`, `+`, `-`, `@`, `\t`, or `\r`).
+fn needs_csv_formula_neutralization(field: &str) -> bool {
+    let trimmed = field.trim_start_matches(' ');
+    matches!(
+        trimmed.as_bytes().first().copied(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+    )
+}
+
+fn write_csv_record<'a>(buf: &mut String, fields: impl IntoIterator<Item = CsvCell<'a>>) {
+    for (idx, cell) in fields.into_iter().enumerate() {
         if idx > 0 {
             buf.push(',');
         }
         buf.push('"');
+        let (field, neutralize) = match cell {
+            CsvCell::Raw(s) => (s, false),
+            CsvCell::Text(s) => (s, true),
+        };
+        if neutralize && needs_csv_formula_neutralization(field) {
+            buf.push('\'');
+        }
         for ch in field.chars() {
             if ch == '"' {
                 buf.push('"');

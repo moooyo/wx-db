@@ -15,7 +15,10 @@ use wx_protocol::{AttachmentInput, IngestRecord, MessageInput};
 
 use crate::wechat::{
     media::decode_dat,
-    normalize::{is_chatroom, normalize_wechat_message, NormalizeMessageInput, SenderHint},
+    normalize::{
+        is_chatroom, normalize_wechat_message, resolve_existing_file_within_root,
+        NormalizeMessageInput, SenderHint, MAX_MEDIA_INMEM_BYTES,
+    },
 };
 
 use super::{
@@ -136,8 +139,12 @@ pub(super) fn extract_ios_chat_table(
             },
             |ctx, attachments| {
                 if msg_type == 34 {
-                    if let Some(aud_path) = idx.voices.get(&(room_md5.to_string(), local_id)) {
-                        if let Ok((sha, len)) = sink.stage_file_streaming(aud_path) {
+                    if let Some(aud_path) = idx
+                        .voices
+                        .get(&(room_md5.to_string(), local_id))
+                        .and_then(|p| resolve_existing_file_within_root(&idx.backup_root, p))
+                    {
+                        if let Ok((sha, len)) = sink.stage_file_streaming(&aud_path) {
                             if len > 0 {
                                 attachments.push(AttachmentInput {
                                     slot: "main".into(),
@@ -157,17 +164,17 @@ pub(super) fn extract_ios_chat_table(
                     }
                 } else if msg_type == 3 {
                     if let Some(img) = idx.images.get(&(room_md5.to_string(), local_id)) {
-                        if let Some(att) = stage_ios_image(img, sink) {
+                        if let Some(att) = stage_ios_image(&idx.backup_root, img, sink) {
                             attachments.push(att);
                         }
-                        if let Some(lv) = stage_ios_live_video(img, sink) {
+                        if let Some(lv) = stage_ios_live_video(&idx.backup_root, img, sink) {
                             attachments.push(lv);
                             stats.live_videos += 1;
                         }
                     }
                 } else if msg_type == 43 {
                     if let Some(vid) = idx.videos.get(&(room_md5.to_string(), local_id)) {
-                        if let Some(att) = stage_ios_video(vid, sink) {
+                        if let Some(att) = stage_ios_video(&idx.backup_root, vid, sink) {
                             attachments.push(att);
                         }
                     }
@@ -179,24 +186,28 @@ pub(super) fn extract_ios_chat_table(
                                 .and_then(|t| cands.iter().find(|(name, _)| name == t))
                                 .or_else(|| cands.first());
                             if let Some((fname, fpath)) = chosen {
-                                if let Ok((sha, len)) = sink.stage_file_streaming(fpath) {
-                                    attachments.push(AttachmentInput {
-                                        slot: "main".into(),
-                                        role: "file".into(),
-                                        quality: "original".into(),
-                                        blob_sha256: Some(sha),
-                                        thumb_sha256: None,
-                                        bytes: Some(len),
-                                        mime: None,
-                                        filename: Some(
-                                            ctx.file_title
-                                                .map(str::to_string)
-                                                .unwrap_or_else(|| fname.clone()),
-                                        ),
-                                        duration_ms: None,
-                                        width: None,
-                                        height: None,
-                                    });
+                                if let Some(safe_fpath) =
+                                    resolve_existing_file_within_root(&idx.backup_root, fpath)
+                                {
+                                    if let Ok((sha, len)) = sink.stage_file_streaming(&safe_fpath) {
+                                        attachments.push(AttachmentInput {
+                                            slot: "main".into(),
+                                            role: "file".into(),
+                                            quality: "original".into(),
+                                            blob_sha256: Some(sha),
+                                            thumb_sha256: None,
+                                            bytes: Some(len),
+                                            mime: None,
+                                            filename: Some(
+                                                ctx.file_title
+                                                    .map(str::to_string)
+                                                    .unwrap_or_else(|| fname.clone()),
+                                            ),
+                                            duration_ms: None,
+                                            width: None,
+                                            height: None,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -205,7 +216,7 @@ pub(super) fn extract_ios_chat_table(
                         if let Some(rmedia) =
                             idx.record_media.get(&(room_md5.to_string(), local_id))
                         {
-                            stage_ios_record_media(rmedia, sink, attachments);
+                            stage_ios_record_media(&idx.backup_root, rmedia, sink, attachments);
                         }
                     }
                 }
@@ -234,7 +245,17 @@ pub(super) fn extract_ios_chat_table(
     Ok(stats)
 }
 
+fn read_ios_backup_file_bounded(backup_root: &Path, path: &Path) -> Option<Vec<u8>> {
+    let safe = resolve_existing_file_within_root(backup_root, path)?;
+    let meta = fs::symlink_metadata(&safe).ok()?;
+    if meta.len() > MAX_MEDIA_INMEM_BYTES as u64 {
+        return None;
+    }
+    fs::read(&safe).ok()
+}
+
 fn stage_ios_record_media(
+    backup_root: &Path,
     rmedia: &[IosRecordMedia],
     sink: &mut dyn BlobSink,
     attachments: &mut Vec<AttachmentInput>,
@@ -255,7 +276,7 @@ fn stage_ios_record_media(
     for (i, (stem, (dat_path, thumb_path))) in by_stem.into_iter().enumerate() {
         let slot = format!("fwd_{i}");
         let thumb_info = thumb_path.and_then(|tp| {
-            let raw = fs::read(tp).ok()?;
+            let raw = read_ios_backup_file_bounded(backup_root, tp)?;
             let (decoded, mime) = decode_dat(&raw, None, None).ok()?;
             let (sha, len) = sink.stage_bytes(&decoded).ok()?;
             Some((sha, len, mime))
@@ -263,7 +284,7 @@ fn stage_ios_record_media(
         let thumb_sha = thumb_info.as_ref().map(|(s, _, _)| s.clone());
 
         if let Some(dp) = dat_path {
-            if let Ok(raw) = fs::read(dp) {
+            if let Some(raw) = read_ios_backup_file_bounded(backup_root, dp) {
                 if let Ok((decoded, mime)) = decode_dat(&raw, None, None) {
                     if let Ok((sha, len)) = sink.stage_bytes(&decoded) {
                         attachments.push(AttachmentInput {
@@ -283,22 +304,24 @@ fn stage_ios_record_media(
                     }
                 }
             }
-            if let Ok((sha, len)) = sink.stage_file_streaming(dp) {
-                if len > 0 {
-                    attachments.push(AttachmentInput {
-                        slot,
-                        role: "file".into(),
-                        quality: "original".into(),
-                        blob_sha256: Some(sha),
-                        thumb_sha256: thumb_sha,
-                        bytes: Some(len),
-                        mime: None,
-                        filename: Some(stem.to_string()),
-                        duration_ms: None,
-                        width: None,
-                        height: None,
-                    });
-                    continue;
+            if let Some(safe_dp) = resolve_existing_file_within_root(backup_root, dp) {
+                if let Ok((sha, len)) = sink.stage_file_streaming(&safe_dp) {
+                    if len > 0 {
+                        attachments.push(AttachmentInput {
+                            slot,
+                            role: "file".into(),
+                            quality: "original".into(),
+                            blob_sha256: Some(sha),
+                            thumb_sha256: thumb_sha,
+                            bytes: Some(len),
+                            mime: None,
+                            filename: Some(stem.to_string()),
+                            duration_ms: None,
+                            width: None,
+                            height: None,
+                        });
+                        continue;
+                    }
                 }
             }
         }
@@ -321,9 +344,14 @@ fn stage_ios_record_media(
     }
 }
 
-fn stage_ios_live_video(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<AttachmentInput> {
+fn stage_ios_live_video(
+    backup_root: &Path,
+    img: &IosImagePaths,
+    sink: &mut dyn BlobSink,
+) -> Option<AttachmentInput> {
     let vp = img.live_video.as_ref()?;
-    let (sha, len) = sink.stage_file_streaming(vp).ok()?;
+    let safe_vp = resolve_existing_file_within_root(backup_root, vp)?;
+    let (sha, len) = sink.stage_file_streaming(&safe_vp).ok()?;
     if len == 0 {
         return None;
     }
@@ -335,7 +363,7 @@ fn stage_ios_live_video(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<
         thumb_sha256: None,
         bytes: Some(len),
         mime: Some("video/mp4".into()),
-        filename: vp
+        filename: safe_vp
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string),
@@ -429,11 +457,11 @@ pub(super) fn backfill_ios_live_photos(
                 let Some(img) = idx.images.get(&(room_md5.clone(), local_id)) else {
                     continue;
                 };
-                let Some(lv_att) = stage_ios_live_video(img, sink) else {
+                let Some(lv_att) = stage_ios_live_video(&idx.backup_root, img, sink) else {
                     continue;
                 };
                 let mut attachments = Vec::new();
-                if let Some(img_att) = stage_ios_image(img, sink) {
+                if let Some(img_att) = stage_ios_image(&idx.backup_root, img, sink) {
                     attachments.push(img_att);
                 }
                 attachments.push(lv_att);
@@ -500,7 +528,11 @@ pub(super) fn backfill_ios_live_photos(
     Ok(count)
 }
 
-fn stage_ios_image(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<AttachmentInput> {
+fn stage_ios_image(
+    backup_root: &Path,
+    img: &IosImagePaths,
+    sink: &mut dyn BlobSink,
+) -> Option<AttachmentInput> {
     let orig_path = img
         .hd
         .as_ref()
@@ -508,13 +540,13 @@ fn stage_ios_image(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<Attac
         .or(img.mid.as_ref());
 
     let thumb_sha = img.thumb.as_ref().and_then(|tp| {
-        let raw = fs::read(tp).ok()?;
+        let raw = read_ios_backup_file_bounded(backup_root, tp)?;
         let (decoded, _mime) = decode_dat(&raw, None, None).ok()?;
         sink.stage_bytes(&decoded).ok().map(|(s, _)| s)
     });
 
     if let Some(op) = orig_path {
-        if let Ok(raw) = fs::read(op) {
+        if let Some(raw) = read_ios_backup_file_bounded(backup_root, op) {
             if let Ok((decoded, mime)) = decode_dat(&raw, None, None) {
                 if let Ok((sha, len)) = sink.stage_bytes(&decoded) {
                     return Some(AttachmentInput {
@@ -536,7 +568,7 @@ fn stage_ios_image(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<Attac
     }
 
     if let Some(tp) = &img.thumb {
-        if let Ok(raw) = fs::read(tp) {
+        if let Some(raw) = read_ios_backup_file_bounded(backup_root, tp) {
             if let Ok((decoded, mime)) = decode_dat(&raw, None, None) {
                 if let Ok((sha, len)) = sink.stage_bytes(&decoded) {
                     return Some(AttachmentInput {
@@ -559,9 +591,13 @@ fn stage_ios_image(img: &IosImagePaths, sink: &mut dyn BlobSink) -> Option<Attac
     None
 }
 
-fn stage_ios_video(vid: &IosVideoPaths, sink: &mut dyn BlobSink) -> Option<AttachmentInput> {
+fn stage_ios_video(
+    backup_root: &Path,
+    vid: &IosVideoPaths,
+    sink: &mut dyn BlobSink,
+) -> Option<AttachmentInput> {
     let thumb_info = vid.thumb.as_ref().and_then(|tp| {
-        let raw = fs::read(tp).ok()?;
+        let raw = read_ios_backup_file_bounded(backup_root, tp)?;
         let (decoded, mime) = decode_dat(&raw, None, None).ok()?;
         let (sha, len) = sink.stage_bytes(&decoded).ok()?;
         Some((sha, len, mime))
@@ -569,21 +605,23 @@ fn stage_ios_video(vid: &IosVideoPaths, sink: &mut dyn BlobSink) -> Option<Attac
     let thumb_sha = thumb_info.as_ref().map(|(s, _, _)| s.clone());
 
     if let Some(mp4) = &vid.mp4 {
-        if let Ok((sha, len)) = sink.stage_file_streaming(mp4) {
-            if len > 0 {
-                return Some(AttachmentInput {
-                    slot: "main".into(),
-                    role: "video".into(),
-                    quality: "original".into(),
-                    blob_sha256: Some(sha),
-                    thumb_sha256: thumb_sha,
-                    bytes: Some(len),
-                    mime: Some("video/mp4".into()),
-                    filename: None,
-                    duration_ms: None,
-                    width: None,
-                    height: None,
-                });
+        if let Some(safe_mp4) = resolve_existing_file_within_root(backup_root, mp4) {
+            if let Ok((sha, len)) = sink.stage_file_streaming(&safe_mp4) {
+                if len > 0 {
+                    return Some(AttachmentInput {
+                        slot: "main".into(),
+                        role: "video".into(),
+                        quality: "original".into(),
+                        blob_sha256: Some(sha),
+                        thumb_sha256: thumb_sha,
+                        bytes: Some(len),
+                        mime: Some("video/mp4".into()),
+                        filename: None,
+                        duration_ms: None,
+                        width: None,
+                        height: None,
+                    });
+                }
             }
         }
     }

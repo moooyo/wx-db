@@ -7,6 +7,7 @@ import {
   fmtDuration,
   isPlayableVideo,
   safeHttpUrl,
+  sanitizeDownloadFilename,
 } from '../lib/api';
 import type { AttachmentRow, ForwardItem, LightboxMedia } from '../lib/ui-types';
 
@@ -158,12 +159,20 @@ export function ForwardContent({
             it.dataid &&
             att.filename.toLowerCase() === String(it.dataid).trim().toLowerCase()
         );
-        const fileLabel =
-          it.title ||
+        // Prefer the attachment's real filename over the untrusted forwarded item title
+        // so a spoofed `it.title` cannot override the downloaded file's extension.
+        const rawFileName =
           (!attFilenameMatchesDataId && att?.filename ? att.filename : '') ||
+          it.title ||
           it.text ||
           att?.filename ||
-          '[文件]';
+          '';
+        const fileLabel = sanitizeDownloadFilename(rawFileName, '文件');
+        const fileDownloadName = sanitizeDownloadFilename(rawFileName);
+        const fileHref =
+          att && att.role === 'file' && att.blob_sha256
+            ? blobUrl(att.blob_sha256, { raw: true })
+            : '';
 
         return (
           <div key={i} className="fwd-row">
@@ -271,14 +280,16 @@ export function ForwardContent({
                     : '仅封面'}
                 </Surface>
               </button>
-            ) : att && att.role === 'file' && att.blob_sha256 ? (
+            ) : att && att.role === 'file' && fileHref ? (
               <a
                 className="fwd-nested"
-                href={blobUrl(att.blob_sha256, { raw: true })}
-                download={fileLabel || 'file'}
+                href={fileHref}
+                download={fileDownloadName}
                 style={{ fontWeight: 500 }}
               >
-                <span className="grow truncate">{fileLabel}</span>
+                <span className="grow truncate" title={fileLabel}>
+                  {fileLabel}
+                </span>
                 {att.bytes != null && <span className="micro mono">{fmtBytes(att.bytes)}</span>}
               </a>
             ) : (
@@ -316,15 +327,21 @@ export function ForwardContent({
                   : a.blob_sha256 || a.thumb_sha256;
               if (!openSha) return null;
               if (a.role === 'file') {
+                const extraFileHref = blobUrl(openSha, { raw: true });
+                if (!extraFileHref) return null;
+                const extraFileLabel = sanitizeDownloadFilename(a.filename, '文件');
+                const extraDownloadName = sanitizeDownloadFilename(a.filename);
                 return (
                   <a
                     key={a.slot || idx}
                     className="fwd-nested"
                     style={{ gridColumn: '1 / -1', fontWeight: 500 }}
-                    href={blobUrl(openSha, { raw: true })}
-                    download={a.filename || 'file'}
+                    href={extraFileHref}
+                    download={extraDownloadName}
                   >
-                    <span className="grow truncate">{a.filename || '文件'}</span>
+                    <span className="grow truncate" title={extraFileLabel}>
+                      {extraFileLabel}
+                    </span>
                   </a>
                 );
               }
