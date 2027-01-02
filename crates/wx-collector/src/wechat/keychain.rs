@@ -11,6 +11,8 @@ use anyhow::{bail, ensure, Context, Result};
 const KEYCHAIN_SERVICE: &str = "wx-db.wechat-key";
 const SYNC_TOKEN_SERVICE: &str = "wx-db.sync-token";
 const SYNC_TOKEN_ACCOUNT: &str = "default";
+/// Anchored absolute path to Apple's Keychain CLI so PATH entries can never hijack secrets.
+const SECURITY_CLI_PATH: &str = "/usr/bin/security";
 
 /// Parse a 64-character hexadecimal string into a 32-byte WeChat SQLCipher raw key.
 pub fn parse_raw_key(hex_str: &str) -> Result<[u8; 32]> {
@@ -69,33 +71,33 @@ pub fn store_key(account: &str, hex_str: &str) -> Result<()> {
             format_security_arg(acct)?,
             format_security_arg(hex_str.trim())?,
         );
-        let mut child = Command::new("security")
+        let mut child = Command::new(SECURITY_CLI_PATH)
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .context("failed to invoke macOS `security` CLI")?;
+            .context("failed to invoke macOS `/usr/bin/security` CLI")?;
         {
             let mut stdin = child
                 .stdin
                 .take()
-                .context("failed to open stdin for `security -i`")?;
+                .context("failed to open stdin for `/usr/bin/security -i`")?;
             writeln!(stdin, "{cmd_line}")?;
         }
         let out = child
             .wait_with_output()
-            .context("failed to wait for macOS `security` CLI")?;
+            .context("failed to wait for macOS `/usr/bin/security` CLI")?;
         ensure!(
             out.status.success(),
-            "macOS Keychain `security -i` exited with {}",
+            "macOS Keychain `/usr/bin/security -i` exited with {}",
             out.status
         );
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (KEYCHAIN_SERVICE, acct, format_security_arg);
+        let _ = (KEYCHAIN_SERVICE, SECURITY_CLI_PATH, acct, format_security_arg);
         bail!("Keychain storage is only supported on macOS; set WX_DB_WECHAT_KEY env var instead");
     }
 }
@@ -110,7 +112,7 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
     let acct = validate_account_name(account)?;
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("security")
+        let out = Command::new(SECURITY_CLI_PATH)
             .args([
                 "find-generic-password",
                 "-w",
@@ -120,7 +122,7 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
                 acct,
             ])
             .output()
-            .context("failed to invoke macOS `security` CLI")?;
+            .context("failed to invoke macOS `/usr/bin/security` CLI")?;
         if !out.status.success() {
             bail!(
                 "WeChat key not found in macOS Keychain for account {:?} (run `wx-db wechat key-set --account {}` or set WX_DB_WECHAT_KEY)",
@@ -134,7 +136,7 @@ pub fn load_key(account: &str) -> Result<[u8; 32]> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (KEYCHAIN_SERVICE, acct);
+        let _ = (KEYCHAIN_SERVICE, SECURITY_CLI_PATH, acct);
         bail!("set WX_DB_WECHAT_KEY environment variable on non-macOS hosts");
     }
 }
@@ -152,33 +154,38 @@ pub fn store_sync_token(token: &str) -> Result<()> {
             format_security_arg(SYNC_TOKEN_SERVICE)?,
             format_security_arg(SYNC_TOKEN_ACCOUNT)?,
         );
-        let mut child = Command::new("security")
+        let mut child = Command::new(SECURITY_CLI_PATH)
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .context("failed to invoke macOS `security` CLI")?;
+            .context("failed to invoke macOS `/usr/bin/security` CLI")?;
         {
             let mut stdin = child
                 .stdin
                 .take()
-                .context("failed to open stdin for `security -i`")?;
+                .context("failed to open stdin for `/usr/bin/security -i`")?;
             writeln!(stdin, "{cmd_line}")?;
         }
         let out = child
             .wait_with_output()
-            .context("failed to wait for macOS `security` CLI")?;
+            .context("failed to wait for macOS `/usr/bin/security` CLI")?;
         ensure!(
             out.status.success(),
-            "macOS Keychain `security -i` exited with {}",
+            "macOS Keychain `/usr/bin/security -i` exited with {}",
             out.status
         );
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT, quoted_token);
+        let _ = (
+            SYNC_TOKEN_SERVICE,
+            SYNC_TOKEN_ACCOUNT,
+            SECURITY_CLI_PATH,
+            quoted_token,
+        );
         bail!("Keychain storage is only supported on macOS; set WX_DB_SYNC_TOKEN env var instead");
     }
 }
@@ -198,7 +205,7 @@ pub fn resolve_sync_token(cli_token: Option<&str>) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("security")
+        if let Ok(out) = Command::new(SECURITY_CLI_PATH)
             .args([
                 "find-generic-password",
                 "-w",
@@ -220,7 +227,7 @@ pub fn resolve_sync_token(cli_token: Option<&str>) -> String {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT);
+    let _ = (SYNC_TOKEN_SERVICE, SYNC_TOKEN_ACCOUNT, SECURITY_CLI_PATH);
     String::new()
 }
 
@@ -237,5 +244,10 @@ mod tests {
         assert!(format_security_arg("line1\nline2").is_err());
         assert!(format_security_arg("line1\rline2").is_err());
         assert!(format_security_arg("bad\0nul").is_err());
+    }
+
+    #[test]
+    fn security_cli_path_is_anchored() {
+        assert_eq!(SECURITY_CLI_PATH, "/usr/bin/security");
     }
 }

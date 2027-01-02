@@ -6,7 +6,10 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -38,16 +41,69 @@ const MAX_CONCURRENT_TRANSCODES: usize = 4;
 
 pub(crate) const TRANSCODE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const ENRICH_CMD_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const MAX_CMD_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CMD_STDERR_BYTES: usize = 1 * 1024 * 1024;
+pub(crate) const MAX_SCRATCH_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
-fn wait_child_with_timeout(
+const MAX_THUMB_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_THUMB_IMAGE_DIM: u32 = 16_384;
+const MAX_THUMB_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_AUDIO_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RAW_HEVC_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_TRANSCODE_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+const RAW_HEVC_HEADER_SCAN_BYTES: usize = 81_926;
+const MAX_OPUS_REMUX_DURATION_SAMPLES_48K: u64 = 48_000 * 600;
+const MAX_FFMPEG_IMAGE_PIXELS: &str = "64000000";
+const MAX_FFMPEG_OUTPUT_BYTES_ARG: &str = "67108864";
+
+/// Read a file into memory only after verifying `fs::metadata(path)?.len() <= max_bytes`,
+/// bounding the actual stream read via `Read::take(max_bytes + 1)` to guard against TOCTOU growth.
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let meta_len = fs::metadata(path)?.len();
+    anyhow::ensure!(
+        meta_len <= max_bytes,
+        "blob exceeds size limit ({meta_len} > {max_bytes} bytes)"
+    );
+    let file = File::open(path)?;
+    let mut buf = Vec::with_capacity(meta_len as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        buf.len() as u64 <= max_bytes,
+        "blob exceeds size limit ({} > {max_bytes} bytes)",
+        buf.len()
+    );
+    Ok(buf)
+}
+
+enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    Aborted,
+}
+
+fn wait_child_with_guards(
     child: &mut std::process::Child,
     timeout: Duration,
-) -> Result<std::process::ExitStatus> {
+    abort_flags: &[&AtomicBool],
+    watch_file: Option<(&Path, u64)>,
+) -> Result<WaitOutcome> {
     let deadline = Instant::now() + timeout;
     let mut sleep_ms = 5u64;
     loop {
+        if abort_flags.iter().any(|f| f.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(WaitOutcome::Aborted);
+        }
+        if let Some((path, max_bytes)) = watch_file {
+            if fs::metadata(path).is_ok_and(|m| m.len() > max_bytes) {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("subprocess output file exceeded limit ({max_bytes} bytes)");
+            }
+        }
         if let Some(status) = child.try_wait()? {
-            return Ok(status);
+            return Ok(WaitOutcome::Exited(status));
         }
         let now = Instant::now();
         if now >= deadline {
@@ -68,6 +124,15 @@ pub(crate) fn run_command_status_timeout(
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<std::process::ExitStatus> {
+    run_command_status_timeout_with_output_cap(cmd, stdin_bytes, timeout, None)
+}
+
+fn run_command_status_timeout_with_output_cap(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    watch_file: Option<(&Path, u64)>,
+) -> Result<std::process::ExitStatus> {
     if stdin_bytes.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     } else {
@@ -82,19 +147,39 @@ pub(crate) fn run_command_status_timeout(
             let _ = std::io::Write::write_all(&mut stdin, &bytes);
         })
     });
-    let status = wait_child_with_timeout(&mut child, timeout)?;
+    let outcome = wait_child_with_guards(&mut child, timeout, &[], watch_file)?;
     if let Some(w) = writer {
         let _ = w.join();
     }
-    Ok(status)
+    match outcome {
+        WaitOutcome::Exited(status) => Ok(status),
+        WaitOutcome::Aborted => anyhow::bail!("subprocess aborted"),
+    }
 }
 
 /// Spawn `cmd` with piped stdout/stderr (and optional piped stdin), draining all pipes concurrently
-/// and killing + reaping the child if it does not exit within `timeout`.
+/// with strict byte limits (`MAX_CMD_STDOUT_BYTES` / `MAX_CMD_STDERR_BYTES`) and killing + reaping
+/// the child if it exceeds those limits or does not exit within `timeout`.
 pub(crate) fn run_command_output_timeout(
     cmd: &mut Command,
     stdin_bytes: Option<Vec<u8>>,
     timeout: Duration,
+) -> Result<std::process::Output> {
+    run_command_output_timeout_with_limits(
+        cmd,
+        stdin_bytes,
+        timeout,
+        MAX_CMD_STDOUT_BYTES,
+        MAX_CMD_STDERR_BYTES,
+    )
+}
+
+fn run_command_output_timeout_with_limits(
+    cmd: &mut Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
 ) -> Result<std::process::Output> {
     if stdin_bytes.is_some() {
         cmd.stdin(std::process::Stdio::piped());
@@ -108,29 +193,60 @@ pub(crate) fn run_command_output_timeout(
         let mut stdin = child.stdin.take().expect("piped stdin");
         std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &bytes))
     });
-    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_overflow = Arc::new(AtomicBool::new(false));
+    let stderr_overflow = Arc::new(AtomicBool::new(false));
+
+    let out_flag = Arc::clone(&stdout_overflow);
     let out_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buf);
+        let _ = stdout_pipe
+            .take((max_stdout as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+        if buf.len() > max_stdout {
+            out_flag.store(true, Ordering::Relaxed);
+        }
         buf
     });
+    let err_flag = Arc::clone(&stderr_overflow);
     let err_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buf);
+        let _ = stderr_pipe
+            .take((max_stderr as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+        if buf.len() > max_stderr {
+            err_flag.store(true, Ordering::Relaxed);
+        }
         buf
     });
-    let status = wait_child_with_timeout(&mut child, timeout)?;
+
+    let wait_res = wait_child_with_guards(
+        &mut child,
+        timeout,
+        &[stdout_overflow.as_ref(), stderr_overflow.as_ref()],
+        None,
+    );
     if let Some(w) = writer {
         let _ = w.join();
     }
     let stdout = out_reader.join().unwrap_or_default();
     let stderr = err_reader.join().unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
+
+    if stdout_overflow.load(Ordering::Relaxed) || stdout.len() > max_stdout {
+        anyhow::bail!("subprocess stdout exceeded limit ({max_stdout} bytes)");
+    }
+    if stderr_overflow.load(Ordering::Relaxed) || stderr.len() > max_stderr {
+        anyhow::bail!("subprocess stderr exceeded limit ({max_stderr} bytes)");
+    }
+    match wait_res? {
+        WaitOutcome::Exited(status) => Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        WaitOutcome::Aborted => anyhow::bail!("subprocess output exceeded limit"),
+    }
 }
 
 /// Singleflight cache preventing duplicate concurrent transcodes of the same blob, plus bounded
@@ -342,21 +458,30 @@ impl DerivativeCache {
         src_path: &Path,
         max_edge: u32,
     ) -> Result<PathBuf> {
-        let lock_key = format!("{sha256}:thumb:{max_edge}");
-        if self.is_passthrough_thumb(&lock_key) {
+        let passthrough_key = format!("{sha256}:thumb:{max_edge}");
+        let fail_key = format!("{sha256}:thumb");
+        if self.is_passthrough_thumb(&passthrough_key) {
             return Ok(src_path.to_path_buf());
         }
         if let Some(existing) = find_cached_thumbnail(paths, sha256, max_edge).await {
             return Ok(existing);
+        }
+        if self.is_recent_failed_transcode(&fail_key) {
+            anyhow::bail!("recent thumbnail decode failure cached; falling back to original");
         }
 
-        let gate = self.lock_for(&lock_key);
+        // Singleflight per blob across all thumb sizes (240/480/800) to prevent concurrent
+        // multi-size decompression amplification of the same image.
+        let gate = self.lock_for(&fail_key);
         let _guard = gate.lock().await;
-        if self.is_passthrough_thumb(&lock_key) {
+        if self.is_passthrough_thumb(&passthrough_key) {
             return Ok(src_path.to_path_buf());
         }
         if let Some(existing) = find_cached_thumbnail(paths, sha256, max_edge).await {
             return Ok(existing);
+        }
+        if self.is_recent_failed_transcode(&fail_key) {
+            anyhow::bail!("recent thumbnail decode failure cached; falling back to original");
         }
 
         let permit = self
@@ -369,12 +494,22 @@ impl DerivativeCache {
         let dst_jpg = shard.join(format!("{sha256}.thumb-{max_edge}.v2.jpg"));
         let dst_webp = shard.join(format!("{sha256}.thumb-{max_edge}.v2.webp"));
         let src = src_path.to_path_buf();
-        let (result_path, passthrough) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool)> {
+        let res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool)> {
             let _permit = permit;
+            let orig_len = fs::metadata(&src)?.len();
+            anyhow::ensure!(
+                orig_len <= MAX_THUMB_INPUT_BYTES,
+                "thumbnail source blob exceeds limit ({orig_len} > {MAX_THUMB_INPUT_BYTES} bytes)"
+            );
             let file = File::open(&src)?;
-            let orig_len = file.metadata()?.len();
-            let reader =
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_THUMB_IMAGE_DIM);
+            limits.max_image_height = Some(MAX_THUMB_IMAGE_DIM);
+            limits.max_alloc = Some(MAX_THUMB_DECODE_ALLOC_BYTES);
+
+            let mut reader =
                 image::ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()?;
+            reader.limits(limits.clone());
             let orig_fmt = reader.format();
             let is_web_static = matches!(
                 orig_fmt,
@@ -383,14 +518,18 @@ impl DerivativeCache {
 
             // Reuse the single opened BufReader<File> without reopening or re-sniffing:
             // inspect header dimensions via `into_decoder()` only when the compact short-circuit
-            // can trigger, then decode directly from the same decoder if resizing is still needed.
+            // can trigger, then decode directly from the same decoder under strict limits.
             let img = if is_web_static && orig_len <= 48 * 1024 {
-                let decoder = reader.into_decoder()?;
+                let mut decoder = reader.into_decoder()?;
                 let (orig_w, orig_h) = image::ImageDecoder::dimensions(&decoder);
+                anyhow::ensure!(
+                    orig_w <= MAX_THUMB_IMAGE_DIM && orig_h <= MAX_THUMB_IMAGE_DIM,
+                    "image dimensions {orig_w}x{orig_h} exceed thumbnail limit ({MAX_THUMB_IMAGE_DIM})"
+                );
                 if orig_w <= max_edge && orig_h <= max_edge {
                     return Ok((src, true));
                 }
-                let mut limits = image::Limits::default();
+                image::ImageDecoder::set_limits(&mut decoder, limits.clone())?;
                 limits.reserve(image::ImageDecoder::total_bytes(&decoder))?;
                 image::DynamicImage::from_decoder(decoder)?
             } else {
@@ -442,11 +581,19 @@ impl DerivativeCache {
                 Ok((dst_jpg, false))
             }
         })
-        .await??;
-        if passthrough {
-            self.record_passthrough_thumb(lock_key);
+        .await?;
+        match res {
+            Ok((result_path, passthrough)) => {
+                if passthrough {
+                    self.record_passthrough_thumb(passthrough_key);
+                }
+                Ok(result_path)
+            }
+            Err(err) => {
+                self.record_failed_transcode(fail_key);
+                Err(err)
+            }
         }
-        Ok(result_path)
     }
 
     async fn ensure_derivative(
@@ -642,6 +789,11 @@ fn detect_needs_transcode_bytes(h: &[u8]) -> Option<TranscodeKind> {
 /// Decode a WeChat SILK v3 voice file (stripping the optional leading `0x02` byte) into a 24 kHz
 /// mono 16-bit signed PCM scratch tempfile stored in `/dev/shm` when available on Linux.
 pub fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFile> {
+    let src_len = fs::metadata(src)?.len();
+    anyhow::ensure!(
+        src_len <= MAX_AUDIO_INPUT_BYTES,
+        "SILK input blob exceeds limit ({src_len} > {MAX_AUDIO_INPUT_BYTES} bytes)"
+    );
     let mut src_file = File::open(src)?;
     let mut head = [0u8; 10];
     let mut n = 0usize;
@@ -656,7 +808,11 @@ pub fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFi
     let dec_input: &Path = if n == 10 && &head == b"\x02#!SILK_V3" {
         let mut f = new_scratch_tempfile(".silk")?;
         std::io::Write::write_all(&mut f, &head[1..n])?;
-        std::io::copy(&mut src_file, &mut f)?;
+        let copied = std::io::copy(&mut src_file.take(MAX_AUDIO_INPUT_BYTES), &mut f)?;
+        anyhow::ensure!(
+            copied + (n as u64) <= MAX_AUDIO_INPUT_BYTES,
+            "SILK input blob exceeds limit during copy"
+        );
         _stripped_guard = Some(f);
         _stripped_guard.as_ref().unwrap().path()
     } else {
@@ -670,9 +826,19 @@ pub fn decode_silk_to_pcm24k_scratch(src: &Path) -> Result<tempfile::NamedTempFi
     cmd.arg(dec_input)
         .arg(pcm_tmp.path())
         .args(["-Fs_API", "24000"]);
-    let dec = run_command_status_timeout(&mut cmd, None, TRANSCODE_TIMEOUT)
-        .context("failed to invoke silk-v3-decoder")?;
+    let dec = run_command_status_timeout_with_output_cap(
+        &mut cmd,
+        None,
+        TRANSCODE_TIMEOUT,
+        Some((pcm_tmp.path(), MAX_SCRATCH_OUTPUT_BYTES)),
+    )
+    .context("failed to invoke silk-v3-decoder")?;
     anyhow::ensure!(dec.success(), "silk-v3-decoder exited with {dec}");
+    let pcm_len = fs::metadata(pcm_tmp.path())?.len();
+    anyhow::ensure!(
+        pcm_len <= MAX_SCRATCH_OUTPUT_BYTES,
+        "decoded SILK PCM scratch file exceeds limit ({pcm_len} > {MAX_SCRATCH_OUTPUT_BYTES} bytes)"
+    );
     Ok(pcm_tmp)
 }
 
@@ -692,12 +858,31 @@ fn transcode_silk_to_opus(src: &Path, dst: &Path) -> Result<()> {
         "-i",
     ])
     .arg(pcm_tmp.path())
-    .args(["-c:a", "libopus", "-b:a", "24k"])
+    .args([
+        "-t",
+        "600",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "24k",
+        "-fs",
+        MAX_FFMPEG_OUTPUT_BYTES_ARG,
+    ])
     .arg(dst);
-    let ff = run_command_status_timeout(&mut cmd, None, TRANSCODE_TIMEOUT)?;
+    let ff = run_command_status_timeout_with_output_cap(
+        &mut cmd,
+        None,
+        TRANSCODE_TIMEOUT,
+        Some((dst, MAX_SCRATCH_OUTPUT_BYTES)),
+    )?;
     if !ff.success() {
         anyhow::bail!("ffmpeg opus encode failed");
     }
+    let out_len = fs::metadata(dst)?.len();
+    anyhow::ensure!(
+        out_len <= MAX_SCRATCH_OUTPUT_BYTES,
+        "transcoded opus output exceeds limit ({out_len} > {MAX_SCRATCH_OUTPUT_BYTES} bytes)"
+    );
     Ok(())
 }
 
@@ -710,20 +895,41 @@ pub use wx_protocol::sniff::{raw_hevc_head_needs_reslice, raw_hevc_nal_offset};
 /// WXGF monochrome alpha plane), return the resliced color HEVC stream starting at the main
 /// VPS/SPS NAL unit. Returns `Ok(None)` when `src` can be passed to `ffmpeg` directly.
 pub(crate) fn load_resliced_raw_hevc(src: &Path) -> Result<Option<Vec<u8>>> {
-    let mut head = [0u8; 11];
-    let head_len = File::open(src)
-        .and_then(|mut f| f.read(&mut head))
-        .unwrap_or(0);
-    if !is_raw_hevc_bytes(&head[..head_len]) || !raw_hevc_head_needs_reslice(&head[..head_len]) {
+    let meta_len = fs::metadata(src)?.len();
+    anyhow::ensure!(
+        meta_len <= MAX_RAW_HEVC_IMAGE_BYTES,
+        "raw HEVC image blob exceeds limit ({meta_len} > {MAX_RAW_HEVC_IMAGE_BYTES} bytes)"
+    );
+    let mut file = File::open(src)?;
+    let mut probe = Vec::with_capacity((meta_len as usize).min(RAW_HEVC_HEADER_SCAN_BYTES));
+    file.by_ref()
+        .take(RAW_HEVC_HEADER_SCAN_BYTES as u64)
+        .read_to_end(&mut probe)?;
+    if !is_raw_hevc_bytes(&probe) || !raw_hevc_head_needs_reslice(&probe) {
         return Ok(None);
     }
-    let raw = fs::read(src)?;
-    Ok(raw_hevc_nal_offset(&raw)
-        .filter(|&pos| pos > 0)
-        .map(|pos| raw[pos..].to_vec()))
+    let Some(pos) = raw_hevc_nal_offset(&probe).filter(|&p| p > 0) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity((meta_len as usize).saturating_sub(pos));
+    out.extend_from_slice(&probe[pos..]);
+    let remaining_cap = MAX_RAW_HEVC_IMAGE_BYTES.saturating_sub(out.len() as u64);
+    file.take(remaining_cap.saturating_add(1))
+        .read_to_end(&mut out)?;
+    anyhow::ensure!(
+        out.len() as u64 <= MAX_RAW_HEVC_IMAGE_BYTES,
+        "resliced HEVC image exceeds limit ({} > {MAX_RAW_HEVC_IMAGE_BYTES} bytes)",
+        out.len()
+    );
+    Ok(Some(out))
 }
 
 fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
+    let src_len = fs::metadata(src)?.len();
+    anyhow::ensure!(
+        src_len <= MAX_IMAGE_TRANSCODE_INPUT_BYTES,
+        "image transcode input exceeds limit ({src_len} > {MAX_IMAGE_TRANSCODE_INPUT_BYTES} bytes)"
+    );
     let mut head = [0u8; 4];
     let head_len = File::open(src)
         .and_then(|mut f| f.read(&mut head))
@@ -732,35 +938,90 @@ fn transcode_image_to_webp(src: &Path, dst: &Path) -> Result<()> {
     if is_raw_hevc {
         if let Some(resliced) = load_resliced_raw_hevc(src)? {
             let mut cmd = Command::new("ffmpeg");
-            cmd.args(["-y", "-loglevel", "error", "-f", "hevc", "-i", "pipe:0"])
-                .args(["-frames:v", "1", "-update", "1"])
-                .arg(dst);
-            let ff = run_command_status_timeout(&mut cmd, Some(resliced), TRANSCODE_TIMEOUT)?;
+            cmd.args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-max_pixels",
+                MAX_FFMPEG_IMAGE_PIXELS,
+                "-f",
+                "hevc",
+                "-i",
+                "pipe:0",
+            ])
+            .args([
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+                "-fs",
+                MAX_FFMPEG_OUTPUT_BYTES_ARG,
+            ])
+            .arg(dst);
+            let ff = run_command_status_timeout_with_output_cap(
+                &mut cmd,
+                Some(resliced),
+                TRANSCODE_TIMEOUT,
+                Some((dst, MAX_SCRATCH_OUTPUT_BYTES)),
+            )?;
             if !ff.success() {
                 anyhow::bail!("ffmpeg webp encode failed");
             }
+            let out_len = fs::metadata(dst)?.len();
+            anyhow::ensure!(
+                out_len <= MAX_SCRATCH_OUTPUT_BYTES,
+                "transcoded webp output exceeds limit ({out_len} > {MAX_SCRATCH_OUTPUT_BYTES} bytes)"
+            );
             return Ok(());
         }
     }
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-loglevel", "error"]);
+    cmd.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-max_pixels",
+        MAX_FFMPEG_IMAGE_PIXELS,
+    ]);
     if is_raw_hevc {
         cmd.args(["-f", "hevc"]);
     }
     cmd.arg("-i")
         .arg(src)
-        .args(["-frames:v", "1", "-update", "1"])
+        .args([
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            "-fs",
+            MAX_FFMPEG_OUTPUT_BYTES_ARG,
+        ])
         .arg(dst);
-    let ff = run_command_status_timeout(&mut cmd, None, TRANSCODE_TIMEOUT)?;
+    let ff = run_command_status_timeout_with_output_cap(
+        &mut cmd,
+        None,
+        TRANSCODE_TIMEOUT,
+        Some((dst, MAX_SCRATCH_OUTPUT_BYTES)),
+    )?;
     if !ff.success() {
         anyhow::bail!("ffmpeg webp encode failed");
     }
+    let out_len = fs::metadata(dst)?.len();
+    anyhow::ensure!(
+        out_len <= MAX_SCRATCH_OUTPUT_BYTES,
+        "transcoded webp output exceeds limit ({out_len} > {MAX_SCRATCH_OUTPUT_BYTES} bytes)"
+    );
     Ok(())
 }
 
 fn remux_opus_raw_v1_file(src: &Path, dst: &Path) -> Result<()> {
-    let raw = fs::read(src)?;
+    let raw = read_file_bounded(src, MAX_AUDIO_INPUT_BYTES)?;
     let ogg = remux_opus_raw_v1_to_ogg(&raw)?;
+    anyhow::ensure!(
+        ogg.len() as u64 <= MAX_SCRATCH_OUTPUT_BYTES,
+        "remuxed Ogg Opus output exceeds limit ({} > {MAX_SCRATCH_OUTPUT_BYTES} bytes)",
+        ogg.len()
+    );
     fs::write(dst, &ogg)?;
     Ok(())
 }
@@ -774,6 +1035,11 @@ fn remux_opus_raw_v1_file(src: &Path, dst: &Path) -> Result<()> {
 /// - 3-byte header (`rate_code`, `channels`, `flags`) -> packets start at offset 16
 /// - Repeated `(len: u16 LE, opus_packet: [u8; len])` until EOF
 pub fn remux_opus_raw_v1_to_ogg(raw: &[u8]) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        raw.len() as u64 <= MAX_AUDIO_INPUT_BYTES,
+        "OPUS_RAW_V1 input exceeds limit ({} > {MAX_AUDIO_INPUT_BYTES} bytes)",
+        raw.len()
+    );
     let data = if raw.first() == Some(&0x02) && raw[1..].starts_with(OPUS_RAW_V1_MAGIC) {
         &raw[1..]
     } else if raw.starts_with(OPUS_RAW_V1_MAGIC) {
@@ -792,13 +1058,20 @@ pub fn remux_opus_raw_v1_to_ogg(raw: &[u8]) -> Result<Vec<u8>> {
 
     let mut pos = 16usize;
     let mut packets: Vec<&[u8]> = Vec::new();
+    let mut total_samples: u64 = 0;
     while pos + 2 <= data.len() {
         let len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
         pos += 2;
         if len == 0 || pos + len > data.len() {
             anyhow::bail!("invalid Opus packet length {len} at offset {}", pos - 2);
         }
-        packets.push(&data[pos..pos + len]);
+        let pkt = &data[pos..pos + len];
+        total_samples = total_samples.saturating_add(opus_packet_samples_48k(pkt));
+        anyhow::ensure!(
+            total_samples <= MAX_OPUS_REMUX_DURATION_SAMPLES_48K,
+            "OPUS_RAW_V1 audio duration exceeds limit"
+        );
+        packets.push(pkt);
         pos += len;
     }
     if packets.is_empty() {
@@ -806,7 +1079,15 @@ pub fn remux_opus_raw_v1_to_ogg(raw: &[u8]) -> Result<Vec<u8>> {
     }
 
     const SERIAL: u32 = 0x5758_4442; // "WXDB"
-    let mut out = Vec::with_capacity(data.len() + packets.len() * 32 + 128);
+    let est_size = data
+        .len()
+        .saturating_add(packets.len().saturating_mul(32))
+        .saturating_add(128);
+    anyhow::ensure!(
+        est_size as u64 <= MAX_SCRATCH_OUTPUT_BYTES,
+        "remuxed Ogg Opus estimated output exceeds limit ({est_size} > {MAX_SCRATCH_OUTPUT_BYTES} bytes)"
+    );
+    let mut out = Vec::with_capacity(est_size);
 
     // Page 0: OpusHead (RFC 7845 Section 5.1, BOS flag 0x02)
     let mut opus_head = Vec::with_capacity(19);
@@ -1042,6 +1323,128 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_file_bounded_rejects_oversized_file() -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut tmp, &[0xAB; 128])?;
+        assert!(read_file_bounded(tmp.path(), 64).is_err());
+        assert_eq!(read_file_bounded(tmp.path(), 128)?.len(), 128);
+        Ok(())
+    }
+
+    #[test]
+    fn remux_opus_raw_v1_rejects_excessive_audio_duration() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(OPUS_RAW_V1_MAGIC);
+        raw.extend_from_slice(&[0x02, 0x01, 0x00]);
+        // SILK NB 60ms single-frame TOC (cfg = 3 -> 2880 samples @ 48 kHz = 60ms per packet).
+        // 10,001 packets = 600.06s > 600s limit while occupying only ~30 KiB.
+        let pkt = [0x18u8];
+        for _ in 0..10_001 {
+            raw.extend_from_slice(&(pkt.len() as u16).to_le_bytes());
+            raw.extend_from_slice(&pkt);
+        }
+        assert!(remux_opus_raw_v1_to_ogg(&raw).is_err());
+    }
+
+    #[test]
+    fn run_command_output_timeout_rejects_excessive_stdout_and_stderr() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf '%0200d' 0"]);
+        let err = run_command_output_timeout_with_limits(
+            &mut cmd,
+            None,
+            Duration::from_secs(5),
+            64,
+            64,
+        )
+        .expect_err("stdout exceeding limit must fail");
+        assert!(err.to_string().contains("stdout exceeded limit"));
+
+        let mut cmd_err = Command::new("sh");
+        cmd_err.args(["-c", "printf '%0200d' 0 >&2"]);
+        let err2 = run_command_output_timeout_with_limits(
+            &mut cmd_err,
+            None,
+            Duration::from_secs(5),
+            64,
+            64,
+        )
+        .expect_err("stderr exceeding limit must fail");
+        assert!(err2.to_string().contains("stderr exceeded limit"));
+    }
+
+    fn synthetic_png_ihdr(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+        png
+    }
+
+    #[tokio::test]
+    async fn ensure_thumbnail_rejects_oversized_png_dimensions_and_caches_failure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = ArchivePaths::new(tmp.path());
+        let cache = DerivativeCache::default();
+
+        // Case 1: dimensions exceed max_image_width/max_image_height (16,384).
+        let dim_bomb_path = tmp.path().join("dim_bomb.png");
+        fs::write(&dim_bomb_path, synthetic_png_ihdr(20_000, 20_000))?;
+        let sha_dim = "a".repeat(64);
+        let err_dim = cache
+            .ensure_thumbnail(&paths, &sha_dim, &dim_bomb_path, 240)
+            .await
+            .expect_err("20,000x20,000 PNG must be rejected by image::Limits");
+        let msg_dim = err_dim.to_string().to_ascii_lowercase();
+        assert!(
+            msg_dim.contains("limit") || msg_dim.contains("dimension") || msg_dim.contains("memory"),
+            "unexpected error for dimension bomb: {err_dim}"
+        );
+        assert!(cache.is_recent_failed_transcode(&format!("{sha_dim}:thumb")));
+
+        // Case 2: dimensions within 16,384 but 10,000x10,000 RGBA (400 MiB) exceeds 128 MiB max_alloc.
+        let alloc_bomb_path = tmp.path().join("alloc_bomb.png");
+        fs::write(&alloc_bomb_path, synthetic_png_ihdr(10_000, 10_000))?;
+        let sha_alloc = "b".repeat(64);
+        let err_alloc = cache
+            .ensure_thumbnail(&paths, &sha_alloc, &alloc_bomb_path, 240)
+            .await
+            .expect_err("400 MiB RGBA PNG must be rejected by 128 MiB max_alloc");
+        let msg_alloc = err_alloc.to_string().to_ascii_lowercase();
+        assert!(
+            msg_alloc.contains("memory") || msg_alloc.contains("limit"),
+            "unexpected error for alloc bomb: {err_alloc}"
+        );
+        assert!(cache.is_recent_failed_transcode(&format!("{sha_alloc}:thumb")));
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 use super::super::*;
 
 const FACET_TITLES_TOP_N: usize = 64;
+const MAX_SEARCH_LIMIT: usize = 200;
 
 #[derive(Serialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -362,7 +363,10 @@ pub(in crate::web) async fn api_search(
             has_image: p.has_image.unwrap_or(false),
             same_image,
             exclude: p.exclude,
-            limit: p.limit.unwrap_or(30),
+            limit: match p.limit {
+                None | Some(0) => 30,
+                Some(n) => n.min(MAX_SEARCH_LIMIT),
+            },
             relevance,
             cursor: p.cursor,
             skip_facets,

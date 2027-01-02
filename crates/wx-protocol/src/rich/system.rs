@@ -264,10 +264,72 @@ fn has_template_placeholder(s: &str) -> bool {
     false
 }
 
+/// Hard cap on expanded `<sysmsg type="sysmsgtemplate">` output bytes to prevent memory exhaustion.
+const MAX_SYSMSG_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Append as much of `s` as fits within `max_bytes` without splitting a UTF-8 codepoint.
+/// Returns `true` once `out` reaches `max_bytes`.
+fn push_str_capped(out: &mut String, s: &str, max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(out.len());
+    if s.len() <= remaining {
+        out.push_str(s);
+        return out.len() >= max_bytes;
+    }
+    let mut end = remaining;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&s[..end]);
+    true
+}
+
+/// Single-pass left-to-right `$name$` placeholder expansion over `template`.
+/// Substituted values are written directly to the output buffer and never re-scanned,
+/// preventing exponential ("Billion Laughs") or quadratic template expansion.
+fn expand_sysmsg_template(template: &str, links: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len().min(MAX_SYSMSG_OUTPUT_BYTES));
+    let mut rest = template;
+    while !rest.is_empty() {
+        let Some(dollar_pos) = rest.find('$') else {
+            push_str_capped(&mut out, rest, MAX_SYSMSG_OUTPUT_BYTES);
+            break;
+        };
+        if dollar_pos > 0 && push_str_capped(&mut out, &rest[..dollar_pos], MAX_SYSMSG_OUTPUT_BYTES)
+        {
+            break;
+        }
+        let after_open = &rest[dollar_pos + 1..];
+        let Some(close_rel) = after_open.find('$') else {
+            push_str_capped(&mut out, &rest[dollar_pos..], MAX_SYSMSG_OUTPUT_BYTES);
+            break;
+        };
+        let name = &after_open[..close_rel];
+        if let Some(val) = links.get(name) {
+            if push_str_capped(&mut out, val, MAX_SYSMSG_OUTPUT_BYTES) {
+                break;
+            }
+            rest = &after_open[close_rel + 1..];
+        } else {
+            // Not a known link placeholder; emit up to the next `$` so it can start a valid token.
+            if push_str_capped(
+                &mut out,
+                &rest[dollar_pos..dollar_pos + 1 + close_rel],
+                MAX_SYSMSG_OUTPUT_BYTES,
+            ) {
+                break;
+            }
+            rest = &after_open[close_rel..];
+        }
+    }
+    out
+}
+
 fn parse_sysmsgtemplate(xml: &str) -> Option<String> {
     let (plain, template, links) = parse_sysmsgtemplate_parts(xml)?;
     if !plain.is_empty() && !has_template_placeholder(&plain) {
-        let out = collapse_ws(&plain);
+        let mut capped = String::with_capacity(plain.len().min(MAX_SYSMSG_OUTPUT_BYTES));
+        push_str_capped(&mut capped, &plain, MAX_SYSMSG_OUTPUT_BYTES);
+        let out = collapse_ws(&capped);
         if !out.is_empty() {
             return Some(out);
         }
@@ -275,14 +337,7 @@ fn parse_sysmsgtemplate(xml: &str) -> Option<String> {
     if template.is_empty() {
         return None;
     }
-    let mut rendered = template;
-    for (name, val) in &links {
-        let token = format!("${name}$");
-        if rendered.contains(&token) {
-            rendered = rendered.replace(&token, val);
-        }
-    }
-    rendered = rendered.replace("\\n", " ");
+    let rendered = expand_sysmsg_template(&template, &links).replace("\\n", " ");
     let out = collapse_ws(&rendered);
     if out.is_empty() {
         None

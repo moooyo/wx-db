@@ -1053,3 +1053,133 @@ fn rich_payload_ts_rs_declaration_includes_kind_tag() {
     assert!(decl.contains("\"transfer\""), "TS decl missing transfer: {decl}");
     assert!(decl.contains("\"link_card\""), "TS decl missing link_card: {decl}");
 }
+
+#[test]
+fn sysmsgtemplate_resists_billion_laughs_and_caps_output() {
+    let caps = HashMap::new();
+
+    // 1. Mutually referencing links ("Billion Laughs" O((k+1)^N) under iterative replace)
+    //    must expand in a single pass without re-scanning substituted values.
+    let mut link_xml = String::new();
+    let names = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11"];
+    for (idx, name) in names.iter().enumerate() {
+        let mut body = String::new();
+        for (other_idx, other) in names.iter().enumerate() {
+            if other_idx != idx {
+                for _ in 0..4 {
+                    body.push('$');
+                    body.push_str(other);
+                    body.push('$');
+                }
+            }
+        }
+        link_xml.push_str(&format!(
+            r#"<link name="{name}" type="link_plain"><plain><![CDATA[{body}]]></plain></link>"#
+        ));
+    }
+    let bomb_xml = format!(
+        r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA[$l0$ $l1$ $l2$]]></template><link_list>{link_xml}</link_list></content_template></sysmsgtemplate></sysmsg>"#
+    );
+    let parsed = parse_rich_message(10002, 0, &bomb_xml, &caps)
+        .readable_text
+        .expect("sysmsgtemplate must still produce bounded text");
+    assert!(
+        parsed.len() <= 64 * 1024,
+        "output exceeded 64 KiB cap: {} bytes",
+        parsed.len()
+    );
+    // Single-pass expansion leaves substituted `$l1$` tokens verbatim rather than re-expanding them.
+    assert!(parsed.contains("$l1$"));
+
+    // 2. Single-link repetition blowup must respect the hard 64 KiB byte cap (including multi-byte UTF-8).
+    let repeat_template = "$big$".repeat(4_000);
+    let big_val = "中".repeat(500); // 1,500 bytes each -> 6 MiB uncapped
+    let quadratic_xml = format!(
+        r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA[{repeat_template}]]></template><link_list><link name="big" type="link_plain"><plain><![CDATA[{big_val}]]></plain></link></link_list></content_template></sysmsgtemplate></sysmsg>"#
+    );
+    let capped = parse_rich_message(10002, 0, &quadratic_xml, &caps)
+        .readable_text
+        .expect("capped template output must be Some");
+    assert!(
+        capped.len() <= 64 * 1024,
+        "single-link repetition exceeded 64 KiB cap: {} bytes",
+        capped.len()
+    );
+    assert!(capped.len() >= 64 * 1024 - 3);
+
+    // 3. Literal `$` currency text before a valid `$name$` token must not swallow the token.
+    let dollar_xml = r#"<sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA[]]></plain><template><![CDATA[Paid $100 to $username$]]></template><link_list><link name="username" type="link_plain"><plain><![CDATA[Alice]]></plain></link></link_list></content_template></sysmsgtemplate></sysmsg>"#;
+    assert_eq!(
+        parse_rich_message(10002, 0, dollar_xml, &caps)
+            .readable_text
+            .as_deref(),
+        Some("Paid $100 to Alice")
+    );
+}
+
+#[test]
+fn forwarded_record_caps_deep_direct_dataitem_nesting_and_item_count() {
+    fn json_nesting_depth(val: &serde_json::Value) -> usize {
+        match val.get("items").and_then(|v| v.as_array()) {
+            Some(children) if !children.is_empty() => {
+                1 + children.iter().map(json_nesting_depth).max().unwrap_or(0)
+            }
+            _ => 1,
+        }
+    }
+
+    fn count_json_items(items: &[serde_json::Value]) -> usize {
+        items
+            .iter()
+            .map(|v| {
+                1 + v
+                    .get("items")
+                    .and_then(|c| c.as_array())
+                    .map(|arr| count_json_items(arr))
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    // 1. 5,000-deep direct <dataitem> nesting must never stack-overflow during parse,
+    //    JSON serialization, or drop.
+    let depth = 5_000usize;
+    let mut deep_xml = String::with_capacity(depth * 60 + 128);
+    deep_xml.push_str("<msg><appmsg><title>Deep Forward</title><recordinfo><datalist>");
+    for i in 0..depth {
+        deep_xml.push_str(&format!(
+            r#"<dataitem datatype="17" dataid="d{i}"><sourcename>U{i}</sourcename><datadesc>L{i}</datadesc>"#
+        ));
+    }
+    for _ in 0..depth {
+        deep_xml.push_str("</dataitem>");
+    }
+    deep_xml.push_str("</datalist></recordinfo></appmsg></msg>");
+
+    let (title, items) = extract_forwarded_record(&deep_xml);
+    assert_eq!(title.as_deref(), Some("Deep Forward"));
+    assert_eq!(items.len(), 1);
+    let max_depth = json_nesting_depth(&items[0]);
+    assert!(
+        max_depth <= 12,
+        "direct <dataitem> nesting must be capped at <= 12, got {max_depth}"
+    );
+    let serialized = serde_json::to_string(&items).expect("bounded JSON must serialize cleanly");
+    assert!(!serialized.is_empty());
+    drop(items);
+
+    // 2. Wide forward with > 500 items must cap total extracted items at 500.
+    let mut wide_xml = String::from("<msg><appmsg><title>Wide Forward</title><recordinfo><datalist>");
+    for i in 0..800usize {
+        wide_xml.push_str(&format!(
+            r#"<dataitem datatype="1" dataid="w{i}"><sourcename>User</sourcename><datadesc>Msg {i}</datadesc></dataitem>"#
+        ));
+    }
+    wide_xml.push_str("</datalist></recordinfo></appmsg></msg>");
+    let (_, wide_items) = extract_forwarded_record(&wide_xml);
+    assert_eq!(
+        count_json_items(&wide_items),
+        500,
+        "total forwarded items must be capped at 500"
+    );
+}

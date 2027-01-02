@@ -15,8 +15,8 @@ use crate::wechat::{
     normalize::{
         best_available_quality_for_role, column_exists, decode_content_bytes,
         extract_media_md5_from_packed, extract_xml_attr_md5, find_chat_file_targeted, md5_hex,
-        normalize_wechat_message, table_exists, targeted_media_candidates, NormalizeMessageInput,
-        RawMsgRow, SenderHint,
+        normalize_wechat_message, path_stays_within_root, resolve_existing_file_within_root,
+        table_exists, targeted_media_candidates, NormalizeMessageInput, RawMsgRow, SenderHint,
     },
     PendingUpgrade, TableCursor,
 };
@@ -399,6 +399,7 @@ pub(super) fn process_msg_rows(
                     let role = if msg_type == 3 { "image" } else { "video" };
                     let room_md5 = table
                         .strip_prefix("Msg_")
+                        .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_else(|| md5_hex(room_id));
                     let media_md5 = raw
@@ -435,7 +436,12 @@ pub(super) fn process_msg_rows(
                         if resolved_pair.is_none() {
                             media_index.ensure_hardlinks(voices.key_cache)?;
                             if let Some(hl_paths) = media_index.hardlink_map.get(&md5_lower) {
-                                append_unique_paths(&mut candidates, hl_paths);
+                                let safe_hl: Vec<_> = hl_paths
+                                    .iter()
+                                    .filter(|p| path_stays_within_root(media_index.wechat_dir, p))
+                                    .cloned()
+                                    .collect();
+                                append_unique_paths(&mut candidates, &safe_hl);
                             }
                             if best_available_quality_for_role(&candidates, role) >= 2 {
                                 let xor = media_index.xor_tail();
@@ -454,7 +460,12 @@ pub(super) fn process_msg_rows(
                         if resolved_pair.is_none() {
                             media_index.ensure_dirs_indexed();
                             if let Some(idx_paths) = media_index.hardlink_map.get(&md5_lower) {
-                                append_unique_paths(&mut candidates, idx_paths);
+                                let safe_idx: Vec<_> = idx_paths
+                                    .iter()
+                                    .filter(|p| path_stays_within_root(media_index.wechat_dir, p))
+                                    .cloned()
+                                    .collect();
+                                append_unique_paths(&mut candidates, &safe_idx);
                             }
                             let xor = if best_available_quality_for_role(&candidates, role) > 0 {
                                 media_index.xor_tail()
@@ -474,7 +485,15 @@ pub(super) fn process_msg_rows(
                             let candidate_paths = media_index
                                 .hardlink_map
                                 .get(&md5_lower)
-                                .cloned()
+                                .map(|paths| {
+                                    paths
+                                        .iter()
+                                        .filter(|p| {
+                                            path_stays_within_root(media_index.wechat_dir, p)
+                                        })
+                                        .cloned()
+                                        .collect()
+                                })
                                 .unwrap_or_default();
                             upsert_pending_upgrade(
                                 pending_upgrades,
@@ -511,6 +530,9 @@ pub(super) fn process_msg_rows(
                         .or_else(|| {
                             media_index.ensure_dirs_indexed();
                             media_index.msg_thumbs.get(&(room_md5, local_id)).cloned()
+                        })
+                        .and_then(|tp| {
+                            resolve_existing_file_within_root(media_index.wechat_dir, &tp)
                         });
                         if let Some(tp) = thumb_path {
                             if let Ok(raw) = fs::read(&tp) {
@@ -555,14 +577,23 @@ pub(super) fn process_msg_rows(
                                 now_secs,
                             )
                             .and_then(|fp| {
+                                resolve_existing_file_within_root(media_index.wechat_dir, &fp)
+                            })
+                            .and_then(|fp| {
                                 try_stage_chat_file(&fp, fname, "main", &mut out.staged_blobs)
                             })
                             .or_else(|| {
                                 media_index.ensure_dirs_indexed();
                                 lookup_chat_file(&media_index.files_by_name, fname, create_time)
                                     .and_then(|fp| {
-                                        try_stage_chat_file(
+                                        resolve_existing_file_within_root(
+                                            media_index.wechat_dir,
                                             fp,
+                                        )
+                                    })
+                                    .and_then(|fp| {
+                                        try_stage_chat_file(
+                                            &fp,
                                             fname,
                                             "main",
                                             &mut out.staged_blobs,
@@ -597,6 +628,13 @@ pub(super) fn process_msg_rows(
                     {
                         media_index.ensure_hardlinks(voices.key_cache)?;
                         media_index.ensure_dirs_indexed();
+                        let wechat_root = media_index.wechat_dir;
+                        for paths in media_index.hardlink_map.values_mut() {
+                            paths.retain(|p| path_stays_within_root(wechat_root, p));
+                        }
+                        media_index
+                            .files_by_name
+                            .retain(|_, p| path_stays_within_root(wechat_root, p));
                         let xor = media_index.xor_tail();
                         stage_macos_forwarded_media(
                             ctx.body_raw,

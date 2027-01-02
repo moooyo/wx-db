@@ -126,7 +126,10 @@ struct WebState {
     api_token: Option<String>,
     sync_token: Option<String>,
     no_auth: bool,
-    login_failures: Mutex<VecDeque<Instant>>,
+    session_key: [u8; 32],
+    revoked_sessions: Mutex<HashMap<String, u64>>,
+    auth_rate_limiter: Mutex<AuthRateLimiter>,
+    sync_decode_sem: Arc<tokio::sync::Semaphore>,
     maintenance: MaintenanceRegistry,
     ffmpeg_available: bool,
     silk_decoder_available: bool,
@@ -219,7 +222,10 @@ impl WebState {
             api_token: cleaned_api,
             sync_token: cleaned_sync,
             no_auth,
-            login_failures: Mutex::new(VecDeque::new()),
+            session_key: generate_session_key(),
+            revoked_sessions: Mutex::new(HashMap::new()),
+            auth_rate_limiter: Mutex::new(AuthRateLimiter::new()),
+            sync_decode_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYNC_DECODES)),
             maintenance: MaintenanceRegistry::from_persisted(persisted_jobs),
             ffmpeg_available,
             silk_decoder_available,
@@ -663,9 +669,12 @@ pub async fn serve(
             "disabled (set WX_DB_SYNC_TOKEN)"
         }
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     // Signal background maintenance and coalesced search flush loops to stop and wait briefly.
     let _ = shutdown_tx.send(true);

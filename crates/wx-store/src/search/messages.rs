@@ -19,6 +19,8 @@ use crate::{
 
 const SAME_IMAGE_CANDIDATE_CAP: usize = 2_048;
 const TAGGED_SEARCH_CANDIDATE_CAP: usize = 10_000;
+/// Hard upper bound on per-request search page size to prevent OOM and full-table scans.
+pub const MAX_SEARCH_LIMIT: usize = 200;
 
 /// One-shot read-only message search (used by CLI).
 pub fn search_messages(db: &ArchiveDb, q: &MessageSearchQuery) -> Result<MessageSearchResponse> {
@@ -32,7 +34,11 @@ fn execute_tagged_message_search(
     q: &MessageSearchQuery,
     tag: &str,
 ) -> Result<MessageSearchResponse> {
-    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let limit = if q.limit == 0 {
+        30
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    };
     let offset: usize = q
         .cursor
         .as_deref()
@@ -180,7 +186,7 @@ fn execute_tagged_message_search(
             fallback: used_fallback,
         });
     }
-    let end = (offset + limit).min(total);
+    let end = offset.saturating_add(limit).min(total);
     let page_ids = &matched_ids[offset..end];
     let mut hits = hydrate_message_hits_by_ids(
         db,
@@ -210,7 +216,11 @@ pub(super) fn execute_message_search_ids(
     cached_maps: Option<&OrdMaps>,
     on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
 ) -> Result<MessageIdSearchResponse> {
-    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let limit = if q.limit == 0 {
+        30
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    };
     let has_filter = q.room.is_some()
         || q.sender.is_some()
         || q.after.is_some()
@@ -453,7 +463,11 @@ pub(super) fn execute_message_search(
     cached_maps: Option<&OrdMaps>,
     on_full_fallback: Option<&mut dyn FnMut(&OrdMaps)>,
 ) -> Result<MessageSearchResponse> {
-    let limit = if q.limit == 0 { 30 } else { q.limit };
+    let limit = if q.limit == 0 {
+        30
+    } else {
+        q.limit.min(MAX_SEARCH_LIMIT)
+    };
     if q.same_image {
         ensure!(
             !q.relevance,
@@ -467,7 +481,9 @@ pub(super) fn execute_message_search(
 
     if let Some(tag) = q.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if q.text.trim().is_empty() {
-            return db.filter_messages(q);
+            let mut clamped_q = q.clone();
+            clamped_q.limit = limit;
+            return db.filter_messages(&clamped_q);
         }
         return execute_tagged_message_search(db, reader, q, tag);
     }
@@ -1199,4 +1215,85 @@ fn verify_and_hydrate_same_image(
         semantic: false,
     };
     Ok(Some((hit, room_id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{IngestRecord, MessageInput};
+
+    #[test]
+    fn message_search_and_tagged_search_clamp_extreme_limit_without_panic() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = ArchiveDb::init(dir.path(), "owner")?;
+        let records: Vec<_> = (1..=3i64)
+            .map(|id| {
+                IngestRecord::Message(MessageInput {
+                    msg_key: format!("srv:room:{id}"),
+                    source_key: None,
+                    room_id: "room".into(),
+                    sender: "alice".into(),
+                    server_id: Some(id),
+                    msg_type: 1,
+                    sub_type: 0,
+                    sent_ts: 1_700_000_000 + id,
+                    sort_seq: id,
+                    outgoing: false,
+                    recalled: false,
+                    text: format!("wx-data-004 probe {id}"),
+                    reply_to_key: None,
+                    forwarded_json: None,
+                    recall_target_server_id: None,
+                    raw_json: "{}".into(),
+                    attachments: vec![],
+                })
+            })
+            .collect();
+        db.ingest_batch(&records)?;
+        crate::search::sync_dirty(&db)?;
+
+        // Tag all 3 messages.
+        let ids: Vec<i64> = {
+            let mut stmt = db.conn().prepare("SELECT id FROM messages ORDER BY id")?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for id in ids {
+            db.conn().execute(
+                "INSERT INTO entity_tags (entity_kind, entity_id, tag) VALUES ('message', ?1, 'important')",
+                [id],
+            )?;
+        }
+
+        // 1. Standard Tantivy search with `limit = usize::MAX` must not OOM or panic.
+        let res = search_messages(
+            &db,
+            &MessageSearchQuery {
+                text: "probe".into(),
+                limit: usize::MAX,
+                skip_facets: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(res.total, 3);
+        assert_eq!(res.hits.len(), 3);
+
+        // 2. Tagged search with `offset = 1` and `limit = usize::MAX` must not wrap/panic on slice bounds.
+        let tagged = search_messages(
+            &db,
+            &MessageSearchQuery {
+                text: "probe".into(),
+                tag: Some("important".into()),
+                cursor: Some("t:1".into()),
+                limit: usize::MAX,
+                skip_facets: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(tagged.total, 3);
+        assert_eq!(tagged.hits.len(), 2);
+        Ok(())
+    }
 }

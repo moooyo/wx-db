@@ -834,3 +834,71 @@ fn large_scale_reconcile_preserves_r15_r18_determinism_without_quadratic_blowup(
         .iter()
         .any(|c| c.kind == MatchCandidateKind::FuzzyRefundTarget));
 }
+
+#[test]
+fn csv_export_neutralizes_formula_and_dde_injection_while_preserving_numeric_columns() {
+    let mut o1 = make_expense(
+        "obs:csv-sec-1",
+        "=CMD|' /C calc'!A0",
+        "WX-SEC-1",
+        None,
+        "CNY",
+        12_345,
+        1_742_004_000,
+    );
+    o1.description = Some("+HYPERLINK(\"https://evil.example\")".into());
+    o1.pay_method = Some("-2+3+cmd|' /C calc'!A0".into());
+    o1.category = Some("@SUM(1+1)*cmd|' /C calc'!A0".into());
+    o1.tags = vec!["\t=1+1".into()];
+    o1.remark = Some("\r=2+2".into());
+    o1.discount = Some(Money::new("CNY", 500).unwrap());
+    o1.fee = Some(Money::new("CNY", 100).unwrap());
+
+    // Leading ASCII spaces before a trigger character must also be neutralized.
+    let mut o2 = make_expense(
+        "obs:csv-sec-2",
+        "   =1+1",
+        "WX-SEC-2",
+        None,
+        "CNY",
+        5_000,
+        1_742_004_010,
+    );
+    o2.description = Some("  \tpayload".into());
+    o2.remark = Some("Normal memo with = inside".into());
+
+    let mut report = reconcile(&[o1, o2]).unwrap();
+    // Also verify a negative numeric column (e.g. negative minor amount / unix timestamp) is untouched.
+    report.confirmed_settlements[1].occurred_at = Some(-100);
+
+    let mut bytes = Vec::new();
+    crate::export::write_csv(&report, &mut bytes).unwrap();
+    let csv_text = String::from_utf8(bytes).unwrap();
+    let rows = crate::csv::parse_rfc4180_records(&csv_text);
+    assert_eq!(rows.len(), 3); // header + 2 rows (sorted by occurred_at: -100 first, then 1_742_004_000)
+
+    // Row 1: o2 (occurred_at = -100)
+    let row_o2 = &rows[1];
+    assert_eq!(row_o2[3], "-100", "negative numeric unix timestamp must not be prefixed");
+    assert_eq!(row_o2[7], "50.00", "numeric amount must remain untouched");
+    assert_eq!(row_o2[8], "5000", "numeric amount_minor must remain untouched");
+    assert_eq!(row_o2[11], "'   =1+1", "leading spaces before '=' must be neutralized");
+    assert_eq!(row_o2[12], "'  \tpayload", "leading spaces before tab must be neutralized");
+    assert_eq!(
+        row_o2[16], "Normal memo with = inside",
+        "benign text with embedded '=' must remain untouched"
+    );
+
+    // Row 2: o1 (all 6 trigger prefixes: =, +, -, @, \t, \r)
+    let row_o1 = &rows[2];
+    assert_eq!(row_o1[7], "123.45", "amount column must remain numeric");
+    assert_eq!(row_o1[8], "12345", "amount_minor column must remain numeric");
+    assert_eq!(row_o1[9], "5.00", "discount column must remain numeric");
+    assert_eq!(row_o1[10], "1.00", "fee column must remain numeric");
+    assert_eq!(row_o1[11], "'=CMD|' /C calc'!A0");
+    assert_eq!(row_o1[12], "'+HYPERLINK(\"https://evil.example\")");
+    assert_eq!(row_o1[13], "'-2+3+cmd|' /C calc'!A0");
+    assert_eq!(row_o1[14], "'@SUM(1+1)*cmd|' /C calc'!A0");
+    assert_eq!(row_o1[15], "'\t=1+1");
+    assert_eq!(row_o1[16], "'\r=2+2");
+}

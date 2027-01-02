@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -414,6 +415,7 @@ pub struct WatchSession {
     transport: crate::wechat::spool::HttpSyncTransport,
     spool_dir: PathBuf,
     has_persistent_spool: bool,
+    ephemeral_spool_guard: Option<tempfile::TempDir>,
 }
 
 fn open_watch_collector(cfg: &WatchConfig) -> Result<RealtimeCollector> {
@@ -440,13 +442,19 @@ pub fn open_watch_session(cfg: WatchConfig) -> Result<WatchSession> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("watch session requires a non-empty server_url"))?;
-    let collector = open_watch_collector(&cfg)?;
 
     let has_persistent_spool = cfg.spool_dir.is_some();
-    let spool_dir = cfg
-        .spool_dir
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("wx-db-spool"));
+    let (spool_dir, ephemeral_spool_guard) = match cfg.spool_dir.clone() {
+        Some(dir) => {
+            if fs::symlink_metadata(&dir).is_ok() {
+                crate::wechat::spool::ensure_private_dir(&dir)?;
+            }
+            (dir, None)
+        }
+        None => crate::wechat::spool::resolve_default_spool_dir()?,
+    };
+    let collector = open_watch_collector(&cfg)?;
+
     let mut spool_cfg = crate::wechat::spool::MemorySpoolConfig::new(spool_dir.clone());
     spool_cfg.disk_first = !cfg.pure_memory_mode;
     spool_cfg.max_mem_bytes = cfg.max_mem_mb.max(4) * 1024 * 1024;
@@ -462,6 +470,7 @@ pub fn open_watch_session(cfg: WatchConfig) -> Result<WatchSession> {
         transport,
         spool_dir,
         has_persistent_spool,
+        ephemeral_spool_guard,
     })
 }
 
@@ -519,6 +528,7 @@ pub async fn run_watch_session(
         mut transport,
         spool_dir,
         has_persistent_spool,
+        ephemeral_spool_guard,
     } = session;
 
     let poll_fallback_ms = cfg.poll_ms.max(50);
@@ -1258,6 +1268,7 @@ pub async fn run_watch_session(
             break;
         }
     }
+    drop(ephemeral_spool_guard);
     Ok(())
 }
 

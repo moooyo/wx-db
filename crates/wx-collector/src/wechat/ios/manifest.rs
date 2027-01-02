@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File},
-    io::{Cursor, Read},
+    io::Cursor,
     path::{Path, PathBuf},
 };
 
@@ -15,7 +15,10 @@ use aes::{
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::wechat::normalize::md5_hex;
+use crate::wechat::normalize::{
+    md5_hex, read_bounded, resolve_existing_file_within_root, zstd_decompress_bounded,
+    MAX_ZSTD_DICT_DECOMPRESS_BYTES, MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES,
+};
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 
@@ -49,11 +52,13 @@ pub(super) struct IosRecordMedia {
 pub(super) struct IosDbFiles {
     pub(super) name: String,
     pub(super) is_biz: bool,
+    pub(super) backup_root: PathBuf,
     pub(super) db: PathBuf,
     pub(super) wal: Option<PathBuf>,
 }
 
 pub(super) struct IosBackupIndex {
+    pub(super) backup_root: PathBuf,
     pub(super) account_md5: String,
     pub(super) discovered_accounts: Vec<String>,
     pub(super) contact_db: Option<IosDbFiles>,
@@ -116,10 +121,7 @@ impl ZstdDictPool {
         }
         let dict_id = parse_zstd_frame_dict_id(blob)?;
         if dict_id == 0 {
-            let mut dec = zstd::stream::Decoder::new(Cursor::new(blob))?;
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)?;
-            return Ok(out);
+            return zstd_decompress_bounded(blob, MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES);
         }
         let Some(dict) = self.dicts.get(&dict_id) else {
             bail!(
@@ -128,9 +130,8 @@ impl ZstdDictPool {
             );
         };
         let mut dec = zstd::stream::Decoder::with_prepared_dictionary(Cursor::new(blob), dict)?;
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)?;
-        Ok(out)
+        dec.window_log_max(24)?;
+        read_bounded(dec, MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES)
     }
 }
 
@@ -143,15 +144,19 @@ fn default_dict_dir() -> Option<PathBuf> {
 /// Load a plaintext Zstd dictionary (`37 a4 30 ec`) or decrypt a WeChat IPA `*.zstd`
 /// dictionary (AES-256-CBC with key = ASCII hex of `md5("WCKey")`, zero IV, then Zstd frame).
 fn load_or_decrypt_zstd_dict(path: &Path) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    ensure!(
+        meta.len() <= MAX_ZSTD_DICT_DECOMPRESS_BYTES as u64,
+        "Zstd dictionary {} exceeds size limit of {} bytes",
+        path.display(),
+        MAX_ZSTD_DICT_DECOMPRESS_BYTES
+    );
     let raw = fs::read(path)?;
     if raw.len() >= 8 && raw[..4] == ZSTD_DICT_MAGIC {
         return Ok(raw);
     }
     if raw.len() >= 4 && raw[..4] == ZSTD_FRAME_MAGIC {
-        let mut dec = zstd::stream::Decoder::new(Cursor::new(&raw))?;
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out)?;
-        return Ok(out);
+        return zstd_decompress_bounded(&raw, MAX_ZSTD_DICT_DECOMPRESS_BYTES);
     }
     ensure!(
         raw.len() >= 16 && raw.len() % 16 == 0,
@@ -179,9 +184,7 @@ fn load_or_decrypt_zstd_dict(path: &Path) -> Result<Vec<u8>> {
             slice = &slice[..slice.len() - p];
         }
     }
-    let mut zdec = zstd::stream::Decoder::new(Cursor::new(slice))?;
-    let mut out = Vec::new();
-    zdec.read_to_end(&mut out)?;
+    let out = zstd_decompress_bounded(slice, MAX_ZSTD_DICT_DECOMPRESS_BYTES)?;
     ensure!(
         out.len() >= 8 && out[..4] == ZSTD_DICT_MAGIC,
         "decrypted {} is not a valid Zstd dictionary",
@@ -222,13 +225,40 @@ fn parse_zstd_frame_dict_id(blob: &[u8]) -> Result<u32> {
 // Manifest.db indexing & WAL-safe SQLite opening
 // ---------------------------------------------------------------------------
 
+/// Validate an iOS `Manifest.db` `fileID` as a strict 40-character ASCII hex SHA-1 digest.
+pub(super) fn is_valid_ios_file_id(file_id: &str) -> bool {
+    file_id.len() == 40 && file_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolve `<backup_root>/<fileID[0..2]>/<fileID>`, rejecting malformed IDs, symlinks, and any
+/// target escaping `canonical_backup_dir`.
+pub(super) fn resolve_ios_backup_file(
+    canonical_backup_dir: &Path,
+    file_id: &str,
+) -> Option<PathBuf> {
+    if !is_valid_ios_file_id(file_id) {
+        return None;
+    }
+    let phys = canonical_backup_dir.join(&file_id[..2]).join(file_id);
+    resolve_existing_file_within_root(canonical_backup_dir, &phys)
+}
+
 pub(super) fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBackupIndex> {
-    let manifest_path = backup_dir.join("Manifest.db");
-    ensure!(
-        manifest_path.is_file(),
-        "Manifest.db not found in {} (pass the UDID backup folder after Finder backup completes)",
-        backup_dir.display()
-    );
+    let canonical_backup_dir = fs::canonicalize(backup_dir).with_context(|| {
+        format!(
+            "Manifest.db not found in {} (pass the UDID backup folder after Finder backup completes)",
+            backup_dir.display()
+        )
+    })?;
+    let manifest_raw = canonical_backup_dir.join("Manifest.db");
+    let Some(manifest_path) =
+        resolve_existing_file_within_root(&canonical_backup_dir, &manifest_raw)
+    else {
+        bail!(
+            "Manifest.db not found or is an invalid symlink in {} (pass the UDID backup folder after Finder backup completes)",
+            backup_dir.display()
+        );
+    };
 
     let conn = Connection::open_with_flags(&manifest_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| {
@@ -261,7 +291,7 @@ pub(super) fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBacku
     while let Some(r) = rows.next()? {
         let file_id: String = r.get(0)?;
         let rel: String = r.get(1)?;
-        if file_id.len() < 2 {
+        if !is_valid_ios_file_id(&file_id) {
             continue;
         }
         if let Some(after_docs) = rel.strip_prefix("Documents/") {
@@ -274,10 +304,9 @@ pub(super) fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBacku
         let Some(sub) = rel.strip_prefix(&prefix) else {
             continue;
         };
-        let phys = backup_dir.join(&file_id[..2]).join(&file_id);
-        if !phys.is_file() {
+        let Some(phys) = resolve_ios_backup_file(&canonical_backup_dir, &file_id) else {
             continue;
-        }
+        };
 
         // Track SQLite DBs (and companion -wal) under DB/, Brand/, wc/, Emoticon/DB/, session/.
         if matches_tracked_db_rel(sub) {
@@ -432,6 +461,7 @@ pub(super) fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBacku
         let entry = IosDbFiles {
             name: rel_key.clone(),
             is_biz,
+            backup_root: canonical_backup_dir.clone(),
             db: db_path,
             wal,
         };
@@ -454,6 +484,7 @@ pub(super) fn index_ios_backup(backup_dir: &Path, wxid: &str) -> Result<IosBacku
     message_dbs.sort_by(|a, b| message_db_sort_key(&a.name).cmp(&message_db_sort_key(&b.name)));
 
     Ok(IosBackupIndex {
+        backup_root: canonical_backup_dir,
         account_md5,
         discovered_accounts: discovered_set.into_iter().collect(),
         contact_db,
@@ -506,9 +537,30 @@ fn message_db_sort_key(name: &str) -> (u8, u64, &str) {
 }
 
 pub(super) fn open_ios_sqlite(files: &IosDbFiles) -> Result<Connection> {
-    let db = File::open(&files.db).with_context(|| format!("failed to open {}", files.name))?;
-    let wal = files.wal.as_ref().map(File::open).transpose()
-        .with_context(|| format!("failed to open WAL for {}", files.name))?;
+    let safe_db = resolve_existing_file_within_root(&files.backup_root, &files.db)
+        .with_context(|| {
+            format!(
+                "refusing to open {} outside iOS backup root or via symlink",
+                files.name
+            )
+        })?;
+    let db = File::open(&safe_db).with_context(|| format!("failed to open {}", files.name))?;
+    let wal = match files.wal.as_ref() {
+        Some(wal_path) => {
+            let safe_wal = resolve_existing_file_within_root(&files.backup_root, wal_path)
+                .with_context(|| {
+                    format!(
+                        "refusing to open WAL for {} outside iOS backup root or via symlink",
+                        files.name
+                    )
+                })?;
+            Some(
+                File::open(&safe_wal)
+                    .with_context(|| format!("failed to open WAL for {}", files.name))?,
+            )
+        }
+        None => None,
+    };
     wx_sqlcipher_vfs::open_readonly_snapshot(db, wal, None)
         .with_context(|| format!("failed to open {} via read-only VFS", files.name))
 }
@@ -521,4 +573,129 @@ pub(super) fn list_ios_chat_tables(conn: &Connection) -> Result<Vec<String>> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ios_file_id_strictly() {
+        assert!(is_valid_ios_file_id(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        assert!(is_valid_ios_file_id(
+            "0123456789ABCDEF0123456789ABCDEF01234567"
+        ));
+        assert!(!is_valid_ios_file_id(""));
+        assert!(!is_valid_ios_file_id("short"));
+        assert!(!is_valid_ios_file_id("/Users/victim/.ssh/id_rsa"));
+        assert!(!is_valid_ios_file_id(
+            "../../../../Users/victim/.ssh/id_rsa0000"
+        ));
+        // Non-ASCII multi-byte UTF-8 must be rejected cleanly without panicking on slicing.
+        assert!(!is_valid_ios_file_id("\u{4e2d}\u{6587}\u{4e2d}\u{6587}"));
+        assert!(!is_valid_ios_file_id(
+            "0123456789abcdef0123456789abcdef0123456g"
+        ));
+    }
+
+    #[test]
+    fn index_ios_backup_rejects_traversal_non_ascii_and_symlink_file_ids() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let backup_dir = tmp.path().join("backup");
+        fs::create_dir_all(&backup_dir)?;
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, b"private-ssh-key")?;
+
+        let wxid = "wxid_owner";
+        let acct_md5 = md5_hex(wxid);
+        let peer_md5 = md5_hex("wxid_peer");
+
+        let manifest = Connection::open(backup_dir.join("Manifest.db"))?;
+        manifest.execute(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER)",
+            [],
+        )?;
+
+        // 1. Absolute path fileID
+        manifest.execute(
+            "INSERT INTO Files VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![
+                secret.to_string_lossy().to_string(),
+                WECHAT_IOS_DOMAIN,
+                format!("Documents/{acct_md5}/Audio/{peer_md5}/1.aud")
+            ],
+        )?;
+        // 2. Relative traversal fileID
+        manifest.execute(
+            "INSERT INTO Files VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![
+                "../../secret.txt",
+                WECHAT_IOS_DOMAIN,
+                format!("Documents/{acct_md5}/Audio/{peer_md5}/2.aud")
+            ],
+        )?;
+        // 3. Multi-byte UTF-8 fileID (previously panicked on `&file_id[..2]`)
+        manifest.execute(
+            "INSERT INTO Files VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![
+                "\u{4e2d}\u{6587}\u{8def}\u{5f84}",
+                WECHAT_IOS_DOMAIN,
+                format!("Documents/{acct_md5}/Audio/{peer_md5}/3.aud")
+            ],
+        )?;
+
+        // 4. Symlinked valid 40-hex fileID escaping backup_dir (Unix)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_fid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let shard = backup_dir.join("aa");
+            fs::create_dir_all(&shard)?;
+            symlink(&secret, shard.join(sym_fid))?;
+            manifest.execute(
+                "INSERT INTO Files VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![
+                    sym_fid,
+                    WECHAT_IOS_DOMAIN,
+                    format!("Documents/{acct_md5}/Audio/{peer_md5}/4.aud")
+                ],
+            )?;
+        }
+
+        // 5. Valid in-root 40-hex fileID
+        let ok_fid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let ok_shard = backup_dir.join("bb");
+        fs::create_dir_all(&ok_shard)?;
+        fs::write(ok_shard.join(ok_fid), b"#!SILK_V3ok")?;
+        manifest.execute(
+            "INSERT INTO Files VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![
+                ok_fid,
+                WECHAT_IOS_DOMAIN,
+                format!("Documents/{acct_md5}/Audio/{peer_md5}/5.aud")
+            ],
+        )?;
+
+        let idx = index_ios_backup(&backup_dir, wxid)?;
+        assert_eq!(idx.voices.len(), 1);
+        assert!(idx.voices.contains_key(&(peer_md5, 5)));
+        Ok(())
+    }
+
+    #[test]
+    fn zstd_dict_pool_rejects_decompression_bomb() -> Result<()> {
+        let pool = ZstdDictPool {
+            dicts: HashMap::new(),
+            loaded_ids: Vec::new(),
+        };
+        let bomb_plain = vec![0u8; MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES + 4096];
+        let bomb = zstd::stream::encode_all(Cursor::new(&bomb_plain), 1)?;
+        assert!(pool.decompress(&bomb).is_err());
+
+        let ok = zstd::stream::encode_all(Cursor::new(b"safe ios msg"), 1)?;
+        assert_eq!(pool.decompress(&ok)?, b"safe ios msg");
+        Ok(())
+    }
 }

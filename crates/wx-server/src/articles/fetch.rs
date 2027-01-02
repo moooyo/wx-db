@@ -830,10 +830,27 @@ async fn fetch_one<P: FnMut(u64, u64)>(
     let cached_html = if row.capture_state == "partial" {
         if let Some(sha) = &row.html_sha256 {
             let path = objects::object_path(paths, sha).map_err(|_| FetchOneError::Transient)?;
-            tokio::fs::read(&path)
-                .await
-                .ok()
-                .map(|bytes| (bytes, Some(sha.clone())))
+            match tokio::fs::metadata(&path).await {
+                Ok(meta) => {
+                    if meta.len() > MAX_HTML_BYTES as u64 {
+                        return Err(FetchOneError::Permanent);
+                    }
+                    use tokio::io::AsyncReadExt as _;
+                    let file = tokio::fs::File::open(&path)
+                        .await
+                        .map_err(|_| FetchOneError::Transient)?;
+                    let mut bytes = Vec::with_capacity(meta.len() as usize);
+                    file.take((MAX_HTML_BYTES as u64).saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .await
+                        .map_err(|_| FetchOneError::Transient)?;
+                    if bytes.len() > MAX_HTML_BYTES {
+                        return Err(FetchOneError::Permanent);
+                    }
+                    Some((bytes, Some(sha.clone())))
+                }
+                Err(_) => None,
+            }
         } else {
             None
         }

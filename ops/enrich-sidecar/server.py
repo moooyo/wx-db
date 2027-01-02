@@ -15,6 +15,7 @@ Features:
 
 import atexit
 from concurrent.futures import ThreadPoolExecutor
+import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -30,13 +31,24 @@ import tempfile
 import threading
 import time
 import uuid
+import warnings
+
+OCR_MAX_PIXELS = max(1, int(os.environ.get("OCR_MAX_PIXELS", str(25_000_000))))
+OCR_MAX_IMAGE_DIM = max(1, int(os.environ.get("OCR_MAX_IMAGE_DIM", "16384")))
+
+# Configure OpenCV decompression-bomb bounds before importing cv2 so imgcodecs
+# rejects oversized images prior to allocating pixel buffers.
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", str(OCR_MAX_PIXELS))
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_WIDTH", str(OCR_MAX_IMAGE_DIM))
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_HEIGHT", str(OCR_MAX_IMAGE_DIM))
 
 import cv2
 import numpy as np
 from PIL import Image, ImageFile
 from rapidocr import ModelType, OCRVersion, RapidOCR
 
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+Image.MAX_IMAGE_PIXELS = OCR_MAX_PIXELS
+ImageFile.LOAD_TRUNCATED_IMAGES = False
 
 
 class _SuppressEmptyOcrWarning(logging.Filter):
@@ -77,6 +89,14 @@ HTTP_MAX_WORKERS = max(
     4, int(os.environ.get("HTTP_MAX_WORKERS", str(max(32, OCR_CONCURRENCY * 8))))
 )
 HTTP_KEEPALIVE_TIMEOUT = max(1.0, float(os.environ.get("HTTP_KEEPALIVE_TIMEOUT", "15")))
+MAX_REQUEST_BYTES = max(1, int(os.environ.get("MAX_REQUEST_BYTES", str(64 * 1024 * 1024))))
+MAX_OCR_REQUEST_BYTES = max(
+    1, int(os.environ.get("MAX_OCR_REQUEST_BYTES", str(32 * 1024 * 1024)))
+)
+MAX_EMBED_REQUEST_BYTES = max(
+    1, int(os.environ.get("MAX_EMBED_REQUEST_BYTES", str(4 * 1024 * 1024)))
+)
+ENRICH_AUTH_TOKEN = os.environ.get("ENRICH_AUTH_TOKEN", "").strip()
 
 BIND_ADDR = os.environ.get("ENRICH_BIND", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8788"))
@@ -115,6 +135,14 @@ _embed_last_used = 0.0
 
 class TransientError(RuntimeError):
     """Retryable upstream/subprocess failure mapped to HTTP 503."""
+
+
+class ClientError(RuntimeError):
+    """Deterministic client error mapped to an explicit 4xx HTTP status."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
 
 def _resolve_ocr_version():
@@ -165,14 +193,86 @@ def _prewarm_ocr_engines():
         print(f"ocr engine prewarm failed: {exc}", file=sys.stderr, flush=True)
 
 
-def run_ocr(raw_bytes: bytes) -> dict:
+def _check_image_dimensions(width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        raise ClientError(400, "invalid image dimensions")
+    if width > OCR_MAX_IMAGE_DIM or height > OCR_MAX_IMAGE_DIM:
+        raise ClientError(
+            413,
+            f"image dimensions {width}x{height} exceed max side {OCR_MAX_IMAGE_DIM}",
+        )
+    pixels = width * height
+    if pixels > OCR_MAX_PIXELS:
+        raise ClientError(
+            413,
+            f"image pixel count {pixels} ({width}x{height}) exceeds limit {OCR_MAX_PIXELS}",
+        )
+
+
+def _precheck_image_header(raw_bytes: bytes) -> None:
+    """Inspect image dimensions lazily via Pillow without decompressing pixel buffers."""
+    if not raw_bytes:
+        raise ClientError(400, "empty image payload")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                w, h = img.size
+    except Image.DecompressionBombError as exc:
+        raise ClientError(413, f"image exceeds pixel limit: {exc}") from exc
+    except Exception:
+        # Format may be unsupported by Pillow or malformed; let OpenCV / fallback decode handle it.
+        return
+    _check_image_dimensions(int(w), int(h))
+
+
+def _decode_image(raw_bytes: bytes, *, prechecked: bool = False) -> np.ndarray:
+    if not prechecked:
+        _precheck_image_header(raw_bytes)
+
     # OpenCV imdecode tolerates trailing padding bytes after PNG IEND / JPEG EOI.
     arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    try:
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    except cv2.error as exc:
+        msg = str(exc)
+        if (
+            "CV_IO_MAX_IMAGE" in msg
+            or "OPENCV_IO_MAX_IMAGE" in msg
+            or "validateInputImageSize" in msg
+        ):
+            raise ClientError(413, f"image exceeds pixel/dimension limit: {msg}") from exc
+        raise ClientError(400, f"failed to decode image: {msg}") from exc
+
     if bgr is not None:
+        h, w = bgr.shape[:2]
+        _check_image_dimensions(int(w), int(h))
+        if OCR_MAX_SIDE > 0:
+            longest = max(h, w)
+            if longest > OCR_MAX_SIDE:
+                scale = OCR_MAX_SIDE / float(longest)
+                bgr = cv2.resize(
+                    bgr,
+                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    else:
-        rgb = np.array(Image.open(io.BytesIO(raw_bytes)).convert("RGB"))
+        del bgr
+        return rgb
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                w, h = img.size
+                _check_image_dimensions(int(w), int(h))
+                rgb = np.array(img.convert("RGB"))
+    except ClientError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ClientError(413, f"image exceeds pixel limit: {exc}") from exc
+    except Exception as exc:
+        raise ClientError(400, f"failed to decode image: {exc}") from exc
 
     if OCR_MAX_SIDE > 0:
         h, w = rgb.shape[:2]
@@ -184,11 +284,22 @@ def run_ocr(raw_bytes: bytes) -> dict:
                 (max(1, int(w * scale)), max(1, int(h * scale))),
                 interpolation=cv2.INTER_AREA,
             )
+    return rgb
+
+
+def run_ocr(raw_bytes: bytes) -> dict:
+    # Reject oversized images from header metadata before occupying an OCR concurrency slot.
+    _precheck_image_header(raw_bytes)
 
     engines = _get_ocr_engines()
     engine = engines[0] if len(engines) == 1 else engines[next(_ocr_rr_counter) % len(engines)]
     with _ocr_semaphore:
-        res = engine(rgb)
+        rgb = None
+        try:
+            rgb = _decode_image(raw_bytes, prechecked=True)
+            res = engine(rgb)
+        finally:
+            rgb = None
 
     txts = getattr(res, "txts", None)
     if not txts:
@@ -731,7 +842,13 @@ class Handler(BaseHTTPRequestHandler):
         self.server.unmark_socket_idle(self.connection)
         return super().parse_request()
 
-    def _send_json(self, status: int, obj: dict, close: bool = False):
+    def _send_json(
+        self,
+        status: int,
+        obj: dict,
+        close: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         client_wants_close = (self.headers.get("Connection") or "").lower() == "close"
         should_close = close or client_wants_close or self.server.shutting_down.is_set()
@@ -740,6 +857,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         if should_close:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -747,6 +867,59 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
+    def _check_auth(self, close_on_fail: bool = False) -> bool:
+        expected = ENRICH_AUTH_TOKEN
+        if not expected:
+            return True
+        auth = self.headers.get("Authorization") or ""
+        scheme, sep, token = auth.partition(" ")
+        if (
+            sep != " "
+            or scheme.lower() != "bearer"
+            or not token
+            or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+        ):
+            self._send_json(
+                401,
+                {"error": "unauthorized"},
+                close=close_on_fail,
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        return True
+
+    def _read_body(self, max_bytes: int | None = None) -> bytes | None:
+        limit = MAX_REQUEST_BYTES if max_bytes is None else min(max_bytes, MAX_REQUEST_BYTES)
+        if self.headers.get("Transfer-Encoding"):
+            self._send_json(
+                400, {"error": "chunked transfer encoding not supported"}, close=True
+            )
+            return None
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) != 1:
+            self._send_json(400, {"error": "invalid content length"}, close=True)
+            return None
+        cl_str = cl_values[0].strip()
+        if not cl_str or not cl_str.isascii() or not cl_str.isdigit():
+            self._send_json(400, {"error": "invalid content length"}, close=True)
+            return None
+        length = int(cl_str)
+        if length <= 0:
+            self._send_json(400, {"error": "invalid content length"}, close=True)
+            return None
+        if length > limit:
+            self._send_json(
+                413,
+                {"error": f"payload too large (max {limit} bytes)"},
+                close=True,
+            )
+            return None
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            self._send_json(400, {"error": "truncated request body"}, close=True)
+            return None
+        return raw
 
     def do_GET(self):
         if self.path == "/health":
@@ -771,10 +944,14 @@ class Handler(BaseHTTPRequestHandler):
                     "ocr_concurrency": OCR_CONCURRENCY,
                     "ocr_workers": OCR_CONCURRENCY,
                     "ocr_max_side": OCR_MAX_SIDE,
+                    "ocr_max_pixels": OCR_MAX_PIXELS,
+                    "max_request_bytes": MAX_REQUEST_BYTES,
                     "http_max_workers": HTTP_MAX_WORKERS,
                 },
             )
         else:
+            if not self._check_auth():
+                return
             self._send_json(404, {"error": "not found"})
 
     def _send_raw_json(self, status: int, body: bytes, close: bool = False):
@@ -794,17 +971,19 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_POST(self):
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            self._send_json(400, {"error": "invalid content length"}, close=True)
+        if not self._check_auth(close_on_fail=True):
             return
-        if length <= 0 or length > 64 * 1024 * 1024:
-            self._send_json(400, {"error": "invalid content length"}, close=True)
+        if self.path == "/ocr":
+            max_bytes = MAX_OCR_REQUEST_BYTES
+        elif self.path == "/transcribe":
+            max_bytes = MAX_REQUEST_BYTES
+        elif self.path in ("/v1/embeddings", "/embed"):
+            max_bytes = MAX_EMBED_REQUEST_BYTES
+        else:
+            self._send_json(404, {"error": "unknown endpoint"}, close=True)
             return
-        raw = self.rfile.read(length)
-        if len(raw) != length:
-            self._send_json(400, {"error": "truncated request body"}, close=True)
+        raw = self._read_body(max_bytes=max_bytes)
+        if raw is None:
             return
         try:
             if self.path == "/ocr":
@@ -814,8 +993,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path in ("/v1/embeddings", "/embed"):
                 status, body = run_embeddings(raw)
                 self._send_raw_json(status, body)
-            else:
-                self._send_json(404, {"error": "unknown endpoint"})
+        except ClientError as exc:
+            self._send_json(exc.status, {"error": str(exc)[:300]})
         except (TransientError, subprocess.TimeoutExpired) as exc:
             print(
                 f"wx-db-enrich transient error on {self.path}: {exc}",

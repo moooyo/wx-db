@@ -235,6 +235,7 @@ pub(super) async fn slow_request_log_middleware(req: Request, next: Next) -> Res
 }
 
 pub(super) async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers
@@ -246,6 +247,11 @@ pub(super) async fn security_headers_middleware(req: Request, next: Next) -> Res
     headers
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    if is_api {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert_with(|| HeaderValue::from_static("no-store"));
+    }
     let is_html = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())

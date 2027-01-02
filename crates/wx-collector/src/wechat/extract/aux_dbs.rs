@@ -16,7 +16,8 @@ use wx_protocol::{
 };
 
 use crate::wechat::normalize::{
-    classify_contact_kind, column_exists, md5_hex, proto_fields, table_exists, ProtoVal,
+    classify_contact_kind, column_exists, is_safe_single_path_component, md5_hex,
+    path_stays_within_root, proto_fields, table_exists, ProtoVal,
 };
 
 pub(super) fn extract_contacts(
@@ -812,6 +813,9 @@ pub(crate) fn push_hardlink_candidate_paths(
     file_name: &str,
     out: &mut Vec<PathBuf>,
 ) {
+    if !is_safe_single_path_component(file_name) {
+        return;
+    }
     let mut rel = wechat_dir.join("msg");
     let is_image = table.starts_with("image_");
     if is_image {
@@ -821,16 +825,28 @@ pub(crate) fn push_hardlink_candidate_paths(
     } else {
         rel = rel.join("file");
     }
-    if let Some(s) = dir1 {
+    if let Some(s) = dir1.filter(|s| !s.is_empty()) {
+        if !is_safe_single_path_component(s) {
+            return;
+        }
         rel = rel.join(s);
     }
-    if let Some(s) = dir2 {
+    if let Some(s) = dir2.filter(|s| !s.is_empty()) {
+        if !is_safe_single_path_component(s) {
+            return;
+        }
         rel = rel.join(s);
     }
     if is_image {
-        out.push(rel.join("Img").join(file_name));
+        let img_cand = rel.join("Img").join(file_name);
+        if path_stays_within_root(wechat_dir, &img_cand) {
+            out.push(img_cand);
+        }
     }
-    out.push(rel.join(file_name));
+    let direct_cand = rel.join(file_name);
+    if path_stays_within_root(wechat_dir, &direct_cand) {
+        out.push(direct_cand);
+    }
 }
 
 pub(super) fn load_hardlinks(
@@ -919,4 +935,104 @@ fn parse_room_data_proto(buf: &[u8]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn push_hardlink_candidate_paths_rejects_traversal_absolute_nul_and_symlinks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let wechat_dir = tmp.path().join("wechat");
+        let safe_img_dir = wechat_dir.join("msg/attach/room_a/2026-12/Img");
+        fs::create_dir_all(&safe_img_dir)?;
+        fs::write(safe_img_dir.join("ok.dat"), b"img")?;
+
+        let secret = tmp.path().join("secret.key");
+        fs::write(&secret, b"super-secret")?;
+        assert!(!path_stays_within_root(&wechat_dir, &secret));
+
+        // Valid relative components succeed.
+        let mut valid = Vec::new();
+        push_hardlink_candidate_paths(
+            &wechat_dir,
+            "image_hardlink_info_v4",
+            Some("room_a"),
+            Some("2026-12"),
+            "ok.dat",
+            &mut valid,
+        );
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0], safe_img_dir.join("ok.dat"));
+
+        // All malicious traversal / absolute / separator / NUL inputs produce zero candidates.
+        for (d1, d2, fname) in [
+            (Some(".."), Some("2026-12"), "secret.key"),
+            (Some("../../etc"), None, "passwd"),
+            (Some("/Users/victim/.ssh"), None, "id_rsa"),
+            (Some("room_a"), Some(".."), "secret.key"),
+            (Some("room_a"), Some("a/b"), "ok.dat"),
+            (Some("room_a"), Some("a\\b"), "ok.dat"),
+            (Some("room_a"), Some("2026-12"), "../secret.key"),
+            (Some("room_a"), Some("2026-12"), "/etc/passwd"),
+            (Some("room_a"), Some("2026-12"), "bad\0file.dat"),
+            (Some("room_a"), Some("2026-12"), ""),
+            (Some("room_a"), Some("2026-12"), ".."),
+        ] {
+            let mut out = Vec::new();
+            push_hardlink_candidate_paths(
+                &wechat_dir,
+                "image_hardlink_info_v4",
+                d1,
+                d2,
+                fname,
+                &mut out,
+            );
+            assert!(
+                out.is_empty(),
+                "expected malicious hardlink ({d1:?}, {d2:?}, {fname:?}) to be rejected, got {out:?}"
+            );
+        }
+
+        // Symlinked directory or file inside msg/attach escaping wechat_dir is rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_file = safe_img_dir.join("escape.dat");
+            symlink(&secret, &sym_file)?;
+            let mut out_file = Vec::new();
+            push_hardlink_candidate_paths(
+                &wechat_dir,
+                "image_hardlink_info_v4",
+                Some("room_a"),
+                Some("2026-12"),
+                "escape.dat",
+                &mut out_file,
+            );
+            assert!(
+                !out_file.contains(&sym_file),
+                "symlinked file inside Img/ must not be returned"
+            );
+
+            let sym_dir = wechat_dir.join("msg/attach/evil_link");
+            symlink(tmp.path(), &sym_dir)?;
+            let mut out_dir = Vec::new();
+            push_hardlink_candidate_paths(
+                &wechat_dir,
+                "image_hardlink_info_v4",
+                Some("evil_link"),
+                None,
+                "secret.key",
+                &mut out_dir,
+            );
+            assert!(
+                out_dir.is_empty(),
+                "symlinked dir1 escaping wechat_dir must yield no candidates"
+            );
+        }
+
+        Ok(())
+    }
 }

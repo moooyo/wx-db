@@ -7,19 +7,26 @@ use quick_xml::{events::Event, Reader};
 pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::Value>) {
     let mut reader = Reader::from_str(xml);
     let mut stack = Vec::new();
+    let mut xml_depth = 0usize;
     let mut outer_title = None;
     let mut recorditem_xml = String::new();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                stack.push(tag);
+                xml_depth = xml_depth.saturating_add(1);
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    stack.push(tag);
+                }
             }
             Ok(Event::End(_)) => {
-                stack.pop();
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    stack.pop();
+                }
+                xml_depth = xml_depth.saturating_sub(1);
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Text(e)) if xml_depth <= MAX_XML_TAG_DEPTH => {
                 if let Ok(t) = e.unescape() {
                     let s = t.trim();
                     if !s.is_empty() {
@@ -33,7 +40,7 @@ pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::V
                     }
                 }
             }
-            Ok(Event::CData(e)) => {
+            Ok(Event::CData(e)) if xml_depth <= MAX_XML_TAG_DEPTH => {
                 let raw = String::from_utf8_lossy(e.as_ref());
                 let s = raw.trim();
                 if !s.is_empty() {
@@ -51,10 +58,11 @@ pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::V
         }
         buf.clear();
     }
+    let mut total_items = 0usize;
     let items = if !recorditem_xml.is_empty() {
-        parse_recordinfo_items_depth(&recorditem_xml, 0)
+        parse_recordinfo_items_depth(&recorditem_xml, 0, &mut total_items)
     } else {
-        parse_recordinfo_items_depth(xml, 0)
+        parse_recordinfo_items_depth(xml, 0, &mut total_items)
     };
     let title = outer_title.or_else(|| {
         let trimmed = xml.trim_start();
@@ -68,6 +76,8 @@ pub fn extract_forwarded_record(xml: &str) -> (Option<String>, Vec<serde_json::V
 }
 
 const MAX_FORWARD_NESTING_DEPTH: usize = 12;
+const MAX_FORWARD_ITEMS: usize = 500;
+const MAX_XML_TAG_DEPTH: usize = 256;
 
 #[derive(Default)]
 struct ForwardItemFrame {
@@ -86,10 +96,13 @@ struct ForwardItemFrame {
 }
 
 impl ForwardItemFrame {
-    fn into_json(mut self, depth: usize) -> Option<serde_json::Value> {
-        if !self.nested_recorditem_xml.is_empty() && depth < MAX_FORWARD_NESTING_DEPTH {
+    fn into_json(mut self, depth: usize, total_items: &mut usize) -> Option<serde_json::Value> {
+        if !self.nested_recorditem_xml.is_empty()
+            && depth + 1 < MAX_FORWARD_NESTING_DEPTH
+            && *total_items < MAX_FORWARD_ITEMS
+        {
             let mut from_cdata =
-                parse_recordinfo_items_depth(&self.nested_recorditem_xml, depth + 1);
+                parse_recordinfo_items_depth(&self.nested_recorditem_xml, depth + 1, total_items);
             self.children.append(&mut from_cdata);
         }
 
@@ -171,13 +184,22 @@ impl ForwardItemFrame {
     }
 }
 
-fn parse_recordinfo_items_depth(inner_xml: &str, depth: usize) -> Vec<serde_json::Value> {
-    if depth > MAX_FORWARD_NESTING_DEPTH || inner_xml.trim().is_empty() {
+fn parse_recordinfo_items_depth(
+    inner_xml: &str,
+    depth: usize,
+    total_items: &mut usize,
+) -> Vec<serde_json::Value> {
+    if depth >= MAX_FORWARD_NESTING_DEPTH
+        || *total_items >= MAX_FORWARD_ITEMS
+        || inner_xml.trim().is_empty()
+    {
         return Vec::new();
     }
     let mut reader = Reader::from_str(inner_xml);
     let mut stack: Vec<String> = Vec::new();
+    let mut xml_depth = 0usize;
     let mut frames: Vec<ForwardItemFrame> = Vec::new();
+    let mut skipped_dataitem_depth = 0usize;
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut buf = Vec::new();
 
@@ -206,44 +228,60 @@ fn parse_recordinfo_items_depth(inner_xml: &str, depth: usize) -> Vec<serde_json
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" {
-                    let mut frame = ForwardItemFrame::default();
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
-                            frame.datatype = String::from_utf8_lossy(&a.value).into_owned();
-                        } else if a.key.as_ref().eq_ignore_ascii_case(b"dataid") {
-                            frame.dataid = String::from_utf8_lossy(&a.value).into_owned();
+                xml_depth = xml_depth.saturating_add(1);
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if tag == "dataitem" {
+                        if skipped_dataitem_depth > 0
+                            || depth + frames.len() >= MAX_FORWARD_NESTING_DEPTH
+                            || *total_items >= MAX_FORWARD_ITEMS
+                        {
+                            skipped_dataitem_depth = skipped_dataitem_depth.saturating_add(1);
+                        } else {
+                            *total_items += 1;
+                            let mut frame = ForwardItemFrame::default();
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
+                                    frame.datatype = String::from_utf8_lossy(&a.value).into_owned();
+                                } else if a.key.as_ref().eq_ignore_ascii_case(b"dataid") {
+                                    frame.dataid = String::from_utf8_lossy(&a.value).into_owned();
+                                }
+                            }
+                            frames.push(frame);
+                        }
+                    } else if tag == "recordinfo" && skipped_dataitem_depth == 0 {
+                        if let Some(frame) = frames.last_mut() {
+                            frame.in_recordinfo = true;
                         }
                     }
-                    frames.push(frame);
-                } else if tag == "recordinfo" {
-                    if let Some(frame) = frames.last_mut() {
-                        frame.in_recordinfo = true;
-                    }
+                    stack.push(tag);
                 }
-                stack.push(tag);
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" {
-                    if let Some(frame) = frames.pop() {
-                        if let Some(val) = frame.into_json(depth + frames.len()) {
-                            if let Some(parent) = frames.last_mut() {
-                                parent.children.push(val);
-                            } else {
-                                items.push(val);
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if tag == "dataitem" {
+                        if skipped_dataitem_depth > 0 {
+                            skipped_dataitem_depth -= 1;
+                        } else if let Some(frame) = frames.pop() {
+                            if let Some(val) = frame.into_json(depth + frames.len(), total_items) {
+                                if let Some(parent) = frames.last_mut() {
+                                    parent.children.push(val);
+                                } else {
+                                    items.push(val);
+                                }
                             }
                         }
+                    } else if tag == "recordinfo" && skipped_dataitem_depth == 0 {
+                        if let Some(frame) = frames.last_mut() {
+                            frame.in_recordinfo = false;
+                        }
                     }
-                } else if tag == "recordinfo" {
-                    if let Some(frame) = frames.last_mut() {
-                        frame.in_recordinfo = false;
-                    }
+                    stack.pop();
                 }
-                stack.pop();
+                xml_depth = xml_depth.saturating_sub(1);
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Text(e)) if xml_depth <= MAX_XML_TAG_DEPTH && skipped_dataitem_depth == 0 => {
                 if let Ok(t) = e.unescape() {
                     let s = t.trim();
                     if !s.is_empty() {
@@ -251,7 +289,7 @@ fn parse_recordinfo_items_depth(inner_xml: &str, depth: usize) -> Vec<serde_json
                     }
                 }
             }
-            Ok(Event::CData(e)) => {
+            Ok(Event::CData(e)) if xml_depth <= MAX_XML_TAG_DEPTH && skipped_dataitem_depth == 0 => {
                 let raw = String::from_utf8_lossy(e.as_ref());
                 let s = raw.trim();
                 if !s.is_empty() {
@@ -282,24 +320,31 @@ pub struct ForwardedMediaRef {
 pub fn extract_forwarded_media_refs(xml: &str) -> Vec<ForwardedMediaRef> {
     let mut reader = Reader::from_str(xml);
     let mut stack = Vec::new();
+    let mut xml_depth = 0usize;
     let mut recorditem_xml = String::new();
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+                xml_depth = xml_depth.saturating_add(1);
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    stack.push(String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase());
+                }
             }
             Ok(Event::End(_)) => {
-                stack.pop();
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    stack.pop();
+                }
+                xml_depth = xml_depth.saturating_sub(1);
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Text(e)) if xml_depth <= MAX_XML_TAG_DEPTH => {
                 if stack.last().map(String::as_str) == Some("recorditem") {
                     if let Ok(t) = e.unescape() {
                         recorditem_xml.push_str(t.trim());
                     }
                 }
             }
-            Ok(Event::CData(e)) => {
+            Ok(Event::CData(e)) if xml_depth <= MAX_XML_TAG_DEPTH => {
                 if stack.last().map(String::as_str) == Some("recorditem") {
                     recorditem_xml.push_str(String::from_utf8_lossy(e.as_ref()).trim());
                 }
@@ -329,12 +374,17 @@ struct MediaRefFrame {
 }
 
 fn collect_forwarded_media_depth(inner_xml: &str, depth: usize, out: &mut Vec<ForwardedMediaRef>) {
-    if depth > MAX_FORWARD_NESTING_DEPTH || inner_xml.trim().is_empty() {
+    if depth >= MAX_FORWARD_NESTING_DEPTH
+        || out.len() >= MAX_FORWARD_ITEMS
+        || inner_xml.trim().is_empty()
+    {
         return;
     }
     let mut reader = Reader::from_str(inner_xml);
     let mut stack: Vec<String> = Vec::new();
+    let mut xml_depth = 0usize;
     let mut frames: Vec<MediaRefFrame> = Vec::new();
+    let mut skipped_dataitem_depth = 0usize;
     let mut buf = Vec::new();
 
     let feed = |stack: &[String], frames: &mut [MediaRefFrame], s: &str| {
@@ -358,50 +408,72 @@ fn collect_forwarded_media_depth(inner_xml: &str, depth: usize, out: &mut Vec<Fo
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" {
-                    let mut frame = MediaRefFrame::default();
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
-                            frame.datatype = String::from_utf8_lossy(&a.value).into_owned();
-                        } else if a.key.as_ref().eq_ignore_ascii_case(b"dataid") {
-                            frame.dataid = String::from_utf8_lossy(&a.value).into_owned();
+                xml_depth = xml_depth.saturating_add(1);
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if tag == "dataitem" {
+                        if skipped_dataitem_depth > 0
+                            || depth + frames.len() >= MAX_FORWARD_NESTING_DEPTH
+                            || out.len() >= MAX_FORWARD_ITEMS
+                        {
+                            skipped_dataitem_depth = skipped_dataitem_depth.saturating_add(1);
+                        } else {
+                            let mut frame = MediaRefFrame::default();
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref().eq_ignore_ascii_case(b"datatype") {
+                                    frame.datatype = String::from_utf8_lossy(&a.value).into_owned();
+                                } else if a.key.as_ref().eq_ignore_ascii_case(b"dataid") {
+                                    frame.dataid = String::from_utf8_lossy(&a.value).into_owned();
+                                }
+                            }
+                            frames.push(frame);
                         }
                     }
-                    frames.push(frame);
+                    stack.push(tag);
                 }
-                stack.push(tag);
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if tag == "dataitem" {
-                    if let Some(frame) = frames.pop() {
-                        if matches!(frame.datatype.as_str(), "2" | "3" | "4" | "8")
-                            && (!frame.dataid.is_empty()
-                                || !frame.fullmd5.is_empty()
-                                || !frame.thumb_md5.is_empty()
-                                || !frame.filename.is_empty())
-                        {
-                            out.push(ForwardedMediaRef {
-                                dataid: frame.dataid,
-                                datatype: frame.datatype,
-                                fullmd5: (!frame.fullmd5.is_empty()).then_some(frame.fullmd5),
-                                thumb_md5: (!frame.thumb_md5.is_empty()).then_some(frame.thumb_md5),
-                                filename: (!frame.filename.is_empty()).then_some(frame.filename),
-                            });
-                        }
-                        if !frame.nested_recorditem_xml.is_empty() {
-                            collect_forwarded_media_depth(
-                                &frame.nested_recorditem_xml,
-                                depth + 1,
-                                out,
-                            );
+                if xml_depth <= MAX_XML_TAG_DEPTH {
+                    let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                    if tag == "dataitem" {
+                        if skipped_dataitem_depth > 0 {
+                            skipped_dataitem_depth -= 1;
+                        } else if let Some(frame) = frames.pop() {
+                            if out.len() < MAX_FORWARD_ITEMS
+                                && matches!(frame.datatype.as_str(), "2" | "3" | "4" | "8")
+                                && (!frame.dataid.is_empty()
+                                    || !frame.fullmd5.is_empty()
+                                    || !frame.thumb_md5.is_empty()
+                                    || !frame.filename.is_empty())
+                            {
+                                out.push(ForwardedMediaRef {
+                                    dataid: frame.dataid,
+                                    datatype: frame.datatype,
+                                    fullmd5: (!frame.fullmd5.is_empty()).then_some(frame.fullmd5),
+                                    thumb_md5: (!frame.thumb_md5.is_empty())
+                                        .then_some(frame.thumb_md5),
+                                    filename: (!frame.filename.is_empty())
+                                        .then_some(frame.filename),
+                                });
+                            }
+                            let child_depth = depth + frames.len() + 1;
+                            if !frame.nested_recorditem_xml.is_empty()
+                                && child_depth < MAX_FORWARD_NESTING_DEPTH
+                                && out.len() < MAX_FORWARD_ITEMS
+                            {
+                                collect_forwarded_media_depth(
+                                    &frame.nested_recorditem_xml,
+                                    child_depth,
+                                    out,
+                                );
+                            }
                         }
                     }
+                    stack.pop();
                 }
-                stack.pop();
+                xml_depth = xml_depth.saturating_sub(1);
             }
-            Ok(Event::Text(e)) => {
+            Ok(Event::Text(e)) if xml_depth <= MAX_XML_TAG_DEPTH && skipped_dataitem_depth == 0 => {
                 if let Ok(t) = e.unescape() {
                     let s = t.trim();
                     if !s.is_empty() {
@@ -409,7 +481,7 @@ fn collect_forwarded_media_depth(inner_xml: &str, depth: usize, out: &mut Vec<Fo
                     }
                 }
             }
-            Ok(Event::CData(e)) => {
+            Ok(Event::CData(e)) if xml_depth <= MAX_XML_TAG_DEPTH && skipped_dataitem_depth == 0 => {
                 let raw = String::from_utf8_lossy(e.as_ref());
                 let s = raw.trim();
                 if !s.is_empty() {

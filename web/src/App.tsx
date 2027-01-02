@@ -12,7 +12,12 @@ import {
 } from './glass/ui';
 import { useFit } from './hooks/useFit';
 import { useLink } from './hooks/useLink';
-import { navigate, setUnauthorizedHandler, useLocation } from './lib/api';
+import {
+  navigate,
+  sanitizeInternalPath,
+  setUnauthorizedHandler,
+  useLocation,
+} from './lib/api';
 import type { AppRoute, LightboxMedia } from './lib/ui-types';
 import { Skeleton } from './components/Skeleton';
 import { Status } from './components/Status';
@@ -103,6 +108,16 @@ function archiveTabFromParam(raw: string | null): string {
 
 function normalizePathname(pathname: string): string {
   return pathname.replace(/\/+$/, '') || '/';
+}
+
+/**
+ * Ensures post-login return paths stay same-origin root-relative (starting with `/`
+ * and never `//` or containing `\`) and never loop back to `/login`.
+ */
+function safeReturnPath(raw: string): string {
+  const safe = sanitizeInternalPath(raw, '/chat');
+  const pathPart = safe.split(/[?#]/, 1)[0];
+  return normalizePathname(pathPart) === '/login' ? '/chat' : safe;
 }
 
 function safeDecodeURIComponent(segment: string): string {
@@ -372,7 +387,7 @@ export function App() {
   const handleUnauthorized = useCallback(() => {
     const normPath = normalizePathname(window.location.pathname);
     if (normPath !== '/login') {
-      returnToRef.current = window.location.pathname + window.location.search || '/chat';
+      returnToRef.current = safeReturnPath(window.location.pathname + window.location.search);
     }
     setViewer(null);
     navigate('/login', { replace: true });
@@ -477,10 +492,7 @@ export function App() {
       <Suspense fallback={<Page className="login" />}>
         <LoginPage
           onSuccess={() => {
-            const dest =
-              returnToRef.current && normalizePathname(returnToRef.current.split('?')[0]) !== '/login'
-                ? returnToRef.current
-                : '/chat';
+            const dest = safeReturnPath(returnToRef.current);
             navigate(dest, { replace: true });
           }}
         />

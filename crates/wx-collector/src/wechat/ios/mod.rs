@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,7 +36,13 @@ use wx_store::{
     objects, search,
 };
 
-use crate::wechat::{dir_has_files, lock_spool, spool::HttpSyncTransport};
+use crate::wechat::{
+    dir_has_files, lock_spool,
+    normalize::resolve_existing_file_within_root,
+    spool::{
+        ensure_private_dir, set_private_file_permissions, verify_private_file, HttpSyncTransport,
+    },
+};
 
 use aux::{load_ios_contacts, load_ios_extras, load_ios_supplemental};
 use manifest::{index_ios_backup, list_ios_chat_tables, open_ios_sqlite, ZstdDictPool};
@@ -108,6 +114,7 @@ impl IosImportState {
             fs::create_dir_all(p)?;
         }
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        set_private_file_permissions(tmp.as_file())?;
         tmp.write_all(&serde_json::to_vec_pretty(self)?)?;
         tmp.as_file().sync_all()?;
         tmp.persist(path)?;
@@ -262,6 +269,7 @@ pub fn ios_collect_standalone(
 
     let mut sink = StandaloneBlobSink {
         db_paths: db.paths().clone(),
+        backup_root: idx.backup_root.clone(),
         blobs_staged: 0,
         bytes_staged: 0,
     };
@@ -408,15 +416,20 @@ pub fn ios_sync_to_remote(
     let batch_record_limit = batch_records.max(1_000);
     let dict_pool = ZstdDictPool::load(dict_dir)?;
 
-    fs::create_dir_all(spool_dir)?;
+    ensure_private_dir(spool_dir)?;
+    let collect_lock_path = spool_dir.join("collect.lock");
+    if fs::symlink_metadata(&collect_lock_path).is_ok() {
+        verify_private_file(&collect_lock_path)?;
+    }
     let _lock = lock_spool(spool_dir)?;
+    set_private_file_permissions(&_lock)?;
     let outbox_dir = spool_dir.join("outbox");
     let staged_dir = spool_dir.join("staged");
     let staged_slots = [spool_dir.join("staged-0"), spool_dir.join("staged-1")];
-    fs::create_dir_all(&outbox_dir)?;
-    fs::create_dir_all(&staged_dir)?;
+    ensure_private_dir(&outbox_dir)?;
+    ensure_private_dir(&staged_dir)?;
     for s in &staged_slots {
-        fs::create_dir_all(s)?;
+        ensure_private_dir(s)?;
     }
 
     let state_path = spool_dir.join("ios-state.json");
@@ -455,7 +468,7 @@ pub fn ios_sync_to_remote(
     report.batches_delivered += deliver_spool_batches(&outbox_dir, &staged_dir, &transport)?;
     for s in &staged_slots {
         let _ = fs::remove_dir_all(s);
-        let _ = fs::create_dir_all(s);
+        let _ = ensure_private_dir(s);
     }
 
     let idx = index_ios_backup(backup_dir, wxid)?;
@@ -497,7 +510,7 @@ pub fn ios_sync_to_remote(
     let mut sup_blobs = 0usize;
     let mut sup_bytes = 0u64;
     if !state.supplemental_done || force {
-        let mut sup_sink = SpoolBlobSink::new(&staged_dir);
+        let mut sup_sink = SpoolBlobSink::new(&staged_dir, &idx.backup_root);
         let sup = load_ios_supplemental(
             &idx,
             wxid,
@@ -556,7 +569,7 @@ pub fn ios_sync_to_remote(
     free_tx.send(1).unwrap();
 
     let mut cur_slot = free_rx.recv().unwrap();
-    let mut sink = SpoolBlobSink::new(&staged_slots[cur_slot]);
+    let mut sink = SpoolBlobSink::new(&staged_slots[cur_slot], &idx.backup_root);
     let mut batch_records: Vec<IngestRecord> = Vec::new();
     let mut pending_tables: Vec<String> = Vec::new();
     let mut opened_db: Option<(usize, Connection)> = None;
@@ -771,6 +784,7 @@ fn write_outbox_batch_seq(
     seq: usize,
     records: &[IngestRecord],
 ) -> Result<PathBuf> {
+    ensure_private_dir(outbox_dir)?;
     let batch_path = outbox_dir.join(format!(
         "ios-batch-{:06}-{}-{}.jsonl",
         seq,
@@ -778,6 +792,7 @@ fn write_outbox_batch_seq(
         std::process::id()
     ));
     let tmp = tempfile::NamedTempFile::new_in(outbox_dir)?;
+    set_private_file_permissions(tmp.as_file())?;
     {
         let mut w = BufWriter::new(tmp.as_file());
         for rec in records {
@@ -786,6 +801,7 @@ fn write_outbox_batch_seq(
         }
         w.flush()?;
     }
+    tmp.as_file().sync_all()?;
     tmp.persist(&batch_path)?;
     Ok(batch_path)
 }
@@ -798,9 +814,9 @@ fn deliver_single_batch(
     transport.upload_staged_dir(staged_dir)?;
     transport.deliver_jsonl_batch_file(batch_path)?;
     fs::remove_file(batch_path)?;
-    if staged_dir.is_dir() {
+    if fs::symlink_metadata(staged_dir).is_ok_and(|m| m.file_type().is_dir()) {
         let _ = fs::remove_dir_all(staged_dir);
-        let _ = fs::create_dir_all(staged_dir);
+        let _ = ensure_private_dir(staged_dir);
     }
     Ok(())
 }
@@ -810,9 +826,20 @@ fn deliver_spool_batches(
     staged_dir: &Path,
     transport: &HttpSyncTransport,
 ) -> Result<usize> {
+    ensure_private_dir(outbox_dir)?;
     let mut batches: Vec<PathBuf> = fs::read_dir(outbox_dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let p = entry.path();
+            if p.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                return None;
+            }
+            verify_private_file(&p).ok()?;
+            Some(p)
+        })
         .collect();
     batches.sort();
     if batches.is_empty() {
@@ -828,9 +855,9 @@ fn deliver_spool_batches(
         delivered += 1;
     }
 
-    if staged_dir.is_dir() {
+    if fs::symlink_metadata(staged_dir).is_ok_and(|m| m.file_type().is_dir()) {
         let _ = fs::remove_dir_all(staged_dir);
-        let _ = fs::create_dir_all(staged_dir);
+        let _ = ensure_private_dir(staged_dir);
     }
     Ok(delivered)
 }
@@ -852,6 +879,7 @@ pub(super) trait BlobSink {
 #[cfg(any(feature = "local-store", test))]
 struct StandaloneBlobSink {
     db_paths: ArchivePaths,
+    backup_root: PathBuf,
     blobs_staged: usize,
     bytes_staged: u64,
 }
@@ -871,10 +899,18 @@ impl BlobSink for StandaloneBlobSink {
     }
 
     fn stage_file_streaming(&mut self, src: &Path) -> Result<(String, u64)> {
-        let (sha, len) = sha256_file_streaming(src)?;
+        let safe_src = resolve_existing_file_within_root(&self.backup_root, src).with_context(
+            || {
+                format!(
+                    "refusing to read iOS backup file outside backup root: {}",
+                    src.display()
+                )
+            },
+        )?;
+        let (sha, len) = sha256_file_streaming(&safe_src)?;
         let dst = objects::object_path(&self.db_paths, &sha)?;
         if !dst.exists() {
-            copy_atomic(src, &dst)?;
+            copy_atomic(&safe_src, &dst, &sha, false)?;
             self.blobs_staged += 1;
             self.bytes_staged += len;
         }
@@ -884,6 +920,7 @@ impl BlobSink for StandaloneBlobSink {
 
 struct SpoolBlobSink {
     staged_dir: PathBuf,
+    backup_root: PathBuf,
     seen_in_batch: BTreeSet<String>,
     batch_bytes: u64,
     total_blobs: usize,
@@ -891,9 +928,10 @@ struct SpoolBlobSink {
 }
 
 impl SpoolBlobSink {
-    fn new(staged_dir: &Path) -> Self {
+    fn new(staged_dir: &Path, backup_root: &Path) -> Self {
         Self {
             staged_dir: staged_dir.to_path_buf(),
+            backup_root: backup_root.to_path_buf(),
             seen_in_batch: BTreeSet::new(),
             batch_bytes: 0,
             total_blobs: 0,
@@ -927,14 +965,32 @@ impl BlobSink for SpoolBlobSink {
     }
 
     fn stage_file_streaming(&mut self, src: &Path) -> Result<(String, u64)> {
-        let (sha, len) = sha256_file_streaming(src)?;
+        let safe_src = resolve_existing_file_within_root(&self.backup_root, src).with_context(
+            || {
+                format!(
+                    "refusing to read iOS backup file outside backup root: {}",
+                    src.display()
+                )
+            },
+        )?;
+        let (sha, len) = sha256_file_streaming(&safe_src)?;
         if self.seen_in_batch.insert(sha.clone()) {
             let dst = self.dst_path(&sha);
-            if !dst.exists() {
-                copy_atomic(src, &dst)?;
-                self.batch_bytes += len;
-                self.total_blobs += 1;
-                self.total_bytes += len;
+            match fs::symlink_metadata(&dst) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                        "refusing to use symlinked staged blob {}",
+                        dst.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    copy_atomic(&safe_src, &dst, &sha, true)?;
+                    self.batch_bytes += len;
+                    self.total_blobs += 1;
+                    self.total_bytes += len;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
         Ok((sha, len))
@@ -970,17 +1026,48 @@ fn sha256_file_streaming(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-fn copy_atomic(src: &Path, dst: &Path) -> Result<()> {
+fn copy_atomic(
+    src: &Path,
+    dst: &Path,
+    expected_sha: &str,
+    enforce_private_dir: bool,
+) -> Result<()> {
+    let src_meta = fs::symlink_metadata(src)?;
+    ensure!(
+        !src_meta.file_type().is_symlink() && src_meta.file_type().is_file(),
+        "refusing to copy non-regular or symlinked source {}",
+        src.display()
+    );
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        if enforce_private_dir {
+            ensure_private_dir(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     let parent = dst.parent().unwrap_or(Path::new("."));
     let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    set_private_file_permissions(tmp.as_file())?;
     {
         let mut r = BufReader::new(File::open(src)?);
         let mut w = BufWriter::new(tmp.as_file());
-        std::io::copy(&mut r, &mut w)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; STREAM_BUF_LEN];
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            w.write_all(&buf[..n])?;
+        }
         w.flush()?;
+        let copied_sha = hex::encode(hasher.finalize());
+        ensure!(
+            copied_sha == expected_sha,
+            "source file {} changed during copy (sha256 mismatch)",
+            src.display()
+        );
     }
     tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(dst) {

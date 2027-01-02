@@ -468,6 +468,13 @@ pub struct SegmentFruit<M: OrderMode> {
     winners: Vec<RankedWinner<M::ScoreKey>>,
 }
 
+/// Hard upper bound on per-query top-K items retained by `FacetCollector`.
+const MAX_COLLECTOR_LIMIT: usize = 10_000;
+
+/// Cap on initial heap / winner-buffer pre-allocation so large `limit` values cannot
+/// trigger upfront capacity-overflow panics or OOM aborts on small segments.
+const MAX_COLLECTOR_PREALLOC_CAPACITY: usize = 4_096;
+
 /// Unified exact-facet + deterministic bounded top-K collector parameterized by [`OrderMode`].
 pub struct FacetCollector<M: OrderMode> {
     pub boundary: Option<M::Boundary>,
@@ -486,7 +493,7 @@ impl<M: OrderMode> FacetCollector<M> {
             boundary: None,
             facet_mask: FACET_ALL,
             tz_offset_mins: 0,
-            limit,
+            limit: limit.min(MAX_COLLECTOR_LIMIT),
             fixed_room,
         }
     }
@@ -553,6 +560,11 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             None
         };
 
+        let prealloc = self
+            .limit
+            .min(reader.num_docs() as usize)
+            .min(MAX_COLLECTOR_PREALLOC_CAPACITY);
+
         Ok(FacetSegmentCollector {
             boundary: self.boundary,
             limit: self.limit,
@@ -574,7 +586,7 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
             multi_kind_mask: 0,
             total: 0,
             eligible_total: 0,
-            heap: BinaryHeap::with_capacity(self.limit),
+            heap: BinaryHeap::with_capacity(prealloc),
         })
     }
 
@@ -594,7 +606,11 @@ impl<M: OrderMode> Collector for FacetCollector<M> {
         let mut merged_day_counts: BTreeMap<i32, usize> = BTreeMap::new();
         let mut single_kind_counts = [0u64; 5];
         let mut multi_kind_mask = 0u8;
-        let mut all_winners = Vec::with_capacity(self.limit.saturating_mul(segment_fruits.len()));
+        let total_winners: usize = segment_fruits
+            .iter()
+            .fold(0usize, |acc, f| acc.saturating_add(f.winners.len()));
+        let mut all_winners =
+            Vec::with_capacity(total_winners.min(MAX_COLLECTOR_PREALLOC_CAPACITY));
 
         for fruit in segment_fruits {
             eligible_total = eligible_total.saturating_add(fruit.eligible_total);
@@ -825,5 +841,23 @@ impl<M: OrderMode> SegmentCollector for FacetSegmentCollector<M> {
             multi_kind_mask: self.multi_kind_mask,
             winners,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facet_collector_clamps_extreme_limit_without_oom_or_panic() {
+        let chrono = ChronologicalFacetCollector::new(usize::MAX, None);
+        assert_eq!(chrono.limit, MAX_COLLECTOR_LIMIT);
+        let rel = RelevanceFacetCollector::new(usize::MAX, Some(42));
+        assert_eq!(rel.limit, MAX_COLLECTOR_LIMIT);
+
+        // Merging empty segment fruits with a clamped limit must never overflow capacity.
+        let res = chrono.merge_fruits(Vec::new()).unwrap();
+        assert_eq!(res.total, 0);
+        assert!(res.hits.is_empty());
     }
 }

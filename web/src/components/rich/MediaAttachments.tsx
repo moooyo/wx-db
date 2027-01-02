@@ -1,6 +1,12 @@
 import { Fragment } from 'react';
 import { Surface } from '../../glass/ui';
-import { blobUrl, fmtBytes, fmtDuration, isPlayableVideo } from '../../lib/api';
+import {
+  blobUrl,
+  fmtBytes,
+  fmtDuration,
+  isPlayableVideo,
+  sanitizeDownloadFilename,
+} from '../../lib/api';
 import type { AttachmentRow, LightboxMedia, WebMessageRow } from '../../lib/ui-types';
 import { VoicePlayer } from '../VoicePlayer';
 
@@ -32,7 +38,7 @@ export function UnsavedFileCard({
   bytes?: number | null;
   status?: string;
 }) {
-  const fname = filename || '文件';
+  const fname = sanitizeDownloadFilename(filename, '文件');
   const ext = fname.includes('.')
     ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
     : 'FILE';
@@ -327,13 +333,16 @@ export function MessageAttachments({
           );
         }
 
-        const fname =
-          a.filename || (m.text || '').trim().replace(/^\[文件\]\s*/, '') || '文件';
+        const rawFname =
+          a.filename || (m.text || '').trim().replace(/^\[文件\]\s*/, '') || '';
+        const fname = sanitizeDownloadFilename(rawFname, '文件');
+        const downloadName = sanitizeDownloadFilename(rawFname);
         const ext = fname.includes('.')
           ? (fname.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()
           : 'FILE';
         const downloadable = Boolean(a.blob_sha256) && !isBlobUnavailable(a.blob_status);
-        if (!downloadable) {
+        const rawHref = downloadable ? blobUrl(a.blob_sha256, { raw: true }) : '';
+        if (!rawHref) {
           return (
             <UnsavedFileCard
               key={a.slot}
@@ -346,8 +355,8 @@ export function MessageAttachments({
         return (
           <a
             key={a.slot}
-            href={blobUrl(a.blob_sha256, { raw: true })}
-            download={fname}
+            href={rawHref}
+            download={downloadName}
             className="rm rm-file"
           >
             <span className="rm-file-badge">{ext}</span>

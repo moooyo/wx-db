@@ -4,10 +4,11 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    io::{Cursor, Read},
+    path::{Component, Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use md5::{Digest as _, Md5};
 use quick_xml::{events::Event, Reader};
 use rusqlite::{Connection, OptionalExtension};
@@ -16,6 +17,12 @@ use wx_protocol::{
 };
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+/// Hard cap for decompressed WeChat message text / XML / plist blobs (16 MiB).
+pub(crate) const MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap for decompressed WCDB Zstd dictionary blobs (32 MiB).
+pub(crate) const MAX_ZSTD_DICT_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
+/// Hard cap for in-memory image/media blob reads (64 MiB).
+pub(crate) const MAX_MEDIA_INMEM_BYTES: usize = 64 * 1024 * 1024;
 const LARGE_FILE_STABILITY_BYTES: u64 = 1024 * 1024;
 const FILE_STABILITY_RECENCY_SECS: u64 = 2;
 
@@ -394,9 +401,12 @@ pub(crate) fn is_file_stable_for_ingest(path: &Path) -> bool {
     {
         return false;
     }
-    let Ok(md) = fs::metadata(path) else {
+    let Ok(md) = fs::symlink_metadata(path) else {
         return false;
     };
+    if md.file_type().is_symlink() || !md.file_type().is_file() {
+        return false;
+    }
     if md.len() == 0 {
         return false;
     }
@@ -440,9 +450,134 @@ pub(crate) fn split_group_sender(room_id: &str, content: &str, status: i64) -> (
     (room_id.to_string(), content.to_string())
 }
 
+/// Read at most `max_bytes` from `reader`, returning an error cleanly if the stream yields
+/// more than `max_bytes` bytes (preventing decompression-bomb OOM).
+pub(crate) fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    ensure!(
+        out.len() <= max_bytes,
+        "decompressed payload exceeds limit of {} bytes",
+        max_bytes
+    );
+    Ok(out)
+}
+
+/// Decompress a Zstd stream with a hard output byte cap and bounded decoder window.
+pub(crate) fn zstd_decompress_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let mut dec = zstd::stream::Decoder::new(Cursor::new(input))?;
+    let window_log = if max_bytes > 16 * 1024 * 1024 { 25 } else { 24 };
+    dec.window_log_max(window_log)?;
+    read_bounded(dec, max_bytes)
+}
+
+/// Returns `true` iff `seg` is a single safe normal path component with no path separators,
+/// parent-dir (`..`), current-dir (`.`), root/prefix components, or NUL bytes.
+pub(crate) fn is_safe_single_path_component(seg: &str) -> bool {
+    if seg.is_empty() || seg.contains('\0') || seg.contains('/') || seg.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(seg).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Validates that `candidate` stays strictly beneath `root` using only `Component::Normal`
+/// relative components and traverses no symlinks along any existing prefix inside `root`.
+/// If `candidate` already exists, its canonical path must stay inside canonicalized `root`.
+pub(crate) fn path_stays_within_root(root: &Path, candidate: &Path) -> bool {
+    if root.as_os_str().is_empty() || candidate.as_os_str().is_empty() {
+        return false;
+    }
+    let canonical_root_opt = fs::canonicalize(root).ok();
+    let Some(rel) = candidate.strip_prefix(root).ok().or_else(|| {
+        canonical_root_opt
+            .as_deref()
+            .and_then(|cr| candidate.strip_prefix(cr).ok())
+    }) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let mut normal_segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().contains('\0') {
+                    return false;
+                }
+                normal_segments.push(seg);
+            }
+            _ => return false,
+        }
+    }
+    if normal_segments.is_empty() {
+        return false;
+    }
+
+    let Some(canonical_root) = canonical_root_opt else {
+        // Root does not exist on disk yet; lexical containment with purely Normal components
+        // has already been verified above.
+        return true;
+    };
+
+    let mut cur = canonical_root.clone();
+    let mut all_exist = true;
+    for seg in &normal_segments {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_exist = false;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+
+    if all_exist {
+        match fs::canonicalize(&cur) {
+            Ok(canonical_target) => {
+                canonical_target != canonical_root && canonical_target.starts_with(&canonical_root)
+            }
+            Err(_) => false,
+        }
+    } else {
+        true
+    }
+}
+
+/// Resolves an existing regular (non-symlink) file strictly inside `root`, returning its
+/// canonical path or `None` if missing, a symlink, or escaping `root`.
+pub(crate) fn resolve_existing_file_within_root(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    if !path_stays_within_root(root, candidate) {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let rel = candidate
+        .strip_prefix(root)
+        .ok()
+        .or_else(|| candidate.strip_prefix(&canonical_root).ok())?;
+    let target = canonical_root.join(rel);
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let canonical_target = fs::canonicalize(&target).ok()?;
+    if canonical_target == canonical_root || !canonical_target.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(canonical_target)
+}
+
 pub(crate) fn decode_content_bytes(b: &[u8], is_zstd: bool) -> Result<String> {
     if is_zstd || b.starts_with(&ZSTD_MAGIC) {
-        let dec = zstd::stream::decode_all(b)?;
+        let dec = zstd_decompress_bounded(b, MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES)?;
         Ok(String::from_utf8_lossy(&dec).into_owned())
     } else {
         Ok(String::from_utf8_lossy(b).into_owned())
@@ -493,20 +628,17 @@ pub(crate) fn find_chat_file_targeted(
     create_time: i64,
     now_secs: i64,
 ) -> Option<PathBuf> {
-    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+    if !is_safe_single_path_component(filename) {
         return None;
     }
     for ym in candidate_months(create_time, now_secs) {
         let p = wechat_dir.join("msg/file").join(ym).join(filename);
-        if p.is_file() {
-            return Some(p);
+        if let Some(safe) = resolve_existing_file_within_root(wechat_dir, &p) {
+            return Some(safe);
         }
     }
     let direct = wechat_dir.join("msg/file").join(filename);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    None
+    resolve_existing_file_within_root(wechat_dir, &direct)
 }
 
 pub(crate) fn extract_recall_newmsgid(xml: &str) -> Option<i64> {
@@ -562,7 +694,10 @@ pub(crate) fn media_quality_rank(q: &str) -> u8 {
 pub(crate) fn best_available_quality_for_role(paths: &[PathBuf], role: &str) -> u8 {
     let mut best = 0u8;
     for p in paths {
-        if !p.is_file() {
+        let Ok(md) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if md.file_type().is_symlink() || !md.file_type().is_file() {
             continue;
         }
         let fname_lower = p
@@ -601,7 +736,7 @@ pub(crate) fn targeted_media_candidates(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: PathBuf| {
-        if seen.insert(p.clone()) {
+        if path_stays_within_root(wechat_dir, &p) && seen.insert(p.clone()) {
             out.push(p);
         }
     };
@@ -610,8 +745,15 @@ pub(crate) fn targeted_media_candidates(
         push(p.clone());
     }
 
+    if !is_safe_single_path_component(&key) {
+        return out;
+    }
+
     let months = candidate_months(create_time, now_secs);
     if role == "image" {
+        if !is_safe_single_path_component(room_md5) {
+            return out;
+        }
         for ym in &months {
             let img_dir = wechat_dir
                 .join("msg/attach")
@@ -828,4 +970,77 @@ pub(crate) fn resolve_room_id(table_name: &str, map: &HashMap<String, String>) -
 
 pub fn md5_hex(s: &str) -> String {
     hex::encode(Md5::digest(s.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_decompress_bounded_accepts_normal_and_rejects_bomb() -> Result<()> {
+        let small = zstd::stream::encode_all(Cursor::new(b"hello wechat"), 1)?;
+        assert_eq!(decode_content_bytes(&small, true)?, "hello wechat");
+        assert_eq!(zstd_decompress_bounded(&small, 12)?, b"hello wechat");
+        assert!(zstd_decompress_bounded(&small, 11).is_err());
+
+        // 17 MiB of zeroes compresses to a few KiB, exceeding the 16 MiB message cap.
+        let bomb_plain = vec![b'A'; MAX_ZSTD_MESSAGE_DECOMPRESS_BYTES + 1024];
+        let bomb = zstd::stream::encode_all(Cursor::new(&bomb_plain), 1)?;
+        assert!(bomb.len() < 32 * 1024);
+        let err = decode_content_bytes(&bomb, true);
+        assert!(err.is_err(), "oversized Zstd message bomb must be rejected");
+        Ok(())
+    }
+
+    #[test]
+    fn path_component_and_root_containment_reject_traversal() -> Result<()> {
+        assert!(is_safe_single_path_component("2026-12"));
+        assert!(is_safe_single_path_component("report.pdf"));
+        assert!(!is_safe_single_path_component(""));
+        assert!(!is_safe_single_path_component("."));
+        assert!(!is_safe_single_path_component(".."));
+        assert!(!is_safe_single_path_component("../secret"));
+        assert!(!is_safe_single_path_component("/etc/passwd"));
+        assert!(!is_safe_single_path_component("a/b"));
+        assert!(!is_safe_single_path_component("a\\b"));
+        assert!(!is_safe_single_path_component("bad\0name"));
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("wechat");
+        let inside = root.join("msg/file/2026-12/doc.pdf");
+        fs::create_dir_all(inside.parent().unwrap())?;
+        fs::write(&inside, b"ok")?;
+        let outside = tmp.path().join("secret.txt");
+        fs::write(&outside, b"top-secret")?;
+
+        assert!(path_stays_within_root(&root, &inside));
+        assert!(resolve_existing_file_within_root(&root, &inside).is_some());
+        assert!(!path_stays_within_root(&root, &outside));
+        assert!(!path_stays_within_root(&root, &root.join("../secret.txt")));
+        assert!(find_chat_file_targeted(&root, "../secret.txt", 1_700_000_000, 1_700_000_000).is_none());
+        assert!(find_chat_file_targeted(&root, "..", 1_700_000_000, 1_700_000_000).is_none());
+
+        let bad_cands = targeted_media_candidates(
+            &root,
+            "../../outside",
+            1_700_000_000,
+            1_700_000_000,
+            "image",
+            "0123456789abcdef0123456789abcdef",
+            &[outside.clone()],
+        );
+        assert!(bad_cands.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_file = root.join("msg/file/2026-12/escape.pdf");
+            symlink(&outside, &link_file)?;
+            assert!(!path_stays_within_root(&root, &link_file));
+            assert!(resolve_existing_file_within_root(&root, &link_file).is_none());
+            assert!(!is_file_stable_for_ingest(&link_file));
+        }
+
+        Ok(())
+    }
 }

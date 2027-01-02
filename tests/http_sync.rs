@@ -1689,3 +1689,466 @@ async fn admin_enrich_split_kinds_progress_and_structured_error_codes() -> Resul
     server_handle.abort();
     Ok(())
 }
+
+async fn spawn_server_with_connect_info(
+    root: PathBuf,
+    api_token: Option<String>,
+    sync_token: Option<String>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let app = web::build_router_with_config(
+        root,
+        web::WebConfig {
+            api_token,
+            sync_token,
+            search_flush_interval: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        },
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    Ok((addr, handle))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_rate_limit_blocks_brute_force_on_status_and_protected_endpoints() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let db = ArchiveDb::init(&archive_root, "wxid_owner")?;
+    drop(db);
+
+    let (addr, server_handle) = spawn_server_with_connect_info(
+        archive_root,
+        Some("master-secret-token".into()),
+        Some("sync-secret-token".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Missing-token probes must NEVER consume rate-limit quota.
+    for _ in 0..15 {
+        let st = client
+            .get(format!("{base_url}/api/auth/status"))
+            .header("X-Forwarded-For", "203.0.113.5")
+            .send()
+            .await?;
+        assert_eq!(st.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = st.json().await?;
+        assert_eq!(body["authenticated"], false);
+
+        let prot = client
+            .get(format!("{base_url}/api/status"))
+            .header("X-Forwarded-For", "203.0.113.5")
+            .send()
+            .await?;
+        assert_eq!(prot.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // 2. Repeated invalid tokens on /api/auth/status trigger 429 for that client IP only.
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{base_url}/api/auth/status"))
+            .header("X-Forwarded-For", "203.0.113.10")
+            .bearer_auth(format!("bad-guess-{i}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await?;
+        assert_eq!(body["authenticated"], false);
+    }
+    let blocked_status = client
+        .get(format!("{base_url}/api/auth/status"))
+        .header("X-Forwarded-For", "203.0.113.10")
+        .bearer_auth("master-secret-token")
+        .send()
+        .await?;
+    assert_eq!(blocked_status.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked_status
+        .headers()
+        .contains_key(reqwest::header::RETRY_AFTER));
+
+    // A different client IP is NOT locked out (per-client rate limiting).
+    let other_client = client
+        .get(format!("{base_url}/api/status"))
+        .header("X-Forwarded-For", "198.51.100.20")
+        .bearer_auth("master-secret-token")
+        .send()
+        .await?;
+    assert_eq!(other_client.status(), reqwest::StatusCode::OK);
+
+    // 3. Repeated invalid X-API-Token on /api/status triggers 429.
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{base_url}/api/status"))
+            .header("X-Forwarded-For", "203.0.113.30")
+            .header("X-API-Token", format!("wrong-api-{i}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let blocked_api = client
+        .get(format!("{base_url}/api/status"))
+        .header("X-Forwarded-For", "203.0.113.30")
+        .header("X-API-Token", "master-secret-token")
+        .send()
+        .await?;
+    assert_eq!(blocked_api.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Repeated invalid X-Sync-Token on /api/sync/status triggers 429.
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{base_url}/api/sync/status"))
+            .header("X-Forwarded-For", "203.0.113.40")
+            .header("X-Sync-Token", format!("wrong-sync-{i}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let blocked_sync = client
+        .get(format!("{base_url}/api/sync/status"))
+        .header("X-Forwarded-For", "203.0.113.40")
+        .header("X-Sync-Token", "sync-secret-token")
+        .send()
+        .await?;
+    assert_eq!(blocked_sync.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // 5. Repeated invalid Cookie on /api/status triggers 429.
+    for i in 0..10 {
+        let resp = client
+            .get(format!("{base_url}/api/status"))
+            .header("X-Forwarded-For", "203.0.113.50")
+            .header("Cookie", format!("wx_db_token=forged-{i}"))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let blocked_cookie = client
+        .get(format!("{base_url}/api/status"))
+        .header("X-Forwarded-For", "203.0.113.50")
+        .header("Cookie", "wx_db_token=forged-11")
+        .send()
+        .await?;
+    assert_eq!(blocked_cookie.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_session_cookie_revocation_and_api_cache_control() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let db = ArchiveDb::init(&archive_root, "wxid_owner")?;
+    drop(db);
+
+    let master_token = "master-secret-token-xyz";
+    let (addr, server_handle) = spawn_server(
+        archive_root,
+        Some(master_token.into()),
+        Some("sync-secret-token".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Multi-hop RFC 7239 Forwarded header must set Secure on the minted cookie.
+    let https_login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .header(
+            "Forwarded",
+            "for=198.51.100.1;proto=https, for=127.0.0.1;proto=http",
+        )
+        .json(&serde_json::json!({ "token": master_token }))
+        .send()
+        .await?;
+    assert_eq!(https_login.status(), reqwest::StatusCode::OK);
+    let https_set_cookie = https_login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("Set-Cookie header present")
+        .to_str()?;
+    assert!(https_set_cookie.contains("Secure"));
+    assert!(https_set_cookie.contains("HttpOnly"));
+    assert!(https_set_cookie.contains("SameSite=Strict"));
+
+    // Plain HTTP login mints a signed v1 session cookie that does NOT contain the raw master token.
+    let login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&serde_json::json!({ "token": master_token }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("Set-Cookie header present")
+        .to_str()?
+        .to_string();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    let cookie_val = cookie_pair
+        .strip_prefix("wx_db_token=")
+        .expect("wx_db_token cookie");
+    assert!(
+        cookie_val.starts_with("v1."),
+        "expected signed v1 session token, got {cookie_val}"
+    );
+    assert_ne!(cookie_val, master_token);
+    assert!(!cookie_val.contains(master_token));
+
+    // Raw master token placed directly into Cookie must be rejected.
+    let raw_cookie_resp = client
+        .get(format!("{base_url}/api/status"))
+        .header("Cookie", format!("wx_db_token={master_token}"))
+        .send()
+        .await?;
+    assert_eq!(raw_cookie_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Signed session cookie works on /api/status and /api/auth/status, and responses carry
+    // `Cache-Control: no-store`.
+    let status_resp = client
+        .get(format!("{base_url}/api/status"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await?;
+    assert_eq!(status_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        status_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let auth_status = client
+        .get(format!("{base_url}/api/auth/status"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await?;
+    assert_eq!(auth_status.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        auth_status
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let auth_status_json: serde_json::Value = auth_status.json().await?;
+    assert_eq!(auth_status_json["authenticated"], true);
+
+    // Logout clears the cookie and revokes the session server-side so replaying it fails with 401.
+    let logout_resp = client
+        .post(format!("{base_url}/api/auth/logout"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await?;
+    assert_eq!(logout_resp.status(), reqwest::StatusCode::OK);
+    let cleared = logout_resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cleared.contains("Max-Age=0"));
+
+    let replayed = client
+        .get(format!("{base_url}/api/status"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await?;
+    assert_eq!(replayed.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    server_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn csrf_blocks_cross_origin_and_same_site_posts_while_allowing_same_origin_and_bearer(
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let db = ArchiveDb::init(&archive_root, "wxid_owner")?;
+    drop(db);
+
+    // 1. Cookie-authenticated server: reject cross-origin / same-site browser POSTs, allow
+    //    same-origin cookie POSTs and explicit Bearer-authenticated POSTs.
+    let (addr, auth_handle) = spawn_server(
+        archive_root.clone(),
+        Some("csrf-master-token".into()),
+        Some("csrf-sync-token".into()),
+    )
+    .await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let login = client
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&serde_json::json!({ "token": "csrf-master-token" }))
+        .send()
+        .await?;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie_pair = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Cross-origin Origin header -> 403 Forbidden.
+    let bad_origin = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .header("Cookie", &cookie_pair)
+        .header("Origin", "http://evil.example")
+        .send()
+        .await?;
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Sec-Fetch-Site: cross-site -> 403 Forbidden.
+    let bad_sfs_cross = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .header("Cookie", &cookie_pair)
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await?;
+    assert_eq!(bad_sfs_cross.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Sec-Fetch-Site: same-site (e.g. sibling port on 127.0.0.1 or sibling subdomain) -> 403 Forbidden.
+    let bad_sfs_same_site = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .header("Cookie", &cookie_pair)
+        .header("Sec-Fetch-Site", "same-site")
+        .send()
+        .await?;
+    assert_eq!(bad_sfs_same_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Different port on same loopback host -> 403 Forbidden.
+    let other_port = if addr.port() == 65535 {
+        addr.port() - 1
+    } else {
+        addr.port() + 1
+    };
+    let bad_port = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .header("Cookie", &cookie_pair)
+        .header("Origin", format!("http://127.0.0.1:{other_port}"))
+        .send()
+        .await?;
+    assert_eq!(bad_port.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Cross-origin Referer -> 403 Forbidden.
+    let bad_referer = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .header("Cookie", &cookie_pair)
+        .header("Referer", "http://evil.example/page")
+        .send()
+        .await?;
+    assert_eq!(bad_referer.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Same-origin Origin + Sec-Fetch-Site: same-origin -> 200 OK.
+    let same_origin_ok = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .header("Cookie", &cookie_pair)
+        .header("Origin", &base_url)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await?;
+    assert_eq!(same_origin_ok.status(), reqwest::StatusCode::OK);
+
+    // Explicit Authorization: Bearer header bypasses browser cookie CSRF checks -> 200 OK.
+    let bearer_ok = client
+        .post(format!("{base_url}/api/admin/maintenance/verify"))
+        .bearer_auth("csrf-master-token")
+        .header("Origin", "http://evil.example")
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await?;
+    assert_eq!(bearer_ok.status(), reqwest::StatusCode::OK);
+
+    auth_handle.abort();
+    let _ = auth_handle.await;
+
+    // 2. `--no-auth` mode still enforces CSRF validation on browser state-changing requests.
+    let dir2 = tempfile::tempdir()?;
+    let noauth_root = dir2.path().join("archive");
+    let db2 = ArchiveDb::init(&noauth_root, "wxid_owner")?;
+    drop(db2);
+    let (noauth_addr, noauth_handle) = spawn_server(noauth_root, None, None).await?;
+    let noauth_url = format!("http://{noauth_addr}");
+
+    let noauth_blocked = client
+        .post(format!("{noauth_url}/api/admin/maintenance/verify"))
+        .header("Origin", "http://evil.example")
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await?;
+    assert_eq!(noauth_blocked.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let noauth_same_origin = client
+        .post(format!("{noauth_url}/api/admin/maintenance/verify"))
+        .header("Origin", &noauth_url)
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await?;
+    assert_eq!(noauth_same_origin.status(), reqwest::StatusCode::OK);
+
+    let noauth_cli = client
+        .post(format!("{noauth_url}/api/admin/maintenance/verify"))
+        .send()
+        .await?;
+    assert_eq!(noauth_cli.status(), reqwest::StatusCode::OK);
+
+    noauth_handle.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_stream_rejects_truncated_huge_blob_frame_without_oom() -> Result<()> {
+    let forged_sha = "f".repeat(64);
+    let forged_wire = format!(
+        "B {forged_sha} {}\n0123456789",
+        wx_db::protocol::sync_wire::MAX_STREAM_BLOB_BYTES
+    );
+
+    // 1. Direct wire parser fails fast with truncated payload error without pre-allocating 256 MiB.
+    let err = wx_db::protocol::sync_wire::parse_ingest_stream(
+        std::io::Cursor::new(forged_wire.as_bytes()),
+        |_, _| Ok(()),
+    )
+    .expect_err("truncated huge blob frame must fail fast");
+    assert!(
+        err.to_string().contains("truncated blob payload"),
+        "unexpected parse_ingest_stream error: {err:#}"
+    );
+
+    // 2. End-to-end HTTP POST /api/sync/ingest-stream rejects the forged stream cleanly with 400.
+    let dir = tempfile::tempdir()?;
+    let archive_root = dir.path().join("archive");
+    let db = ArchiveDb::init(&archive_root, "wxid_owner")?;
+    drop(db);
+
+    let (addr, server_handle) = spawn_server(
+        archive_root,
+        Some("api-tok".into()),
+        Some("sync-tok".into()),
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/api/sync/ingest-stream"))
+        .bearer_auth("sync-tok")
+        .body(forged_wire)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server_handle.abort();
+    Ok(())
+}
